@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { cp, lstat, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import ts from 'typescript';
+import { Store } from '../src/store.js';
+import { DEFAULT_DATA_DIR, type Campaign } from '../src/model.js';
+
+const fixtures = fileURLToPath(new URL('./fixtures/', import.meta.url));
+const triggers = ['VIDEO_RENDERED', 'VIDEO_VIEWED', 'VIDEO_FIRST_VIEWED', 'VIDEO_FINISHED'] as const;
+const compatRoot = path.join(DEFAULT_DATA_DIR, 'compat');
+await mkdir(compatRoot, { recursive: true });
+const runDir = await mkdtemp(path.join(compatRoot, 'run-'));
+await mkdir(path.join(runDir, 'tmp'));
+const sourceRoots = {
+  agency: '/Users/alexanderheeg/Developer/agency-dfy-bound-reply-render-20261015',
+  cockpit: '/Users/alexanderheeg/Developer/ac-cockpit-s02-fix2',
+};
+const excludedNames = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.next', '.cache', '.npmrc', '.pypirc', '.netrc', 'data', 'logs', 'secrets', 'dist', 'build']);
+
+// Copy source checkouts only. In particular, do not open .env*, local databases,
+// keys or symlinks that could lead outside the authorized source roots.
+for (const [name, source] of Object.entries(sourceRoots)) {
+  await cp(source, path.join(runDir, name), {
+    recursive: true,
+    filter: async filename => {
+      const basename = path.basename(filename);
+      if (basename.startsWith('.env') || excludedNames.has(basename) || /\.(?:pem|key|p12|pfx|sqlite(?:3)?(?:-wal|-shm)?|db|log)$/i.test(basename)) return false;
+      return !(await lstat(filename)).isSymbolicLink();
+    },
+  });
+}
+const workflowPath = '/Users/alexanderheeg/Developer/n8n-workflows/workflows/YWyGQTmzEcBFnBLN.json';
+const workflow = JSON.parse(await readFile(workflowPath, 'utf8'));
+const codes: Record<string, string> = {};
+for (const mode of ['viewed', 'finished']) {
+  const node = workflow.nodes.find((item: any) => item.name === `Code - Normalize ${mode === 'viewed' ? 'Viewed' : 'Finished'}`);
+  assert.equal(typeof node?.parameters?.jsCode, 'string', `Missing existing n8n ${mode} normalizer`);
+  codes[mode] = node.parameters.jsCode;
+}
+const codesPath = path.join(runDir, 'n8n-normalizers.json');
+await writeFile(codesPath, JSON.stringify(codes, null, 2));
+await cp(path.join(fixtures, 'agency-extract.py'), path.join(runDir, 'agency-extract.py'));
+await cp(path.join(fixtures, 'normalizers.mjs'), path.join(runDir, 'normalizers.mjs'));
+
+const now = Date.parse('2026-10-15T10:00:00.000Z');
+const campaign: Campaign = {
+  id: 'fixtureCampaignId00001', name: 'Offline compatibility fixture', domain: 'video.example.invalid', baseVideo: 'base.mp4',
+  output: { width: 1920, height: 1080, fps: 30 },
+  bubble: { corner: 'bottom-right', diameterPct: 30, marginPct: 4 },
+  pages: [
+    { start: 0, end: 6, type: 'website', variable: 'website_0', label: 'Page 1: Company Website' },
+    { start: 6, end: 12, type: 'website', variable: 'website_4', label: 'Page 5: Company Website' },
+  ],
+  leadSchemaMapping: { website: 'capture_url', originalUid: 'originalUid' },
+  landing: { title: 'Video fuer {{first_name}}', text: '', ctaLabel: 'Termin buchen', ctaUrl: 'https://example.invalid/book', brandColor: '#111827', imprintUrl: 'https://example.invalid/imprint', privacyUrl: 'https://example.invalid/privacy' },
+};
+const row = JSON.parse(await readFile(path.join(fixtures, 'dfy-import-row.json'), 'utf8'));
+const store = new Store({ dataDir: path.join(runDir, 'server'), publicBaseUrl: 'https://video.example.invalid', now: () => now });
+let payloads: Record<string, any>;
+try {
+  store.campaignPut(campaign, 12);
+  const imported = store.importVideos(campaign.id, { videos: [row], importId: 'dfy-fixture-export', duplicateIdentifierField: 'email', queueAllVideosForRender: true });
+  assert.equal(imported.inserted, 1);
+  assert.equal(imported.importId, 'dfy-fixture-export');
+  const jobs = store.claim(1);
+  assert.equal(jobs.length, 1);
+  const job = jobs[0];
+  store.complete(job.id, { muxAssetId: 'fixture-asset', playbackId: 'fixture-playback', durationSec: 12, leaseToken: job.leaseToken });
+  const video = store.getVideo(job.shortId);
+  assert.ok(video);
+  payloads = Object.fromEntries(triggers.map(trigger => [trigger, store.payload(video, trigger, new Date(now).toISOString())]));
+} finally {
+  store.close();
+}
+payloads.OBSERVED_VIEWED = JSON.parse(await readFile(path.join(fixtures, 'pitchlane-viewed-observed.json'), 'utf8'));
+const payloadPath = path.join(runDir, 'server-payloads.json');
+await writeFile(payloadPath, JSON.stringify(payloads, null, 2));
+const sandbox = '/usr/bin/sandbox-exec';
+assert.ok(existsSync(sandbox), 'macOS sandbox-exec is required; refusing to run recipient code without an OS network block');
+const python = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3'].find(existsSync)!;
+function isolated(executable: string, args: string[]): any {
+  const result = spawnSync(sandbox, ['-p', '(version 1)(allow default)(deny network*)', '/usr/bin/env', '-i', `TMPDIR=${path.join(runDir, 'tmp')}`, executable, ...args], {
+    cwd: runDir, env: {}, encoding: 'utf8', timeout: 30_000, maxBuffer: 8 * 1024 * 1024,
+  });
+  assert.equal(result.error, undefined, result.error?.message);
+  assert.equal(result.status, 0, `${path.basename(executable)} isolated extraction failed: ${result.stderr}`);
+  return JSON.parse(result.stdout);
+}
+const agency = isolated(python, ['-I', '-S', '-B', path.join(runDir, 'agency-extract.py'), path.join(runDir, 'agency'), payloadPath]);
+const parserPath = path.join(runDir, 'cockpit/src/server/legacy-ports/pitchlane/parse.ts');
+const parserSource = ts.createSourceFile(parserPath, await readFile(parserPath, 'utf8'), ts.ScriptTarget.Latest, true);
+function checkPureParser(node: ts.Node): void {
+  if (ts.isImportDeclaration(node)) assert.equal((node.moduleSpecifier as ts.StringLiteral).text, 'node:crypto', 'Refusing a recipient config/settings import');
+  if (ts.isCallExpression(node)) assert.ok(node.expression.kind !== ts.SyntaxKind.ImportKeyword && !(ts.isIdentifier(node.expression) && node.expression.text === 'require'), 'Refusing a dynamic recipient module loader');
+  ts.forEachChild(node, checkPureParser);
+}
+checkPureParser(parserSource);
+const normalizers = isolated(process.execPath, ['--no-warnings', '--experimental-strip-types', path.join(runDir, 'normalizers.mjs'), payloadPath, parserPath, codesPath]);
+
+for (const trigger of triggers) {
+  const payload = payloads[trigger];
+  const video = payload.video;
+  assert.deepEqual(video.originalRow, row, `${trigger}: original import row must remain unchanged`);
+  for (const key of Object.keys(row)) {
+    assert.deepEqual(video.variables[key], row[key], `${trigger}: variables.${key}`);
+    assert.deepEqual(video._backupVariables[key], row[key], `${trigger}: _backupVariables.${key}`);
+  }
+  assert.equal(agency[trigger].email, row.email, `${trigger}: Agency email`);
+  assert.equal(agency[trigger].video_url, video.videoUrl, `${trigger}: Agency video URL`);
+  for (const key of ['dfyTag', 'instantly_campaign_id', 'close_lead_id']) {
+    assert.equal(agency[trigger].merged[key], row[key], `${trigger}: Agency ${key}`);
+  }
+  assert.equal(agency[trigger].merged.campaignId, campaign.id);
+  assert.equal(agency[trigger].merged.id, video.id);
+  if (trigger === 'VIDEO_RENDERED') assert.equal(agency[trigger].thumbnail_embed, video.thumbnailEmbed);
+  const cockpit = normalizers[trigger].cockpit;
+  assert.equal(cockpit.normalizedEmail, row.email);
+  assert.equal(cockpit.campaignId, campaign.id);
+  assert.equal(cockpit.videoId, video.id);
+  assert.equal(cockpit.videoShortId, video.shortId);
+  assert.equal(cockpit.trigger, trigger);
+  assert.equal(cockpit.occurredAt, new Date(now).toISOString());
+  const normalized = normalizers[trigger].n8n;
+  assert.equal(normalized.email, row.email);
+  assert.equal(normalized.should_process, true);
+  assert.equal(normalized.viewer_url, video.videoUrl);
+  assert.equal(normalized.source_video_id, video.id);
+  assert.equal(normalized.source_trigger, trigger);
+  assert.equal(normalized.clay_fields['Company Name'], row.company_name);
+  assert.equal(normalized.clay_fields.Website, row.website_0);
+  assert.equal(normalized.clay_fields['Full Name'], `${row.first_name} ${row.last_name}`);
+  const line = trigger === 'VIDEO_FINISHED' ? 'Hat das Pitchlane Video ZU ENDE angesehen: ' : 'Hat das Pitchlane Video angesehen: ';
+  assert.equal(normalized.existing_note, `${line}${video.videoUrl}\n\nWebsite: ${row.website_0}`);
+  assert.equal(normalized.fallback_note, `${line}${video.videoUrl}\nWebsite: ${row.website_0}`);
+}
+// The observed A2 sample has backup fields but no video.variables or video.id.
+// Preserve this evidence instead of presenting inferred aliases as vendor data.
+assert.equal(agency.OBSERVED_VIEWED.email, 'person@example.invalid');
+assert.equal(normalizers.OBSERVED_VIEWED.n8n.email, 'person@example.invalid');
+assert.equal(normalizers.OBSERVED_VIEWED.n8n.viewer_url, payloads.OBSERVED_VIEWED.viewerUrl);
+assert.equal(normalizers.OBSERVED_VIEWED.cockpit.normalizedEmail, null);
+assert.equal(normalizers.OBSERVED_VIEWED.cockpit.videoId, null);
+const sha256 = async (filename: string) => createHash('sha256').update(await readFile(filename)).digest('hex');
+const report = {
+  ok: true, generatedTriggers: 4, observedSamples: 1, recipientParsers: ['Agency render extraction', 'Agency viewer extraction', 'Cockpit parser/normalizers', 'n8n Viewed/Finished jsCode'],
+  isolation: 'env -i; macOS sandbox-exec deny network*; Python -I -S -B; no config/settings module import',
+  runDir, payloadPath, sourceHashes: { agency: await sha256(path.join(runDir, 'agency/src/agency_anreicherung/clay_callback.py')), cockpit: await sha256(parserPath), n8nViewed: createHash('sha256').update(codes.viewed).digest('hex'), n8nFinished: createHash('sha256').update(codes.finished).digest('hex') },
+  limits: [
+    'Agency handlers require settings/DB/providers; the exact extraction prefixes and their pure helpers are AST-isolated from the copied source, before any side effects.',
+    'The observed A2 sample contains no video.variables or video.id, so its original Cockpit parser returns null email/videoId. Generated payloads supply both required aliases.',
+    'Cockpit does not consume media/DFY fields; n8n does not consume thumbnailEmbed/DFY binding. Those remain intact for the actual Agency DFY extractor.',
+    'Oktober handler, W5 and private Clay/Zapier configurations are unavailable and cannot be verified offline.',
+  ],
+  results: { agency, normalizers },
+};
+await writeFile(path.join(runDir, 'report.json'), JSON.stringify(report, null, 2));
+await writeFile(path.join(compatRoot, 'report.json'), JSON.stringify(report, null, 2));
+console.log(`compat: PASS — 4 server-generated triggers + observed A2 sample through unchanged recipient parsers; report ${path.join(compatRoot, 'report.json')}`);

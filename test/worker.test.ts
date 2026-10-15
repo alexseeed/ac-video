@@ -1,0 +1,172 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { readFile, writeFile, mkdir, symlink } from 'node:fs/promises';
+import path from 'node:path';
+import { campaignFixture, testDir } from './helpers.js';
+import { MuxClient, Worker } from '../src/worker.js';
+import { dataDirectory, localAsset, mediaCommand, probe, Screenshotter, Semaphore, segmentArguments, segmentFrames } from '../src/render.js';
+import { createApp } from '../src/server.js';
+
+async function localServer(handler: (request: IncomingMessage, response: ServerResponse) => void | Promise<void>) {
+  const server = createServer((request, response) => { Promise.resolve(handler(request, response)).catch(error => { response.statusCode = 500; response.end(String(error)); }); });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, close: () => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) };
+}
+async function body(request: IncomingMessage) { let value = ''; for await (const bytes of request) value += bytes; return JSON.parse(value); }
+
+test('encoder and frame boundaries are identical for cached and personalized segments', () => {
+  const campaign = campaignFixture();
+  const personal = segmentArguments(campaign, 0, 'website.png', 'base.mp4', 'mask.png', 'a.mp4');
+  const fixed = segmentArguments(campaign, 1, 'page2.png', 'base.mp4', 'mask.png', 'b.mp4');
+  for (const option of ['-c:v', '-allow_sw', '-b:v', '-pix_fmt', '-profile:v', '-level:v', '-g', '-bf', '-force_key_frames', '-video_track_timescale', '-r']) assert.equal(personal[personal.indexOf(option) + 1], fixed[fixed.indexOf(option) + 1]);
+  assert.equal(personal[personal.indexOf('-an')], '-an');
+  assert.equal(personal[personal.indexOf('-frames:v') + 1], '120');
+  assert.equal(segmentFrames(0, 4, 30) + segmentFrames(4, 8, 30) + segmentFrames(8, 12, 30), 360);
+  assert.match(personal[personal.indexOf('-filter_complex') + 1], /alphamerge/);
+});
+
+test('semaphore bounds concurrency and one failed task leaves other tasks runnable', async () => {
+  const semaphore = new Semaphore(2); let active = 0, peak = 0;
+  const results = await Promise.allSettled(Array.from({ length: 9 }, (_, index) => semaphore.run(async () => { active++; peak = Math.max(active, peak); try { await new Promise(resolve => setTimeout(resolve, 3)); if (index === 2) throw new Error('expected'); return index; } finally { active--; } })));
+  assert.equal(peak, 2); assert.equal(results.filter(result => result.status === 'fulfilled').length, 8);
+  assert.throws(() => new Semaphore(0));
+});
+
+test('asset paths and output data root prevent directory and symlink escapes', async () => {
+  const dir = testDir('asset'), sibling = testDir('sibling');
+  await writeFile(path.join(dir, 'image.png'), 'fixture');
+  await writeFile(path.join(sibling, 'other.png'), 'fixture');
+  await symlink(path.join(sibling, 'other.png'), path.join(dir, 'escape.png'));
+  assert.equal(await localAsset(dir, 'image.png'), path.join(dir, 'image.png'));
+  await assert.rejects(localAsset(dir, '../other.png'));
+  await assert.rejects(localAsset(dir, 'escape.png'), /escapes/);
+  await assert.rejects(localAsset(dir, '.env'), /relative local files/);
+  await assert.rejects(dataDirectory(path.resolve(import.meta.dirname, '..')), /DATA_DIR/);
+});
+
+test('website capture has one deadline across navigation and screenshot work', async () => {
+  const dataDir = testDir('capture-timeout'), waiting: ServerResponse[] = [];
+  let navigationStarted = 0;
+  const server = await localServer((_request, response) => { navigationStarted = Date.now(); response.writeHead(200, { 'content-type': 'text/html' }); response.write('<html><body>Never finishes loading'); waiting.push(response); });
+  const screenshots = new Screenshotter(dataDir, 1, 1000);
+  try { await assert.rejects(screenshots.capture(server.url, path.join(dataDir, 'never.png')), /website_unreachable/); assert.ok(navigationStarted > 0); assert.ok(Date.now() - navigationStarted < 3500); }
+  finally { await screenshots.close(); for (const response of waiting) response.end('</body></html>'); await server.close(); }
+});
+
+test('website capture includes full body scroll height and caps the image at 8000 pixels', async () => {
+  const dataDir = testDir('capture-full-height'), output = path.join(dataDir, 'full.png');
+  const server = await localServer((_request, response) => { response.setHeader('content-type', 'text/html'); response.end('<!doctype html><style>body{margin:0}main{height:9500px;background:linear-gradient(white,blue)}</style><main>Long local website</main>'); });
+  const screenshots = new Screenshotter(dataDir);
+  try { await screenshots.capture(server.url, output); const image = (await probe(output)).streams[0]; assert.equal(image.width, 1920); assert.equal(image.height, 8000); }
+  finally { await screenshots.close(); await server.close(); }
+});
+
+test('fake Mux direct upload uses basic/public/passthrough and restart reuses ready asset', async () => {
+  const dataDir = testDir('mux'), file = path.join(dataDir, 'video.mp4'); await writeFile(file, 'fake-local-video');
+  let created = 0, puts = 0, reads = 0, base = '';
+  const server = await localServer(async (request, response) => {
+    response.setHeader('content-type', 'application/json');
+    if (request.method === 'POST') {
+      assert.equal(request.headers.authorization, 'Basic ' + Buffer.from('fake-id:fake-secret').toString('base64'));
+      const value = await body(request); assert.deepEqual(value.new_asset_settings, { video_quality: 'basic', playback_policies: ['public'], max_resolution_tier: '1080p', passthrough: 'test-video' });
+      created++; response.end(JSON.stringify({ data: { id: 'upload-1', url: base + '/bytes' } }));
+    } else if (request.method === 'PUT') { let bytes = ''; for await (const chunk of request) bytes += chunk; assert.equal(bytes, 'fake-local-video'); puts++; response.end('{}'); }
+    else if (request.url?.startsWith('/video/v1/uploads/upload-1')) response.end(JSON.stringify({ data: puts ? { id: 'upload-1', status: 'asset_created', asset_id: 'asset-1' } : { id: 'upload-1', status: 'waiting', url: base + '/bytes' } }));
+    else { reads++; response.end(JSON.stringify({ data: { id: 'asset-1', status: reads === 1 ? 'preparing' : 'ready', duration: 12, passthrough: 'test-video', playback_ids: [{ id: 'public-1', policy: 'public' }] } })); }
+  }); base = server.url;
+  try {
+    const options = { baseUrl: base, dataDir, tokenId: 'fake-id', tokenSecret: 'fake-secret', pollMs: 0 };
+    const result = await new MuxClient(options).upload('test-video', file);
+    assert.deepEqual(result, { muxAssetId: 'asset-1', playbackId: 'public-1', durationSec: 12 });
+    assert.deepEqual(await new MuxClient(options).resume('test-video'), result);
+    assert.deepEqual(await new MuxClient(options).upload('test-video', file), result);
+    assert.equal(created, 1); assert.equal(puts, 1);
+    const ledger = await readFile(path.join(dataDir, 'mux-ledger', 'test-video.json'), 'utf8');
+    assert.doesNotMatch(ledger, /fake-secret|\/bytes|Basic/);
+  } finally { await server.close(); }
+});
+
+test('restart after create/ledger crash locates passthrough without another upload POST', async () => {
+  const dataDir = testDir('mux-recover'); await mkdir(path.join(dataDir, 'mux-ledger'));
+  await writeFile(path.join(dataDir, 'mux-ledger', 'crashed-video.json'), JSON.stringify({ creating: true }));
+  let creates = 0;
+  const server = await localServer((request, response) => {
+    response.setHeader('content-type', 'application/json');
+    if (request.method === 'POST') { creates++; response.end('{}'); }
+    else if (request.url?.includes('/assets?')) response.end(JSON.stringify({ data: [{ id: 'found', status: 'ready', passthrough: 'crashed-video' }] }));
+    else response.end(JSON.stringify({ data: { id: 'found', status: 'ready', duration: 12, playback_ids: [{ id: 'playback', policy: 'public' }] } }));
+  });
+  try { const mux = new MuxClient({ baseUrl: server.url, dataDir, tokenId: 'fake', tokenSecret: 'fake' }); assert.equal((await mux.resume('crashed-video'))?.muxAssetId, 'found'); assert.equal(creates, 0); }
+  finally { await server.close(); }
+});
+
+test('fake Mux retries throttle independently and rejects redirects', async () => {
+  const dataDir = testDir('mux-retry'); await mkdir(path.join(dataDir, 'mux-ledger')); await writeFile(path.join(dataDir, 'mux-ledger', 'retry.json'), JSON.stringify({ assetId: 'retry' }));
+  let requests = 0; const waits: number[] = [];
+  const server = await localServer((_request, response) => {
+    requests++; response.setHeader('content-type', 'application/json');
+    if (requests === 1) { response.statusCode = 429; response.setHeader('retry-after', '1'); response.end('{}'); }
+    else if (requests === 2) response.end(JSON.stringify({ data: { id: 'retry', status: 'ready', duration: 12, playback_ids: [{ id: 'playback', policy: 'public' }] } }));
+    else { response.statusCode = 302; response.setHeader('location', 'https://example.invalid/forbidden'); response.end('{}'); }
+  });
+  try { const mux = new MuxClient({ baseUrl: server.url, dataDir, tokenId: 'fake', tokenSecret: 'fake', sleep: async ms => { waits.push(ms); } }); assert.equal((await mux.resume('retry'))?.playbackId, 'playback'); assert.deepEqual(waits, [1000]); await writeFile(path.join(dataDir, 'mux-ledger', 'redirect.json'), JSON.stringify({ assetId: 'redirect' })); await assert.rejects(mux.resume('redirect'), /mux_http_302/); }
+  finally { await server.close(); }
+});
+
+test('ambiguous upload create is never repeated when passthrough has no visible match', async () => {
+  const dataDir = testDir('mux-ambiguous'), file = path.join(dataDir, 'video.mp4'); await writeFile(file, 'fixture');
+  let creates = 0;
+  const server = await localServer((request, response) => {
+    response.setHeader('content-type', 'application/json');
+    if (request.method === 'POST') { creates++; response.statusCode = 500; response.end('{}'); }
+    else response.end(JSON.stringify({ data: [] }));
+  });
+  try {
+    const options = { baseUrl: server.url, dataDir, tokenId: 'fake', tokenSecret: 'fake', pollMs: 0 };
+    await assert.rejects(new MuxClient(options).upload('ambiguous', file), /mux_http_500/);
+    await assert.rejects(new MuxClient(options).resume('ambiguous'), /mux_create_ambiguous/);
+    await assert.rejects(new MuxClient(options).upload('ambiguous', file), /mux_create_ambiguous/);
+    assert.equal(creates, 1);
+  } finally { await server.close(); }
+});
+
+test('terminal Mux upload ledger is reset so next worker attempt can create a replacement', async () => {
+  const dataDir = testDir('mux-terminal'); await mkdir(path.join(dataDir, 'mux-ledger')); await writeFile(path.join(dataDir, 'mux-ledger', 'terminal.json'), JSON.stringify({ uploadId: 'expired' }));
+  const server = await localServer((_request, response) => { response.setHeader('content-type', 'application/json'); response.end(JSON.stringify({ data: { id: 'expired', status: 'timed_out' } })); });
+  try {
+    const mux = new MuxClient({ baseUrl: server.url, dataDir, tokenId: 'fake', tokenSecret: 'fake' });
+    await assert.rejects(mux.resume('terminal'), /mux_upload_failed/);
+    await assert.rejects(readFile(path.join(dataDir, 'mux-ledger', 'terminal.json')), { code: 'ENOENT' });
+    assert.equal(await mux.resume('terminal'), undefined);
+  } finally { await server.close(); }
+});
+
+test('worker once keeps other jobs alive, passes lease token, resumes before rendering', async () => {
+  const finished: any[] = [], failed: any[] = [], dataDir = testDir('worker');
+  const server = await localServer(async (request, response) => {
+    assert.equal(request.headers.authorization, 'Bearer fake-worker'); response.setHeader('content-type', 'application/json');
+    const value = await body(request);
+    if (request.url === '/worker/claim') response.end(JSON.stringify({ jobs: ['good', 'bad'].map(id => ({ id, campaignId: 'fixture', variables: {}, campaign: campaignFixture(), leaseToken: `${id}-lease` })) }));
+    else { if (request.url?.endsWith('/complete')) finished.push(value); else failed.push(value); response.end('{}'); }
+  });
+  const worker = new Worker({ serverUrl: server.url, workerToken: 'fake-worker', campaignsDir: dataDir, dataDir, mux: { async resume(id) { if (id === 'bad') throw new Error('mux_asset_errored'); return { muxAssetId: 'asset', playbackId: 'playback', durationSec: 12 }; }, async upload() { throw new Error('must not upload'); } }, renderer: { async render() { throw new Error('must not render'); } } });
+  try { assert.equal(await worker.once(), 2); assert.equal(finished.length, 1); assert.equal(finished[0].leaseToken, 'good-lease'); assert.equal(failed[0].reason, 'mux_asset_errored'); assert.equal(failed[0].leaseToken, 'bad-lease'); }
+  finally { await worker.close(); await server.close(); }
+});
+
+test('real server claimed campaign metadata remains compatible with local assets and Worker completion', async () => {
+  const dataDir = testDir('worker-app'), campaignsDir = path.join(dataDir, 'campaigns');
+  const campaign = campaignFixture({ pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
+  const campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
+  await writeFile(path.join(campaignDir, 'campaign.json'), JSON.stringify(campaign));
+  await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'h264_videotoolbox', '-c:a', 'aac', path.join(campaignDir, 'base.mp4')]);
+  const app = createApp({ dataDir: path.join(dataDir, 'server'), publicBaseUrl: 'http://127.0.0.1', apiKeys: ['fake'], workerToken: 'fake-worker', internalViewToken: 'fake-internal', dispatch: false });
+  app.store.campaignPut(campaign, 1);
+  const video = app.store.upsertVideo(campaign.id, { variables: { website_0: 'http://example.invalid' } });
+  await new Promise<void>(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const output = path.join(dataDir, 'output.mp4'); let renders = 0, uploads = 0;
+  const worker = new Worker({ dataDir, campaignsDir, serverUrl: `http://127.0.0.1:${(app.server.address() as { port: number }).port}`, workerToken: 'fake-worker', mux: { async resume() { return undefined; }, async upload(id) { uploads++; assert.equal(id, video.id); return { muxAssetId: 'fake-asset', playbackId: 'fake-playback', durationSec: 1 }; } }, renderer: { async render() { renders++; await writeFile(output, 'fake-render'); return { path: output, durationSec: 1, elapsedSec: 0, cacheKey: 'fake' }; } } });
+  try { assert.equal(await worker.once(), 1); assert.equal(renders, 1); assert.equal(uploads, 1); assert.equal(app.store.getVideo(video.shortId)?.status, 'rendered'); await assert.rejects(readFile(output), { code: 'ENOENT' }); }
+  finally { await worker.close(); await app.close(); }
+});

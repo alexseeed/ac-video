@@ -1,0 +1,87 @@
+import { randomInt } from 'node:crypto';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+
+export interface Campaign {
+  id: string; name: string; domain?: string | null; baseVideo: string;
+  output: { width: number; height: number; fps: number };
+  bubble: { corner: 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right'; diameterPct: number; marginPct: number };
+  pages: ({ start: number; end: number } & (
+    { type: 'website'; variable: string; label?: string } |
+    { type: 'image'; src: string } | { type: 'url'; url: string }
+  ))[];
+  leadSchemaMapping?: Record<string, string | null>;
+  landing: { title: string; text: string; ctaLabel: string; ctaUrl: string;
+    calendlyEmbedUrl?: string | null; logoUrl?: string | null; brandColor: string; imprintUrl: string; privacyUrl: string };
+  createdAt?: string; archived?: boolean; titleTemplate?: string;
+}
+export const DEFAULT_DATA_DIR = '/Volumes/Untitled/Codex/pitchlane-clone-20261015/data';
+export function ensureDataDirectory(value = DEFAULT_DATA_DIR): string {
+  const requested = path.resolve(value);
+  if (requested !== DEFAULT_DATA_DIR && !requested.startsWith(DEFAULT_DATA_DIR + path.sep)) throw Error('DATA_DIR must be inside the phase1 data directory');
+  const root = realpathSync(DEFAULT_DATA_DIR);
+  let ancestor = requested;
+  while (!existsSync(ancestor)) ancestor = path.dirname(ancestor);
+  const actualAncestor = realpathSync(ancestor);
+  if (actualAncestor !== root && !actualAncestor.startsWith(root + path.sep)) throw Error('DATA_DIR symlink escapes phase1 data directory');
+  mkdirSync(requested, { recursive: true });
+  const actual = realpathSync(requested);
+  if (actual !== root && !actual.startsWith(root + path.sep)) throw Error('DATA_DIR symlink escapes phase1 data directory');
+  return actual;
+}
+export function randomId(length = 21, alphabet = '_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'): string {
+  return Array.from({ length }, () => alphabet[randomInt(alphabet.length)]).join('');
+}
+export function safeHttpUrl(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && !!url.hostname && !url.username && !url.password; }
+  catch { return false; }
+}
+export function escapeHtml(value: unknown): string {
+  return String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]!));
+}
+export function interpolate(template: string, variables: Record<string, unknown>): string {
+  return template.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, (_, key) => String(variables[key] ?? ''));
+}
+export function deriveSchema(campaign: Campaign) {
+  return Object.fromEntries(campaign.pages.flatMap((page, i) => page.type === 'website'
+    ? [[page.variable, { label: page.label ?? `Page ${i + 1}: Company Website`, required: true, validator: { type: 'url', domain: null } }]] : []));
+}
+export function videoBaseUrl(campaign: Campaign, publicBaseUrl: string): string {
+  return campaign.domain ? `https://${campaign.domain}` : publicBaseUrl.replace(/\/$/, '');
+}
+export function validateCampaign(value: unknown, durationSec: number): asserts value is Campaign {
+  const c = value as Campaign;
+  function require(ok: unknown, message: string): asserts ok { if (!ok) throw new Error(`Invalid campaign: ${message}`); }
+  require(c && typeof c === 'object' && !Array.isArray(c), 'object required');
+  require(typeof c.id === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(c.id), 'invalid id');
+  require(typeof c.name === 'string' && c.name.trim(), 'name required');
+  require(c.titleTemplate === undefined || typeof c.titleTemplate === 'string', 'titleTemplate must be a string');
+  require(c.archived === undefined || typeof c.archived === 'boolean', 'archived must be boolean');
+  const asset = (p: unknown) => typeof p === 'string' && p.length > 0 && !p.startsWith('/') && !p.split(/[\\/]/).some(s => s === '..' || s === '.') && !p.includes('\0');
+  require(asset(c.baseVideo), 'relative baseVideo required');
+  require(!c.domain || (typeof c.domain === 'string' && /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(c.domain) && !c.domain.includes('..')), 'invalid domain');
+  require(c.output && [c.output.width, c.output.height].every(n => Number.isInteger(n) && n >= 2 && n <= 4096 && n % 2 === 0), 'even output dimensions required');
+  require(Number.isInteger(c.output.fps) && c.output.fps > 0 && c.output.fps <= 60, 'invalid fps');
+  require(c.bubble && ['bottom-left', 'bottom-right', 'top-left', 'top-right'].includes(c.bubble.corner), 'invalid bubble corner');
+  require(Number.isFinite(c.bubble.diameterPct) && c.bubble.diameterPct > 0 && c.bubble.diameterPct <= 80 && Number.isFinite(c.bubble.marginPct) && c.bubble.marginPct >= 0 && c.bubble.marginPct <= 20 && c.bubble.diameterPct + 2 * c.bubble.marginPct <= 100, 'invalid bubble dimensions');
+  require(Number.isFinite(durationSec) && durationSec > 0 && Array.isArray(c.pages) && c.pages.length > 0, 'duration and pages required');
+  let end = 0;
+  for (const page of c.pages) {
+    require(page && Number.isFinite(page.start) && Number.isFinite(page.end) && Math.abs(page.start - end) < 1e-6 && page.end > page.start, 'pages must be contiguous and increasing from zero');
+    require(Math.abs(page.start * c.output.fps - Math.round(page.start * c.output.fps)) < 1e-5 && Math.abs(page.end * c.output.fps - Math.round(page.end * c.output.fps)) < 1e-5, 'page boundaries must align to frames');
+    if (page.type === 'website') { require(page.label === undefined || typeof page.label === 'string', 'website label must be a string'); require(typeof page.variable === 'string' && page.variable.length > 0 && !['__proto__', 'constructor', 'prototype'].includes(page.variable), 'website variable required'); }
+    else if (page.type === 'image') require(asset(page.src), 'relative image src required');
+    else if (page.type === 'url') require(safeHttpUrl(page.url), 'valid page URL required');
+    else throw new Error('Invalid campaign: unknown page type');
+    end = page.end;
+  }
+  require(Math.abs(end - durationSec) <= 0.1, 'pages must cover base video duration');
+  require(!c.leadSchemaMapping || (typeof c.leadSchemaMapping === 'object' && !Array.isArray(c.leadSchemaMapping) && Object.values(c.leadSchemaMapping).every(v => v === null || typeof v === 'string')), 'invalid leadSchemaMapping');
+  require(c.landing && ['title', 'text', 'ctaLabel'].every(k => typeof (c.landing as any)[k] === 'string'), 'landing text required');
+  require(/^#[a-f0-9]{6}$/i.test(c.landing.brandColor), 'brandColor must be hex');
+  for (const key of ['ctaUrl', 'imprintUrl', 'privacyUrl', 'logoUrl', 'calendlyEmbedUrl'] as const) {
+    const url = c.landing[key]; require(!url || safeHttpUrl(url), `invalid landing ${key}`);
+  }
+  if (c.landing.calendlyEmbedUrl) require(new URL(c.landing.calendlyEmbedUrl).hostname === 'calendly.com' || new URL(c.landing.calendlyEmbedUrl).hostname.endsWith('.calendly.com'), 'Calendly URL required');
+}

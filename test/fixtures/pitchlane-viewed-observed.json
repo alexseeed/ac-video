@@ -1,0 +1,90 @@
+{
+  "event": "VIDEO_VIEWED",
+  "video": {
+    "_id": "fixtureVideoId21Chars0",
+    "meta": {},
+    "title": "Video fuer Ada",
+    "userId": "fixture-user",
+    "shortId": "FiXtUrE12345",
+    "importId": "fixture-import",
+    "queuedAt": "2026-10-15T09:00:00.000Z",
+    "createdAt": "2026-10-15T09:00:00.000Z",
+    "campaignId": "fixtureCampaignId00001",
+    "renderedAt": "2026-10-15T09:10:00.000Z",
+    "originalRow": {
+      "E-Mail": "person@example.invalid",
+      "Company": "Example GmbH",
+      "Telefon": "+49305550000",
+      "Website": "https://example.invalid/",
+      "Created At": "2026-10-15",
+      "Firmenname": "Example GmbH",
+      "Kompliment": "Fixture text",
+      "Normalizedurl": "example.invalid",
+      "Geschäftsführer": "Ada Example",
+      "Kompliment schwach": "Fixture text",
+      "Geschäftsführer Vorname": "Ada",
+      "Geschäftsführer Nachname": "Example"
+    },
+    "overrideRow": {
+      "Normalizedurl": "https://example.invalid"
+    },
+    "campaignName": "fixture",
+    "importSource": "fixture",
+    "storagePaths": {
+      "video": "fixture.mp4",
+      "thumbnail": "fixture.gif",
+      "video_mp4": "fixture.mp4",
+      "thumbnail_png": "fixture.png"
+    },
+    "bullmqRootJobId": "fixture",
+    "renderingStatus": "RENDERED",
+    "_backupVariables": {
+      "email": "person@example.invalid",
+      "last_name": "Example",
+      "website_0": "https://example.invalid",
+      "website_2": "https://example.invalid",
+      "first_name": "Ada",
+      "company_name": "Example GmbH"
+    },
+    "originalRowIndex": 0,
+    "recordingOutputs": {
+      "pageResults": {
+        "0": {
+          "pageResult": {
+            "html": null,
+            "usedGPU": false,
+            "proxyServer": null,
+            "receivedFrames": 0,
+            "hasMotionGraphics": false,
+            "languagePreference": "fixture",
+            "scrollableElementResult": {
+              "found": false
+            }
+          }
+        },
+        "2": {
+          "pageResult": {
+            "html": null,
+            "usedGPU": false,
+            "proxyServer": null,
+            "receivedFrames": 0,
+            "hasMotionGraphics": false,
+            "languagePreference": "fixture",
+            "scrollableElementResult": {
+              "found": false
+            }
+          }
+        }
+      }
+    },
+    "triggeredWebhooks": [
+      "VIDEO_RENDERED"
+    ],
+    "startedRenderingAt": "fixture",
+    "startedProcessingAt": "fixture",
+    "backgroundRecordedAt": "fixture"
+  },
+  "eventAt": "2026-10-15T10:00:00.000Z",
+  "viewedAt": "2026-10-15T10:00:00.000Z",
+  "viewerUrl": "https://video.example.invalid/video/FiXtUrE12345"
+}

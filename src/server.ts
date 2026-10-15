@@ -1,0 +1,176 @@
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import { randomBytes } from 'node:crypto';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { Store, HttpError, maskUrl } from './store.js';
+export { maskUrl };
+import { ensureDataDirectory, randomId, safeHttpUrl, validateCampaign } from './model.js';
+import { cookies, isBot, landingPage, secureEqual, sign, statusPage } from './landing.js';
+
+export interface AppOptions {
+  dataDir?: string; publicBaseUrl: string; apiKeys: string[]; workerToken: string; internalViewToken: string;
+  now?: () => number; dispatch?: boolean;
+}
+async function body(req: IncomingMessage): Promise<any> {
+  const chunks: Buffer[] = []; let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 2 * 1024 * 1024) throw new HttpError(413, { error: 'body_too_large' });
+    chunks.push(chunk);
+  }
+  try {
+    const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error();
+    return data;
+  } catch { throw new HttpError(400, { error: 'invalid_json' }); }
+}
+function json(res: ServerResponse, value: unknown, status = 200) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(status === 204 ? undefined : JSON.stringify(value));
+}
+export async function dispatchOutbox(store: Store): Promise<void> {
+  const rows = store.dueOutbox(20);
+  await Promise.allSettled(rows.map(async (row: any) => {
+    try {
+      const response = await fetch(row.webhookUrl, { method: 'POST', body: typeof row.payload === 'string' ? row.payload : JSON.stringify(row.payload),
+        headers: { 'Content-Type': 'application/json' }, redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+      await response.body?.cancel();
+      if (response.status >= 200 && response.status < 300) store.outboxSuccess(row.id);
+      else store.outboxFailure(row.id, `http_${response.status}`);
+    } catch { store.outboxFailure(row.id, 'transport_error'); }
+  }));
+}
+export function createApp(options: AppOptions) {
+  if (!safeHttpUrl(options.publicBaseUrl)) throw Error('PUBLIC_BASE_URL must be an HTTP(S) URL without credentials');
+  const dataDir = ensureDataDirectory(options.dataDir);
+  const store = new Store({ dataDir, publicBaseUrl: options.publicBaseUrl, now: options.now });
+  const now = options.now ?? Date.now;
+  const beaconSecret = options.workerToken || randomBytes(32).toString('hex');
+  const internalValue = sign('internal-preview', options.internalViewToken || beaconSecret);
+  let dispatching = false;
+  const timer = options.dispatch === false ? undefined : setInterval(() => {
+    if (dispatching) return; dispatching = true;
+    void dispatchOutbox(store).finally(() => { dispatching = false; });
+  }, 1000);
+  timer?.unref();
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    try {
+      const url = new URL(req.url ?? '/', options.publicBaseUrl);
+      const path = url.pathname; const method = req.method;
+      const jar = cookies(req.headers.cookie);
+      const internal = !!options.internalViewToken && !!jar.ac_internal && secureEqual(jar.ac_internal, internalValue);
+      const authorizeWorker = () => {
+        const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1] ?? '';
+        if (!options.workerToken || !secureEqual(token, options.workerToken)) throw new HttpError(401, { error: 'unauthorized' });
+      };
+      const hostMatches = (campaign: any) => (req.headers.host ?? '').toLowerCase() === (campaign.domain || new URL(options.publicBaseUrl).host).toLowerCase();
+      if (path.startsWith('/api/public/v1')) {
+        const key = String(req.headers['x-api-key'] ?? url.searchParams.get('apiKey') ?? '');
+        if (!options.apiKeys.filter(Boolean).some(k => secureEqual(k, key))) throw new HttpError(401, { error: 'unauthorized' });
+        const route = path.slice('/api/public/v1'.length);
+        if (route === '/campaigns' && method === 'GET') return json(res, store.campaigns());
+        if (route === '/webhooks') {
+          if (method === 'GET') return json(res, store.webhooks(url.searchParams.get('campaignId') ?? undefined));
+          if (method === 'POST' || method === 'PUT') {
+            const input = await body(req);
+            if (method === 'PUT' && typeof input.id !== 'string') throw new HttpError(400, { errors: [{ message: 'id required', path: 'id' }] });
+            if (method === 'POST') delete input.id;
+            return json(res, store.webhookPut(input));
+          }
+          if (method === 'DELETE') return json(res, store.webhookDelete(url.searchParams.get('webhookUrl'), url.searchParams.get('trigger')), 204);
+        }
+        const match = route.match(/^\/campaigns\/([^/]+)\/(schema|schemas|lead-schema-mapping|videos(?:\/import(?:\/v2)?)?|webhooks)$/);
+        if (match) {
+          const [, campaignId, action] = match;
+          if (['schema', 'schemas', 'lead-schema-mapping'].includes(action) && method === 'GET') return json(res, store.schema(campaignId, action as any));
+          if (action === 'videos') {
+            if (method === 'POST') return json(res, store.upsertVideo(campaignId, await body(req)));
+            if (method === 'GET') return json(res, store.listVideos(campaignId, Number(url.searchParams.get('limit') ?? 100), Number(url.searchParams.get('offset') ?? 0)));
+          }
+          if (action.startsWith('videos/import') && method === 'POST') return json(res, store.importVideos(campaignId, await body(req), { legacy: action === 'videos/import' }));
+          if (action === 'webhooks') {
+            if (method === 'POST') { const input = await body(req); delete input.id; return json(res, store.webhookPut(input, campaignId)); }
+            if (method === 'DELETE') return json(res, store.webhookDelete(url.searchParams.get('webhookUrl'), url.searchParams.get('trigger'), campaignId), 204);
+          }
+        }
+        throw new HttpError(404, { error: 'not_found' });
+      }
+      const admin = path.match(/^\/admin\/campaigns\/([A-Za-z0-9_-]+)$/);
+      if (admin && method === 'PUT') {
+        authorizeWorker(); const input = await body(req);
+        try { validateCampaign(input.campaign, input.durationSec); } catch { throw new HttpError(400, { error: 'invalid_campaign' }); }
+        if (input.campaign.id !== admin[1]) throw new HttpError(400, { error: 'campaign_id_mismatch' });
+        store.campaignPut(input.campaign, input.durationSec);
+        return json(res, { success: true, id: input.campaign.id });
+      }
+      if (path === '/worker/claim' && method === 'POST') { authorizeWorker(); return json(res, store.claim((await body(req)).limit ?? 2)); }
+      const job = path.match(/^\/worker\/([A-Za-z0-9_-]+)\/(complete|fail)$/);
+      if (job && method === 'POST') {
+        authorizeWorker(); const input = await body(req);
+        return json(res, job[2] === 'complete' ? store.complete(job[1], input) : store.fail(job[1], input.reason, input.leaseToken));
+      }
+      const pageMatch = path.match(/^\/video\/([A-Za-z0-9]{12})$/);
+      const thumbnailMatch = path.match(/^\/thumbnail\/([A-Za-z0-9]{12})\.(gif|jpg)$/);
+      if ((pageMatch || thumbnailMatch) && method === 'GET') {
+        const shortId = (pageMatch || thumbnailMatch)![1];
+        const video = store.getVideo(shortId);
+        if (!video || !hostMatches(store.campaign(video.campaignId))) {
+          res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(statusPage('Video nicht gefunden'));
+        }
+        const campaign = store.campaign(video.campaignId);
+        if (thumbnailMatch) {
+          if (!video.playbackId) throw new HttpError(404, { error: 'video_not_ready' });
+          const image = thumbnailMatch[2] === 'gif' ? 'animated.gif?start=0&end=4&width=600&fps=12' : 'thumbnail.jpg?time=0&width=600';
+          res.writeHead(302, { Location: `https://image.mux.com/${encodeURIComponent(video.playbackId)}/${image}`, 'Cache-Control': 'public, max-age=31536000, immutable' }); return res.end();
+        }
+        if (options.internalViewToken && url.searchParams.has('internal') && secureEqual(url.searchParams.get('internal')!, options.internalViewToken)) {
+          res.writeHead(302, { Location: `/video/${shortId}`, 'Set-Cookie': `ac_internal=${internalValue}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000${new URL(options.publicBaseUrl).protocol === 'https:' ? '; Secure' : ''}`, 'Cache-Control': 'no-store' }); return res.end();
+        }
+        if (!video.playbackId) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(statusPage(video.status === 'failed' ? 'Video konnte noch nicht erstellt werden' : 'Video wird erstellt')); }
+        let session = jar.ac_session || '';
+        const [id, signature] = session.split('.');
+        if (!id || !/^[A-Za-z0-9_-]{21}$/.test(id) || !signature || !secureEqual(signature, sign(id, beaconSecret))) {
+          const fresh = randomId(); session = `${fresh}.${sign(fresh, beaconSecret)}`;
+          res.setHeader('Set-Cookie', `ac_session=${session}; HttpOnly; SameSite=Lax; Path=/; Max-Age=1800${new URL(options.publicBaseUrl).protocol === 'https:' ? '; Secure' : ''}`);
+        }
+        const expires = String(now() + 30 * 60_000);
+        const token = `${expires}.${sign(`${shortId}:${session}:${expires}`, beaconSecret)}`;
+        const nonce = randomBytes(18).toString('base64');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+          'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; img-src https: data:; media-src https://stream.mux.com blob:; connect-src 'self' https://*.mux.com https://*.litix.io; frame-src https://calendly.com https://*.calendly.com; font-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` });
+        return res.end(landingPage(campaign, video, token, internal).replaceAll('BEACON_NONCE', nonce));
+      }
+      if (path === '/e' && method === 'POST') {
+        if (internal || isBot(req.headers['user-agent'] ?? '')) return json(res, { accepted: false }, 202);
+        const input = await body(req);
+        const video = typeof input.shortId === 'string' ? store.getVideo(input.shortId) : undefined;
+        const session = jar.ac_session ?? '';
+        const [sessionId, sessionSig] = session.split('.');
+        const [expires, signature] = String(input.token ?? '').split('.');
+        const origin = req.headers.origin;
+        const campaign = video && store.campaign(video.campaignId);
+        const expectedOrigin = campaign && `${new URL(options.publicBaseUrl).protocol}//${req.headers.host}`;
+        if (!video?.playbackId || !campaign || !hostMatches(campaign) || !sessionId || !sessionSig || !secureEqual(sessionSig, sign(sessionId, beaconSecret)) || !signature || !Number.isFinite(Number(expires)) || Number(expires) < now() || Number(expires) > now() + 30 * 60_000 || !secureEqual(signature, sign(`${input.shortId}:${session}:${expires}`, beaconSecret)) || (origin && origin !== expectedOrigin) || !['VIEWED', 'STARTED', 'FINISHED'].includes(input.type) || (input.type === 'FINISHED' && !(Number.isFinite(input.progress) && input.progress >= .95 && input.progress <= 1.05))) return json(res, { accepted: false }, 202);
+        return json(res, store.track(input.shortId, input.type, sessionId), 202);
+      }
+      res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(statusPage('Seite nicht gefunden'));
+    } catch (error) {
+      if (res.headersSent) return res.end();
+      if (error instanceof HttpError) return json(res, error.body, error.status);
+      // Never include request bodies, target URLs, query strings or exception messages in responses/logs.
+      json(res, { error: 'internal_error' }, 500);
+    }
+  });
+  server.requestTimeout = 30_000; server.headersTimeout = 15_000;
+  return { server, store, close: async () => { if (timer) clearInterval(timer); await new Promise<void>((done, reject) => server.close(e => e ? reject(e) : done())); store.db.close(); } };
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const { DATA_DIR, PUBLIC_BASE_URL, API_KEYS, WORKER_TOKEN, INTERNAL_VIEW_TOKEN } = process.env;
+  if (!PUBLIC_BASE_URL || !API_KEYS || !WORKER_TOKEN || !INTERNAL_VIEW_TOKEN) throw Error('PUBLIC_BASE_URL, API_KEYS, WORKER_TOKEN and INTERNAL_VIEW_TOKEN are required');
+  const app = createApp({ dataDir: DATA_DIR, publicBaseUrl: PUBLIC_BASE_URL, apiKeys: API_KEYS.split(',').map(k => k.trim()), workerToken: WORKER_TOKEN, internalViewToken: INTERNAL_VIEW_TOKEN });
+  app.server.listen(Number(process.env.PORT ?? 3000), process.env.HOST ?? '127.0.0.1', () => console.log('ac-video server listening'));
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { void app.close().then(() => process.exit(0)); });
+}

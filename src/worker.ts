@@ -2,14 +2,14 @@ import { createReadStream } from 'node:fs';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { type Campaign, ensureDataDirectory } from './model.js';
+import { type Campaign, ensureDataDirectory, randomId } from './model.js';
 import { dataDirectory, loadCampaign, LocalRenderer, RenderError, Semaphore, type RenderResult } from './render.js';
 
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-interface MuxAsset { id: string; status: string; duration?: number; passthrough?: string; playback_ids?: { id: string; policy: string }[] }
+interface MuxAsset { id: string; status: string; duration?: number; passthrough?: string; playback_ids?: { id: string; policy: string }[]; static_renditions?: { files?: { name?: string; ext?: string; resolution?: string; status?: string }[] } }
 interface MuxUpload { id: string; url?: string; status?: string; asset_id?: string; new_asset_settings?: { passthrough?: string } }
-interface UploadState { creating?: boolean; uploadId?: string; assetId?: string; result?: MuxResult }
-export interface MuxResult { muxAssetId: string; playbackId: string; durationSec: number }
+interface UploadState { creating?: boolean; uploadId?: string; assetId?: string; staticRequested?: boolean; result?: MuxResult }
+export interface MuxResult { muxAssetId: string; playbackId: string; durationSec: number; videoFileUrl: string }
 export type UploadSlot = <T>(operation: () => Promise<T>) => Promise<T>;
 
 export class MuxClient {
@@ -61,14 +61,32 @@ export class MuxClient {
     }
   }
   private async ready(state: UploadState, videoId: string): Promise<MuxResult | undefined> {
-    if (state.result) return state.result;
+    if (state.result?.videoFileUrl) return state.result;
     if (!state.assetId) return;
     const asset: MuxAsset = (await this.request(`/assets/${encodeURIComponent(state.assetId)}`)).data;
     if (asset.status === 'errored') { await rm(this.stateFile(videoId), { force: true }); throw new Error('mux_asset_errored'); }
     if (asset.status !== 'ready') return;
     const playback = asset.playback_ids?.find(item => item.policy === 'public')?.id;
     if (!playback || !Number.isFinite(asset.duration) || Number(asset.duration) <= 0) throw new Error('mux_ready_asset_missing_playback');
-    const result = { muxAssetId: asset.id, playbackId: playback, durationSec: Number(asset.duration) };
+    const rendition = asset.static_renditions?.files?.find(file => file.resolution === 'highest');
+    if (!rendition) {
+      if (!state.staticRequested) {
+        state.staticRequested = true; await this.save(videoId, state);
+        try { await this.request(`/assets/${encodeURIComponent(asset.id)}/static-renditions`, { method: 'POST', body: JSON.stringify({ resolution: 'highest' }) }); }
+        catch (error) {
+          const status = error instanceof Error ? Number(error.message.match(/^mux_http_(\d+)$/)?.[1]) : NaN;
+          if (status >= 400 && status < 500 && status !== 408) {
+            state.staticRequested = false; await this.save(videoId, state); throw error;
+          }
+          // shortcut: unresolved create intents await provider reconciliation; retry creation only after confirming no rendition exists.
+        }
+      }
+      return;
+    }
+    if (['errored', 'skipped'].includes(rendition.status || '')) throw new Error('mux_mp4_failed');
+    if (rendition.status !== 'ready') return;
+    if (rendition.ext !== 'mp4' || !/^[A-Za-z0-9_-]+\.mp4$/.test(rendition.name || '')) throw new Error('mux_invalid_mp4_filename');
+    const result = { muxAssetId: asset.id, playbackId: playback, durationSec: Number(asset.duration), videoFileUrl: `https://stream.mux.com/${playback}/${rendition.name}` };
     await this.save(videoId, { ...state, result });
     return result;
   }
@@ -94,6 +112,21 @@ export class MuxClient {
       await (this.options.sleep || pause)(this.options.pollMs ?? 2000);
     }
   }
+  async backfill(videoId: string, assetId: string, playbackId: string): Promise<MuxResult> {
+    if (!/^[A-Za-z0-9_-]{1,200}$/.test(assetId)) throw new Error('mux_invalid_asset_id');
+    const saved = await this.load(videoId);
+    const state: UploadState = { assetId, ...(saved?.assetId === assetId && saved.staticRequested ? { staticRequested: true } : {}) };
+    const started = Date.now();
+    for (;;) {
+      const result = await this.ready(state, videoId);
+      if (result) {
+        if (result.playbackId !== playbackId) throw new Error('mux_playback_mismatch');
+        return result;
+      }
+      if (Date.now() - started > (this.options.timeoutMs ?? 20 * 60_000)) throw new Error('mux_ready_timeout');
+      await (this.options.sleep || pause)(this.options.pollMs ?? 2000);
+    }
+  }
   async upload(videoId: string, file: string, withUploadSlot: UploadSlot = operation => operation()): Promise<MuxResult> {
     let state = await this.load(videoId);
     if (state?.creating && !state.uploadId && !state.assetId) {
@@ -106,8 +139,8 @@ export class MuxClient {
       state = await withUploadSlot(async () => {
         await this.save(videoId, { creating: true });
         // A persisted intent lets a restart recover the POST/ledger boundary by passthrough.
-        const response = await this.request('/uploads', { method: 'POST', body: JSON.stringify({ new_asset_settings: { video_quality: 'basic', playback_policies: ['public'], max_resolution_tier: '1080p', passthrough: videoId }, timeout: 3600 }) });
-        const created = { uploadId: response.data.id };
+        const response = await this.request('/uploads', { method: 'POST', body: JSON.stringify({ new_asset_settings: { video_quality: 'basic', playback_policies: ['public'], max_resolution_tier: '1080p', passthrough: videoId, static_renditions: [{ resolution: 'highest' }] }, timeout: 3600 }) });
+        const created = { uploadId: response.data.id, staticRequested: true };
         if (!created.uploadId) throw new Error('mux_upload_missing_id');
         await this.save(videoId, created);
         return created;
@@ -142,10 +175,12 @@ export class MuxClient {
 export interface WorkerJob { id: string; campaignId: string; variables: Record<string, unknown>; campaign: Campaign; leaseToken: string }
 interface Renderer { render(options: { campaignDir: string; variables: Record<string, unknown>; outputPath?: string }): Promise<RenderResult>; close?(): Promise<void> }
 export interface WorkerOptions { serverUrl: string; workerToken: string; campaignsDir: string; dataDir: string; renderParallel?: number; screenshotParallel?: number; uploadParallel?: number; batchSize?: number; keepOutput?: boolean; mux: Pick<MuxClient, 'resume' | 'upload'>; renderer?: Renderer; log?: (message: string) => void }
+class WorkerEnvironmentError extends Error {}
 
 export class Worker {
   private renderer: Renderer;
   private uploads: Semaphore;
+  private claimsPausedUntil = 0;
   constructor(private options: WorkerOptions) {
     ensureDataDirectory(options.dataDir); ensureDataDirectory(path.join(options.dataDir, 'worker-output'));
     this.renderer = options.renderer || new LocalRenderer(options.dataDir, options.renderParallel ?? 2, options.screenshotParallel ?? 3);
@@ -159,24 +194,50 @@ export class Worker {
   private async process(job: WorkerJob): Promise<void> {
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(job.id)) { this.options.log?.('invalid job id'); return; }
     let output = path.join(this.options.dataDir, 'worker-output', `${job.id}.mp4`);
+    const captureFile = output + '.capture.json';
     try {
+      try {
+        ensureDataDirectory(this.options.dataDir); ensureDataDirectory(path.dirname(output));
+        const writable = output + '.' + randomId(8) + '.writable';
+        await writeFile(writable, '', { flag: 'wx', mode: 0o600 }); await rm(writable);
+      } catch { throw new WorkerEnvironmentError('worker_data_unavailable'); }
       let result = await this.options.mux.resume(job.id);
+      let backgroundRecordedAt: string;
       if (!result) {
         if (!/^[A-Za-z0-9_-]{1,100}$/.test(job.campaignId)) throw new Error('invalid_campaign_id');
         const campaignDir = path.join(this.options.campaignsDir, job.campaignId);
-        const { campaign } = await loadCampaign(campaignDir);
+        let campaign: Campaign;
+        try {
+          ({ campaign } = await loadCampaign(campaignDir));
+        } catch { throw new WorkerEnvironmentError('worker_environment_unavailable'); }
         // Ignore server timestamps while refusing to render stale local campaign assets/settings.
         const { createdAt: _localDate, archived: _localArchived, ...local } = campaign;
         const { createdAt: _remoteDate, archived: _remoteArchived, durationSec: _remoteDuration, ...remote } = job.campaign as Campaign & { durationSec?: number };
-        if (!isDeepStrictEqual(local, remote)) throw new Error('campaign_template_mismatch');
+        if (!isDeepStrictEqual(local, remote)) throw new WorkerEnvironmentError('campaign_template_mismatch');
         const rendered = await this.renderer.render({ campaignDir, variables: job.variables, outputPath: output });
         output = rendered.path;
+        backgroundRecordedAt = rendered.backgroundRecordedAt;
+        await writeFile(captureFile + '.tmp', JSON.stringify({ backgroundRecordedAt }), { mode: 0o600 });
+        await rename(captureFile + '.tmp', captureFile);
         result = await this.options.mux.upload(job.id, rendered.path, operation => this.uploads.run(operation));
+      } else {
+        // shortcut: uploads predating capture metadata need manual reconciliation; never invent their recording time.
+        try { ({ backgroundRecordedAt } = JSON.parse(await readFile(captureFile, 'utf8'))); }
+        catch { throw new WorkerEnvironmentError('worker_missing_capture_time'); }
       }
-      await this.server(`/worker/${encodeURIComponent(job.id)}/complete`, { ...result, leaseToken: job.leaseToken });
+      if (typeof backgroundRecordedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(backgroundRecordedAt) || !Number.isFinite(Date.parse(backgroundRecordedAt)) || new Date(backgroundRecordedAt).toISOString() !== backgroundRecordedAt) throw new WorkerEnvironmentError('worker_missing_capture_time');
+      await this.server(`/worker/${encodeURIComponent(job.id)}/complete`, { ...result, backgroundRecordedAt, leaseToken: job.leaseToken });
+      await rm(captureFile, { force: true });
       if (output && !this.options.keepOutput) await rm(output, { force: true });
       this.options.log?.(`completed ${job.id}`);
     } catch (error) {
+      if (error instanceof WorkerEnvironmentError) {
+        this.claimsPausedUntil = Date.now() + 60_000;
+        try { await this.server(`/worker/${encodeURIComponent(job.id)}/release`, { leaseToken: job.leaseToken }); }
+        catch { this.options.log?.(`lease release deferred ${job.id}`); }
+        this.options.log?.(`environment unavailable ${job.id}: ${error.message}; claims paused 60s`);
+        return;
+      }
       const reason = error instanceof RenderError ? error.reason : error instanceof Error && /^[a-z_]+(?:_[0-9]+)?$/.test(error.message) ? error.message : 'worker_error';
       try { await this.server(`/worker/${encodeURIComponent(job.id)}/fail`, { reason, leaseToken: job.leaseToken }); }
       catch { this.options.log?.(`lease completion deferred ${job.id}`); }
@@ -185,6 +246,7 @@ export class Worker {
     }
   }
   private async claim(limit: number): Promise<WorkerJob[]> {
+    if (Date.now() < this.claimsPausedUntil) return [];
     const response = await this.server('/worker/claim', { limit });
     const jobs: WorkerJob[] = Array.isArray(response) ? response : response.jobs;
     if (!Array.isArray(jobs) || jobs.length > limit) throw new Error('invalid_claim_response');

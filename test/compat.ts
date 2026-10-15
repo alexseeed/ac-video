@@ -20,11 +20,11 @@ const sourceRoots = {
   cockpit: '/Users/alexanderheeg/Developer/ac-cockpit-s02-fix2',
 };
 const sourceFiles = {
-  agency: ['src/agency_anreicherung/clay_callback.py', 'src/agency_anreicherung/normalization.py', 'src/agency_anreicherung/clients/clay.py', 'deploy/export_warm_pitchlane_rendered_csv.py'],
+  agency: ['src/agency_anreicherung/clay_callback.py', 'src/agency_anreicherung/normalization.py', 'src/agency_anreicherung/clients/clay.py', 'src/agency_anreicherung/clients/instantly.py', 'src/agency_anreicherung/clients/dfy_platform.py', 'deploy/export_warm_pitchlane_rendered_csv.py'],
   cockpit: ['src/server/legacy-ports/pitchlane/parse.ts'],
 };
 
-// Copy only the five required source files; never traverse local configuration,
+// Copy only the required source files; never traverse local configuration,
 // databases, dependencies, secrets or other repository contents.
 for (const name of Object.keys(sourceRoots) as (keyof typeof sourceRoots)[]) {
   for (const filename of sourceFiles[name]) {
@@ -78,7 +78,7 @@ try {
   const jobs = store.claim(1);
   assert.equal(jobs.length, 1);
   const job = jobs[0];
-  store.complete(job.id, { muxAssetId: 'fixture-asset', playbackId: 'fixture-playback', durationSec: 12, leaseToken: job.leaseToken });
+  store.complete(job.id, { muxAssetId: 'fixture-asset', playbackId: 'fixture-playback', videoFileUrl: 'https://stream.mux.com/fixture-playback/highest.mp4', backgroundRecordedAt: new Date(now - 1000).toISOString(), durationSec: 12, leaseToken: job.leaseToken });
   const video = store.getVideo(job.shortId);
   assert.ok(video);
   payloads = Object.fromEntries(triggers.map(trigger => [trigger, store.payload(video, trigger, new Date(now).toISOString())]));
@@ -138,42 +138,46 @@ const normalizers = isolated(process.execPath, ['--no-warnings', '--experimental
 for (const trigger of triggers) {
   const payload = payloads[trigger];
   const video = payload.video;
+  const rawVideo = payload.rawVideo ?? video;
   assert.deepEqual(video.originalRow, row, `${trigger}: original import row must remain unchanged`);
-  for (const key of Object.keys(row)) {
-    assert.deepEqual(video.variables[key], row[key], `${trigger}: variables.${key}`);
-    assert.deepEqual(video._backupVariables[key], row[key], `${trigger}: _backupVariables.${key}`);
-  }
+  assert.equal(Object.hasOwn(video, 'variables'), false, `${trigger}: lead-schema import must not expose variables`);
+  assert.equal(Object.hasOwn(rawVideo, 'variables'), false, `${trigger}: raw lead-schema import must not expose variables`);
+  assert.deepEqual(rawVideo._backupVariables, { website_0: row.website_0, website_4: row.website_4 }, `${trigger}: backup contains only campaign schema variables`);
   assert.equal(agency[trigger].email, row.email, `${trigger}: Agency email`);
-  assert.equal(agency[trigger].video_url, trigger === 'VIDEO_RENDERED' ? payload.viewerUrl : '', `${trigger}: Agency extraction follows native media availability`);
+  assert.equal(agency[trigger].video_url, trigger === 'VIDEO_RENDERED' ? video.videoUrl : '', `${trigger}: Agency extraction follows native media availability`);
   for (const key of ['dfyTag', 'instantly_campaign_id', 'close_lead_id']) {
     assert.equal(agency[trigger].merged[key], row[key], `${trigger}: Agency ${key}`);
   }
   assert.equal(agency[trigger].merged.campaignId, campaign.id);
-  assert.equal(agency[trigger].merged._id, video._id);
+  assert.equal(agency[trigger].merged.id ?? agency[trigger].merged._id, video.id ?? video._id);
   if (trigger === 'VIDEO_RENDERED') assert.equal(agency[trigger].thumbnail_embed, video.thumbnailEmbed);
   const cockpit = normalizers[trigger].cockpit;
-  assert.equal(cockpit.normalizedEmail, row.email);
+  assert.equal(cockpit.normalizedEmail, null, `${trigger}: DFY PII must not enter Cockpit variables`);
   assert.equal(cockpit.campaignId, campaign.id);
-  // This unchanged parser reads video.id, never native video._id. Keep the native
-  // field set and report the same missing field as the captured vendor payloads.
-  assert.equal(cockpit.videoId, null);
+  // Native lifecycle events expose id; native tracking events expose _id.
+  assert.equal(cockpit.videoId, video.id ?? null);
   assert.equal(cockpit.campaignName, null);
   assert.equal(cockpit.videoShortId, video.shortId);
   assert.equal(cockpit.trigger, trigger);
   assert.equal(cockpit.occurredAt, new Date(now).toISOString());
   const normalized = normalizers[trigger].n8n;
-  assert.equal(normalized.email, row.email);
-  assert.equal(normalized.should_process, true);
-  assert.equal(normalized.viewer_url, payload.viewerUrl);
-  assert.equal(normalized.source_video_id, video._id);
+  assert.equal(normalized.email, '');
+  assert.equal(normalized.should_process, false, `${trigger}: DFY import must not trigger n8n CRM writes`);
+  assert.equal(normalized.viewer_url, payload.viewerUrl ?? '');
+  assert.equal(normalized.source_video_id, video.id ?? video._id);
   assert.equal(normalized.source_trigger, trigger);
-  assert.equal(normalized.clay_fields['Company Name'], row.company_name);
-  assert.equal(normalized.clay_fields.Website, row.website_0);
-  assert.equal(normalized.clay_fields['Full Name'], `${row.first_name} ${row.last_name}`);
-  const line = trigger === 'VIDEO_FINISHED' ? 'Hat das Pitchlane Video ZU ENDE angesehen: ' : 'Hat das Pitchlane Video angesehen: ';
-  assert.equal(normalized.existing_note, `${line}${payload.viewerUrl}\n\nWebsite: ${row.website_0}`);
-  assert.equal(normalized.fallback_note, `${line}${payload.viewerUrl}\nWebsite: ${row.website_0}`);
+  assert.equal(normalized.clay_fields['Company Name'], '');
+  assert.equal(normalized.clay_fields.Website, trigger === 'VIDEO_RENDERED' ? '' : row.website_0);
+  assert.equal(normalized.clay_fields['Full Name'].trim(), '');
 }
+assert.equal(agency.DFY_CALLBACK.result.ok, true);
+assert.equal(agency.DFY_CALLBACK.result.instantly_action, 'patched_existing');
+assert.equal(agency.DFY_CALLBACK.routing_reads, 1, 'DFY callback must validate current customer routing');
+assert.deepEqual(agency.DFY_CALLBACK.guards, [{ emails: [row.email], destination_campaign_id: row.instantly_campaign_id, operation: 'add' }]);
+assert.equal(agency.DFY_CALLBACK.calls.length, 2, 'DFY callback may only look up and PATCH the existing lead');
+assert.deepEqual(agency.DFY_CALLBACK.calls[1], { method: 'PATCH', path: '/api/v2/leads/lead_fixture', body: {
+  custom_variables: { ...agency.DFY_CALLBACK.existing_variables, videoUrl: payloads.VIDEO_RENDERED.video.videoUrl, thumbnailEmbed: payloads.VIDEO_RENDERED.video.thumbnailEmbed },
+} });
 // The observed A2 sample has backup fields but no video.variables or video.id.
 // Preserve this evidence instead of presenting inferred aliases as vendor data.
 assert.equal(agency.OBSERVED_VIEWED.email, 'person@example.invalid');
@@ -183,28 +187,28 @@ assert.equal(normalizers.OBSERVED_VIEWED.cockpit.normalizedEmail, null);
 assert.equal(normalizers.OBSERVED_VIEWED.cockpit.videoId, null);
 for (const name of nativeNames) {
   const native = payloads[name]; const parsed = normalizers[name];
-  assert.equal(parsed.cockpit.videoId, null, `${name}: native _id is not consumed by Cockpit`);
+  assert.equal(parsed.cockpit.videoId, native.video.id ?? null, `${name}: Cockpit consumes public id, not raw _id`);
   assert.equal(parsed.cockpit.campaignName, null, `${name}: native nested campaignName is not consumed by Cockpit`);
   assert.equal(parsed.cockpit.normalizedEmail, null, `${name}: captures do not have video.variables`);
   assert.equal(parsed.cockpit.campaignId, native.video.campaignId);
   assert.equal(parsed.cockpit.videoShortId, native.video.shortId);
   assert.equal(parsed.cockpit.trigger, native.event);
-  assert.equal(parsed.n8n.viewer_url, native.viewerUrl);
-  assert.equal(parsed.n8n.source_video_id, native.video._id);
-  assert.equal(parsed.n8n.email, native.video._backupVariables.email ?? '');
-  assert.equal(parsed.n8n.should_process, Boolean(native.video._backupVariables.email));
-  assert.equal(agency[name].video_url, '', `${name}: Agency viewer extractor does not consume native viewerUrl`);
+  assert.equal(parsed.n8n.viewer_url, native.viewerUrl ?? '');
+  assert.equal(parsed.n8n.source_video_id, native.video.id ?? native.video._id);
+  assert.equal(parsed.n8n.email, native.video._backupVariables?.email ?? '');
+  assert.equal(parsed.n8n.should_process, Boolean(native.video._backupVariables?.email));
+  assert.equal(agency[name].video_url, native.event === 'VIDEO_RENDERED' ? native.video.videoUrl : '', `${name}: Agency reads actual render media and ignores root viewerUrl`);
 }
 const sha256 = async (filename: string) => createHash('sha256').update(await readFile(filename)).digest('hex');
 const report = {
-  ok: true, generatedTriggers: 4, observedSamples: 1, nativeSamples: nativeNames.length, recipientParsers: ['Agency render extraction', 'Agency viewer extraction', 'Agency rendered CSV export', 'Cockpit parser/normalizers', 'n8n Viewed/Finished jsCode'],
+  ok: true, generatedTriggers: 4, observedSamples: 1, nativeSamples: nativeNames.length, recipientParsers: ['Agency render extraction', 'Agency DFY render callback with mocked HTTP and write guard', 'Agency viewer extraction', 'Agency rendered CSV export', 'Cockpit parser/normalizers', 'n8n Viewed/Finished jsCode'],
   isolation: 'env -i; macOS sandbox-exec deny network*; Python -I -S -B; no config/settings module import',
-  runDir, payloadPath, publicListPath, sourceHashes: { agency: await sha256(path.join(runDir, 'agency/src/agency_anreicherung/clay_callback.py')), agencyExport: await sha256(exportSource), cockpit: await sha256(parserPath), n8nViewed: createHash('sha256').update(codes.viewed).digest('hex'), n8nFinished: createHash('sha256').update(codes.finished).digest('hex') },
+  runDir, payloadPath, publicListPath, sourceHashes: { agency: await sha256(path.join(runDir, 'agency/src/agency_anreicherung/clay_callback.py')), agencyDfyRouting: await sha256(path.join(runDir, 'agency/src/agency_anreicherung/clients/dfy_platform.py')), agencyLeadPatch: await sha256(path.join(runDir, 'agency/src/agency_anreicherung/clients/instantly.py')), agencyExport: await sha256(exportSource), cockpit: await sha256(parserPath), n8nViewed: createHash('sha256').update(codes.viewed).digest('hex'), n8nFinished: createHash('sha256').update(codes.finished).digest('hex') },
   limits: [
-    'Agency handlers require settings/DB/providers; the exact extraction prefixes and their pure helpers are AST-isolated from the copied source, before any side effects.',
-    'Native captures have video._id and video.campaignName; Cockpit reads video.id and root campaignName only. Both native and generated payloads yield null videoId/campaignName. No compatibility aliases are added.',
-    'The four native captures and observed A2 sample have no video.variables; Cockpit also yields null email for them. Generated imports retain variables as explicitly required by phase 2.',
-    'Webhook media fields occur on VIDEO_RENDERED only. Viewer callbacks use root viewerUrl, exactly as native captures do. Rendered public list rows also carry media for the CSV exporter.',
+    'Agency regular/viewer extraction prefixes are AST-isolated before DB/provider side effects. The full DFY handler and real routing/lead helpers execute against synthetic HTTP responses and a mocked write guard; no config/settings module is imported.',
+    'Cockpit reads public video.id for CREATED/RENDERED and does not consume raw video._id for tracking. It reads campaignName only from the root, so nested native/generated campaignName yields null.',
+    'Lead-schema imports omit variables and keep only campaign website schema variables in raw _backupVariables. DFY fields remain in originalRow for Agency; Cockpit receives no DFY email and n8n correctly declines CRM processing.',
+    'CREATED/RENDERED use public video plus rawVideo; viewer callbacks use raw video plus root viewerUrl. Rendered public list rows carry media for the CSV exporter.',
     'The CSV export uses the actual local HTTP list response and exact AST-isolated ready/pending loops; settings, HTTP fetching and CSV file I/O are excluded.',
     'Agency viewer extraction reads videoUrl aliases and ignores root viewerUrl; it yields an empty video_url for both native captures and generated viewer events. Agency rendered video URL and thumbnail/DFY extraction remain intact.',
     'Cockpit does not consume media/DFY fields; n8n does not consume thumbnailEmbed/DFY binding. Those remain intact for the actual Agency DFY extractor.',
@@ -214,4 +218,4 @@ const report = {
 };
 await writeFile(path.join(runDir, 'report.json'), JSON.stringify(report, null, 2));
 await writeFile(path.join(compatRoot, 'report.json'), JSON.stringify(report, null, 2));
-console.log(`compat: PASS — actual public video list through Agency CSV export + 4 server-generated triggers + ${nativeNames.length} native captures + observed A2 sample through unchanged recipient parsers; native Cockpit gaps recorded; report ${path.join(compatRoot, 'report.json')}`);
+console.log(`compat: PASS — DFY render callback with mocked writes + actual public video list through Agency CSV export + 4 server-generated triggers + ${nativeNames.length} native captures + observed A2 sample through unchanged recipient parsers; DFY PII remains outside backup variables; report ${path.join(compatRoot, 'report.json')}`);

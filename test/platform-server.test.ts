@@ -26,7 +26,7 @@ async function setup(t: any) {
   const ready = () => {
     const created = app.store.upsertVideo(campaignId, { variables: lead });
     const job = app.store.claim(1)[0];
-    app.store.complete(job.id, { muxAssetId: 'fixture-asset', playbackId: 'fixture-playback', durationSec: 12, leaseToken: job.leaseToken });
+    app.store.complete(job.id, { muxAssetId: 'fixture-asset', playbackId: 'fixture-playback', videoFileUrl: 'https://stream.mux.com/fixture-playback/highest.mp4', backgroundRecordedAt: '2026-10-15T00:00:00.000Z', durationSec: 12, leaseToken: job.leaseToken });
     return created;
   };
   return { ...app, request, ready, advance: (ms: number) => { time += ms; } };
@@ -61,11 +61,11 @@ test('campaign/video endpoints project safe contract fields, filter and paginate
   const app = await setup(t), video = app.ready();
   app.store.upsertVideo(campaignId, { variables: { ...lead, email: 'second@example.invalid', first_name: 'Grace', company_name: 'Other' }, queueForRender: false });
   // Raw rows and operational paths may contain sensitive data; only variables are lead sources.
-  const stored = app.store.video(video.id); stored.originalRow.email = 'raw-only@example.invalid'; stored.localPath = '/private/worker/recording.mp4';
+  const stored = app.store.video(video.id); assert.ok(typeof stored.originalRow === 'object'); stored.originalRow.email = 'raw-only@example.invalid'; stored.localPath = '/private/worker/recording.mp4';
   app.store.db.prepare('UPDATE videos SET data=? WHERE id=?').run(JSON.stringify(stored), video.id);
   const list = await (await app.request('/api/platform/v1/campaigns')).json();
   const campaign = list.find((c: any) => c.id === campaignId);
-  assert.deepEqual(campaign.counts, { total: 2, created: 1, queued: 0, rendering: 0, rendered: 1, failed: 0 });
+  assert.deepEqual(campaign.counts, { total: 2, created: 1, queued: 0, rendering: 0, rendered: 1, failed: 0, cancelled: 0 });
   assert.equal(campaign.pageCount, 3); assert.equal(campaign.durationSec, 12);
   assert.equal(campaign.domain, null);
   assert.doesNotMatch(JSON.stringify(list), /base\.mp4|page2\.png|private/);
@@ -96,7 +96,7 @@ test('stats use UTC calendar dates, event session dedupe, campaign joins and uni
   }
   const response = await app.request(route('/stats?from=2026-10-15&to=2026-10-15'));
   assert.equal(response.status, 200); const stats = await response.json();
-  assert.deepEqual(stats.videos, { total: 1, rendered: 1 });
+  assert.deepEqual(stats.videos, { total: 1, rendered: 1, cancelled: 0 });
   assert.deepEqual(stats.events, { VIDEO_VIEWED: 1, VIDEO_STARTED: 1, VIDEO_FINISHED: 1 });
   assert.deepEqual(stats.uniqueVideos, { viewed: 1, started: 1, finished: 1 });
   assert.deepEqual(stats.daily, [{ date: '2026-10-15', views: 1, starts: 1, finishes: 1 }]);
@@ -150,7 +150,7 @@ test('retry is idempotent for queued work, permits failed/unqueued created video
   for (let i = 0; i < 2; i++) { const retry = app.store.claim(1)[0]; app.store.fail(retry.id, 'render_failed', retry.leaseToken); }
   const retried = await (await app.request(path, 'POST')).json(); assert.equal(retried.status, 'queued'); assert.equal(retried.attempts, 0);
   const resumed = app.store.claim(1)[0];
-  app.store.complete(resumed.id, { muxAssetId: 'asset', playbackId: 'playback', durationSec: 12, leaseToken: resumed.leaseToken });
+  app.store.complete(resumed.id, { muxAssetId: 'asset', playbackId: 'playback', videoFileUrl: 'https://stream.mux.com/playback/highest.mp4', backgroundRecordedAt: '2026-10-15T00:00:00.000Z', durationSec: 12, leaseToken: resumed.leaseToken });
   assert.equal((await app.request(path, 'POST')).status, 409);
 });
 

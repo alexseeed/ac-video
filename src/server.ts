@@ -2,7 +2,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Store, HttpError, maskUrl } from './store.js';
+import { Store, HttpError, maskUrl, dispatchEnabled } from './store.js';
 export { maskUrl };
 import { ensureDataDirectory, randomId, safeHttpUrl, validateCampaign, videoBaseUrl } from './model.js';
 import { cookies, isBot, landingPage, secureEqual, sign, statusPage } from './landing.js';
@@ -32,12 +32,13 @@ function json(res: ServerResponse, value: unknown, status = 200, maxBytes = /^\/
   res.end(serialized);
 }
 export async function dispatchOutbox(store: Store): Promise<void> {
+  if (!dispatchEnabled()) return;
   const rows = store.dueOutbox(20);
   await Promise.allSettled(rows.map(async (row: any) => {
     try {
       const response = await fetch(row.webhookUrl, { method: 'POST', body: typeof row.payload === 'string' ? row.payload : JSON.stringify(row.payload),
-        headers: { 'Content-Type': 'application/json' }, redirect: 'manual', signal: AbortSignal.timeout(10_000) });
-      await response.body?.cancel();
+        headers: { 'Content-Type': 'application/json' }, redirect: 'manual', signal: AbortSignal.timeout(60_000) });
+      await response.body?.cancel().catch(() => {});
       if (response.status >= 200 && response.status < 300) store.outboxSuccess(row.id);
       else store.outboxFailure(row.id, `http_${response.status}`);
     } catch { store.outboxFailure(row.id, 'transport_error'); }
@@ -85,6 +86,9 @@ export function createApp(options: AppOptions) {
         if (typeof key !== 'string' || !options.apiKeys.filter(Boolean).some(k => secureEqual(k, key))) throw new HttpError(401, { error: 'unauthorized' });
         const route = path.slice('/api/platform/v1'.length);
         const respond = (value: unknown, status = 200) => json(res, value, status, 2 * 1024 * 1024);
+        if (route === '/ops' && method === 'GET') return respond(store.platformOps());
+        const requeue = route.match(/^\/webhooks\/([A-Za-z0-9_-]+)\/requeue$/);
+        if (requeue && method === 'POST') return respond(store.requeueWebhook(requeue[1], await body(req)));
         if (route === '/campaigns' && method === 'GET') return respond(store.platformCampaigns());
         if (route === '/webhooks') {
           if (method === 'GET') return respond(store.platformWebhooks());
@@ -98,7 +102,7 @@ export function createApp(options: AppOptions) {
             return respond(store.platformWebhookDelete(id), 204);
           }
         }
-        const match = route.match(/^\/campaigns\/([A-Za-z0-9_-]+)(?:\/(videos|stats|import)(?:\/([A-Za-z0-9_-]+)(?:\/(preview-ticket|retry))?)?)?$/);
+        const match = route.match(/^\/campaigns\/([A-Za-z0-9_-]+)(?:\/(videos|stats|import)(?:\/([A-Za-z0-9_-]+)(?:\/(preview-ticket|retry|cancel))?)?)?$/);
         if (match) {
           const [, campaignId, action, videoId, operation] = match;
           if (!action && method === 'GET') return respond(store.platformCampaign(campaignId));
@@ -110,6 +114,7 @@ export function createApp(options: AppOptions) {
             if (videoId && !operation && method === 'GET') return respond(store.platformVideo(campaignId, videoId));
             if (videoId && method === 'POST') {
               if (operation === 'retry') return respond(store.retryVideo(campaignId, videoId));
+              if (operation === 'cancel') return respond(store.cancelVideo(campaignId, videoId));
               if (operation === 'preview-ticket') {
                 store.platformVideo(campaignId, videoId);
                 const video = store.video(videoId);
@@ -165,10 +170,14 @@ export function createApp(options: AppOptions) {
         return json(res, { success: true, id: input.campaign.id });
       }
       if (path === '/worker/claim' && method === 'POST') { authorizeWorker(); return json(res, store.claim((await body(req)).limit ?? 2)); }
-      const job = path.match(/^\/worker\/([A-Za-z0-9_-]+)\/(complete|fail)$/);
+      if (path === '/worker/missing-mp4' && method === 'GET') { authorizeWorker(); return json(res, store.missingMp4(Number(url.searchParams.get('limit') ?? 100))); }
+      const job = path.match(/^\/worker\/([A-Za-z0-9_-]+)\/(complete|fail|release|mp4)$/);
       if (job && method === 'POST') {
         authorizeWorker(); const input = await body(req);
-        return json(res, job[2] === 'complete' ? store.complete(job[1], input) : store.fail(job[1], input.reason, input.leaseToken));
+        if (job[2] === 'complete') return json(res, store.complete(job[1], input));
+        if (job[2] === 'release') return json(res, store.release(job[1], input));
+        if (job[2] === 'mp4') return json(res, store.backfillMp4(job[1], input));
+        return json(res, store.fail(job[1], input.reason, input.leaseToken));
       }
       const pageMatch = path.match(/^\/video\/([A-Za-z0-9]{12})$/);
       const thumbnailMatch = path.match(/^\/thumbnail\/([A-Za-z0-9]{12})\.(gif|jpg|png)$/);

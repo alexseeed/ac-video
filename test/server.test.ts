@@ -22,7 +22,7 @@ async function setup(t: any) {
   });
   const ready = () => {
     const video = app.store.upsertVideo(campaignFixture().id, { variables: { website_0: 'http://localhost', website_4: 'http://localhost', first_name: '<script>alert("x")</script>', company_name: '<img src=x onerror=alert(1)>', email: 'fixture@example.invalid' } });
-    const job = app.store.claim(1)[0]; app.store.complete(job.id, { muxAssetId: 'asset-local', playbackId: 'playback-local', durationSec: 12, leaseToken: job.leaseToken });
+    const job = app.store.claim(1)[0]; app.store.complete(job.id, { muxAssetId: 'asset-local', playbackId: 'playback-local', videoFileUrl: 'https://stream.mux.com/playback-local/highest.mp4', backgroundRecordedAt: '2026-10-15T00:00:00.000Z', durationSec: 12, leaseToken: job.leaseToken });
     return video;
   };
   return { ...app, request, ready, advance: (n: number) => time += n };
@@ -46,9 +46,43 @@ test('HTTP API auth, shapes, headers, invalid JSON and authenticated webhook dis
   assert.equal((await app.request(`/admin/campaigns/${id}`, { method: 'PUT', headers: { authorization: `Bearer ${workerToken}` }, body: '{}' })).status, 400);
   const imported = await (await app.request(`/api/public/v1/campaigns/${id}/videos/import/v2`, { method: 'POST', headers: auth, body: JSON.stringify({ importId: 'http-fixture', videos: [{ capture_url: 'http://localhost', email: 'offline@example.invalid', dfyTag: 'fixture-binding' }], queueAllVideosForRender: true, duplicateIdentifierField: 'email' }) })).json();
   assert.deepEqual(imported, { importId: 'http-fixture', inserted: 1, upserted: 0, duplicates: 0, invalidRows: 0, variableIssues: null, testVideoQueued: false });
-  const listed = await (await app.request(`/api/public/v1/campaigns/${id}/videos?limit=100&offset=0`, { headers: auth })).json(); assert.equal(listed.count, 1); assert.equal(listed.videos[0].variables.dfyTag, 'fixture-binding');
+  const listed = await (await app.request(`/api/public/v1/campaigns/${id}/videos?limit=100&offset=0`, { headers: auth })).json(); assert.equal(listed.count, 1); assert.equal(listed.videos[0].originalRow.dfyTag, 'fixture-binding');
   assert.equal((await app.request(`/admin/campaigns/${id}`, { method: 'PUT', headers: { authorization: `Bearer ${workerToken}` }, body: JSON.stringify({ campaign: {}, durationSec: 12 }) })).status, 400);
   const response = await app.request('/api/public/v1/webhooks?webhookUrl=' + encodeURIComponent(input.webhookUrl) + '&trigger=VIDEO_VIEWED', { method: 'DELETE', headers: auth }); assert.equal(response.status, 204);
+});
+
+test('single video POST separates row metadata from variables and deduplicates by originalUid', async t => {
+  const app = await setup(t); const id = campaignFixture().id;
+  const path = `/api/public/v1/campaigns/${id}/videos`;
+  const headers = { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' };
+  const schemaVariables = { website_0: 'https://x.example', website_4: 'https://x.example' };
+  const originalRow = { capture_url: 'https://x.example', originalUid: 'u1' };
+  const variables = { ...schemaVariables, originalUid: 'u1', originalRow: JSON.stringify(originalRow), originalRowIndex: 3 };
+  const response = await app.request(path, { method: 'POST', headers, body: JSON.stringify({ variables }) });
+  assert.equal(response.status, 200); const created = await response.json();
+  const stored = app.store.video(created.id);
+  assert.deepEqual(stored.variables, schemaVariables); assert.deepEqual(stored.explicitVariables, schemaVariables);
+  assert.deepEqual(stored.originalRow, originalRow); assert.equal(stored.originalRowIndex, 3); assert.equal(stored.originalUid, 'u1');
+  const event = JSON.parse((app.store.db.prepare("SELECT payload FROM events WHERE video_id=? AND trigger='VIDEO_CREATED'").get(created.id) as any).payload);
+  assert.deepEqual(event.video.originalRow, originalRow);
+  assert.deepEqual(event.rawVideo.variables, schemaVariables); assert.deepEqual(event.rawVideo._backupVariables, schemaVariables);
+  for (const trigger of ['VIDEO_RENDERED', 'VIDEO_VIEWED'] as const) {
+    const payload = app.store.payload(stored, trigger);
+    const raw = payload.rawVideo ?? payload.video;
+    assert.deepEqual(raw.variables, schemaVariables); assert.deepEqual(raw._backupVariables, schemaVariables);
+    assert.deepEqual(raw.originalRow, originalRow); assert.equal(raw.originalRowIndex, 3);
+  }
+  const listResponse = await app.request(path, { headers }); assert.equal(listResponse.status, 200);
+  const list = await listResponse.json(); assert.equal(list.count, 1);
+  assert.deepEqual(list.videos[0].variables, schemaVariables); assert.deepEqual(list.videos[0]._backupVariables, schemaVariables);
+  assert.deepEqual(list.videos[0].originalRow, originalRow); assert.equal(list.videos[0].originalRowIndex, 3);
+  const duplicate = await app.request(path, { method: 'POST', headers, body: JSON.stringify({ variables: { ...variables, originalRow: '{invalid json', originalRowIndex: '3' } }) });
+  assert.equal(duplicate.status, 200); assert.deepEqual(await duplicate.json(), created);
+  const updated = app.store.video(created.id);
+  assert.equal(updated.originalRow, '{invalid json'); assert.equal(updated.originalRowIndex, null);
+  assert.deepEqual(updated.variables, schemaVariables); assert.deepEqual(updated.explicitVariables, schemaVariables);
+  assert.equal(app.store.listVideos(id).count, 1);
+  assert.equal((app.store.db.prepare('SELECT count(*) n FROM events WHERE video_id=?').get(created.id) as any).n, 1);
 });
 
 test('Landing HTML escapes variables, enforces host, redirects fixed thumbnails; GET never tracks', async t => {

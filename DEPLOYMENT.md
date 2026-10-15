@@ -1,6 +1,6 @@
 # ac-video: vorbereiteter Betrieb
 
-Diese Anleitung ist für den späteren Controllerlauf. In Phase 2 wurden weder Docker, DNS, LaunchAgents, produktive Webhooks noch echte Mux-Aufrufe gestartet. Die Beispiele enthalten keine Zugangsdaten. Der Server braucht nur Node 22 und SQLite; ffmpeg, Chromium, Playwright und Mux-Tokens bleiben auf dem Air.
+Diese Anleitung ist für den späteren Controllerlauf. In Phase 4 wurden weder Docker, DNS, LaunchAgents, produktive Webhooks noch echte Mux-Aufrufe gestartet. Die Beispiele enthalten keine Zugangsdaten. Der Server braucht nur Node 22 und SQLite; ffmpeg, Chromium, Playwright und Mux-Tokens bleiben auf dem Air.
 
 ## Hostinger: DNS und Erststart
 
@@ -30,6 +30,40 @@ Im später autorisierten Plattformbetrieb `AC_VIDEO_API_ORIGIN=http://ac-video:3
 Vor einem Phase-3-Release Onlinebackup und Integritätsprüfung wie unten. Beim Start ergänzt der Server die Webhooktabelle um nullable `last_error_at`/`last_error_code` und übernimmt erhaltene Zustellfehler; vorhandene Events und Videos bleiben erhalten. Ein reiner Coderevert auf Phase 2b kann diese zusätzlichen Spalten ignorieren. Weiterhin die dokumentierten Rollbackprüfungen durchführen.
 
 Nach einem später autorisierten Deploy zusätzlich zum echten Player-Smoke: Health prüfen; aus dem Plattformcontainer mit serverseitigem Key Kampagnen, eine Videoliste und Stats (inklusive UTC-Tage `YYYY-MM-DD`, Standard 30, maximal 366) laden; fehlenden Header sowie Query-Key ablehnen lassen. Vorschau-Ticket ausstellen und für genau das Video im neuen Tab öffnen: Hinweis „Vorschau · Tracking deaktiviert“, kein gesetztes Cookie und keine zusätzlichen Events. Falsches Video und abgelaufenes Ticket müssen 403 liefern. Einen synthetischen Dry-Run auf unveränderte Video-/Import-/Eventzahlen prüfen. Retry/Import/Webhook-Schreibsmokes ausschließlich an gesonderten Testdaten nach eigener Betriebsfreigabe durchführen.
+
+## Phase 4: Zustellung, Rollback und Betriebsprüfung
+
+`DISPATCH_ENABLED` steht in `.env.example` auf `1` und wird von Compose an den Server übergeben. Für den Notstopp auf `0` setzen und den Server mit der geänderten Umgebung neu starten; die App lädt die Datei nicht selbst. Neue Zustellungen und Outbox-Claims pausieren ohne Versuchsverbrauch, Pending und Payloads bleiben erhalten. Bereits laufende HTTP-Requests können noch abschließen. Zum Fortsetzen auf `1` setzen und mit der aktualisierten Umgebung starten. Worker und Importe können während einer Zustellpause weiterlaufen, deshalb Queue und Outbox beobachten.
+
+Webhook-POSTs haben 60 s Timeout und 90 s Outbox-Lock. 4xx außer 408/429 sind fachliche Ablehnungen und werden mit ihrem HTTP-Status `rejected`; insbesondere kann der Agency-Rendercallback für Oktober ohne zugehörige Firma korrekt 422 melden. Transportfehler, 5xx, 408/429 behalten den Backoff bis `dead`. Requeue kann Empfängerwirkungen wiederholen; nur nach geklärtem Fehler und anhand eines passenden Zeitfensters auslösen. Hook-URLs und bestehende Callbackauth bleiben exakt erhalten; keine Herkunftsparameter, neuen Tokens oder Anbieterkennung in Reservierungsschlüsseln ergänzen.
+
+Alle folgenden Operationen verwenden serverseitig `X-Api-Key` an `/api/platform/v1`:
+
+| Operation | Vertrag und Zweck |
+|---|---|
+| `GET /ops` | Queuezahlen `created,queued,rendering,failed,cancelled` und ältestes `created/queued`, Worker `lastClaimAt/lastCompleteAt`, Outbox `pending,dead,rejected` und ältestes Pending sowie `dispatchEnabled`. `sending` zählt als Pending; fehlende Zeiten sind `null`. Keine Ziele oder Payloads. |
+| `POST /webhooks/:id/requeue` | Body `{"states":["dead","rejected"],"from":"2026-10-15T00:00:00.000Z","to":"2026-10-15T23:59:59.999Z"}`; inklusive Ereigniszeitfilter, Antwort `{"count":N}`. Nur gewählte terminale Zustände werden `pending` mit `attempts=0` und sofortiger Fälligkeit. Bei pausierter Zustellung bleiben sie erhalten. |
+| `POST /campaigns/:id/videos/:videoId/cancel` | Stoppt `created/queued` ohne aktive Lease idempotent mit `{"id":"…","status":"cancelled"}`. Kein Event und kein Zählen als `failed`; Listenfilter, Kampagnenzählung und Statistik führen `cancelled` separat. Aktive oder bereits fertige Jobs lassen sich so nicht abbrechen. |
+
+Für einen Anbieterrollback zuerst den tatsächlichen Produzenten/Worker anhalten und offene ac-video-Aufträge stornieren, bevor dieselbe Population erneut bei Pitchlane eingereicht wird. Die bisherigen Pitchlane-Hooks und Altvideo-Poller bleiben erhalten. `DISPATCH_ENABLED=0` ist ein Zustellstopp und ersetzt keinen Video-Cancel. Bereits laufende Renders sowie bereits zugestellte Wirkungen vor einer Neueinlieferung gesondert abgleichen.
+
+Bei lokalen Workerfehlern vor dem Rendern (abweichende Servervorlage, fehlender Kampagnenordner/Asset oder nicht beschreibbares `DATA_DIR`) meldet der Worker authentifiziert `POST /worker/:id/release` mit `leaseToken`. Die Lease wird freigegeben, der Claimversuch zurückgenommen, der Job bleibt `queued`; neue Claims pausieren 60 s mit sicherem Logeintrag. Nach Korrektur von Mount/Rechten/Vorlage arbeitet der Dauerworker weiter. Tatsächliche Aufnahme-/Renderfehler behalten ihre bestehenden drei Versuche.
+
+## Phase 4: echte MP4 und Bestandsnachzug
+
+Neue Mux-Uploads fordern eine Static Rendition `highest` an. Der Worker wartet zusätzlich zur Asset-Bereitschaft auf deren `ready` und speichert die fertige `https://stream.mux.com/{playbackId}/highest.mp4` beziehungsweise den von Mux gelieferten MP4-Dateinamen als `videoFileUrl`. `backgroundRecordedAt` enthält den tatsächlichen Aufnahmeabschluss, bei Cachetreffern den erhaltenen Cachezeitpunkt. GIF/JPG/PNG-Routen verweisen auf die entsprechenden Mux-Formate; `/thumbnail/:shortId.png` liefert ein PNG-Ziel.
+
+Laut [Mux-Kostenrecherche vom 15.10.2026](../research/mux.md#cold-storage-und-weitere-gebühren) kostet die Erzeugung einer Standard-MP4 nichts zusätzlich; bei 1080p Basic/Plus fallen pro Rendition $0,00075 pro Minute und Monat zusätzlich an. 30.000 gespeicherte Minuten ergeben $22,50/Monat vor Guthaben und weiteren Effekten. MP4-Abrufe verbrauchen Delivery-Minuten und können das Asset wieder aufwärmen. Die HLS-Modelltabellen enthalten diese MP4-Kopie noch nicht; vor einem späteren echten Lauf aktuelle Preise prüfen.
+
+Für bereits gerenderte Assets ohne MP4-URL gibt es einen einmaligen, fortsetzbaren Nachzug auf dem Worker. Nur im später autorisierten Controllerlauf mit bereits bereitgestellter Prozessumgebung `SERVER_URL`, `WORKER_TOKEN`, `DATA_DIR`, `MUX_TOKEN_ID` und `MUX_TOKEN_SECRET` ausführen:
+
+```sh
+npm run mux -- backfill-mp4
+```
+
+Der Befehl liest die fehlenden fertigen Assets per Worker-API, fordert die Rendition an, wartet und aktualisiert ausschließlich die zugehörige MP4-URL über `POST /worker/:id/mp4`. Er legt keine neuen Videoassets an und sendet keine neuen Renderereignisse. Nach Teilfehlern erneut ausführbar; bereits aktualisierte Assets fehlen im nächsten Durchlauf. Im Rahmen von Phase 4 wurde dieser Weg nur gegen Fake-Mux und eine lokale API geprüft; alte, bereits persistierte Eventpayloads werden nicht umgeschrieben.
+
+Vor einem Upgrade laufende Uploads abgleichen: Alte Uploads ohne Capture-Metadaten können keinen belegten `backgroundRecordedAt` liefern und melden `worker_missing_capture_time`. Sie bleiben ohne Versuchsverbrauch `queued`, mit freigegebener Lease und 60 Sekunden Claimpause; fertige Altassets sind davon beim MP4-Nachzug nicht betroffen. Eine unklare Rendition-Anlage wird im lokalen Ledger festgehalten und anschließend nur abgefragt. Bleibt sie unsichtbar, ist vor erneutem Anfordern ein manueller Abgleich nötig; keine Anlageabsicht ungeprüft löschen.
 
 ## Pflicht nach jedem Deploy: echte Player-Wiedergabe
 

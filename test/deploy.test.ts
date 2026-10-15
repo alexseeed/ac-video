@@ -59,12 +59,12 @@ test('local E2E shell completes a real local render using Fake-Mux and no extern
     response.setHeader('content-type', 'application/json');
     if (request.method === 'POST' && request.url === '/video/v1/uploads') {
       assert.equal(request.headers.authorization, 'Basic ' + Buffer.from('fake-e2e:fake-e2e-secret').toString('base64'));
-      const input = await body(request); assert.match(input.new_asset_settings.passthrough, /^[A-Za-z0-9_-]{21}$/); creates++;
+      const input = await body(request); assert.match(input.new_asset_settings.passthrough, /^[A-Za-z0-9_-]{21}$/); assert.deepEqual(input.new_asset_settings.static_renditions, [{ resolution: 'highest' }]); creates++;
       response.end(JSON.stringify({ data: { id: 'upload-e2e', url: `${base}/bytes` } }));
     } else if (request.method === 'PUT' && request.url === '/bytes') {
       let length = 0; for await (const chunk of request) length += chunk.length; assert.ok(length > 1000); puts++; response.end('{}');
     } else if (request.url === '/video/v1/uploads/upload-e2e') response.end(JSON.stringify({ data: puts ? { id: 'upload-e2e', asset_id: 'asset-e2e' } : { id: 'upload-e2e', url: `${base}/bytes` } }));
-    else if (request.url === '/video/v1/assets/asset-e2e') response.end(JSON.stringify({ data: { id: 'asset-e2e', status: 'ready', duration: 1, playback_ids: [{ id: 'fake-playback-e2e', policy: 'public' }] } }));
+    else if (request.url === '/video/v1/assets/asset-e2e') response.end(JSON.stringify({ data: { id: 'asset-e2e', status: 'ready', duration: 1, playback_ids: [{ id: 'fake-playback-e2e', policy: 'public' }], static_renditions: { files: [{ resolution: 'highest', status: 'ready', name: 'highest.mp4', ext: 'mp4' }] } } }));
     else { response.statusCode = 404; response.end('{}'); assert.fail(`Unexpected local Fake-Mux request: ${request.method} ${request.url}`); }
   }); base = fake.url;
   const reservation = await server((_request, response) => { response.end('reserved'); });

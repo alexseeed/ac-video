@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { writeFile } from 'node:fs/promises';
 import { ensureDataDirectory } from './model.js';
 import { dataDirectory, loadCampaign, mediaCommand, renderCampaign } from './render.js';
-import { workerFromEnvironment } from './worker.js';
+import { MuxClient, workerFromEnvironment } from './worker.js';
 
 function requiredEnv(name: string): string { const value = process.env[name]; if (!value) throw new Error(`Missing ${name}`); return value; }
 async function request(route: string, init: RequestInit): Promise<any> {
@@ -13,6 +13,24 @@ async function request(route: string, init: RequestInit): Promise<any> {
 }
 export async function main(args = process.argv.slice(2)): Promise<void> {
   const [group, action, directory] = args;
+  if (group === 'mux' && action === 'backfill-mp4') {
+    const dataDir = await dataDirectory();
+    const mux = new MuxClient({ dataDir, tokenId: requiredEnv('MUX_TOKEN_ID'), tokenSecret: requiredEnv('MUX_TOKEN_SECRET'), baseUrl: process.env.MUX_BASE_URL });
+    const headers = { authorization: `Bearer ${requiredEnv('WORKER_TOKEN')}`, 'content-type': 'application/json' };
+    let updated = 0;
+    for (;;) {
+      const result = await request('/worker/missing-mp4?limit=100', { method: 'GET', headers });
+      if (!Array.isArray(result.videos) || result.videos.length > 100) throw new Error('Invalid MP4 backfill list');
+      if (!result.videos.length) break;
+      for (const video of result.videos) {
+        if (typeof video.id !== 'string' || typeof video.muxAssetId !== 'string' || typeof video.playbackId !== 'string') throw new Error('Invalid MP4 backfill video');
+        const ready = await mux.backfill(video.id, video.muxAssetId, video.playbackId);
+        await request(`/worker/${encodeURIComponent(video.id)}/mp4`, { method: 'POST', headers, body: JSON.stringify({ muxAssetId: ready.muxAssetId, playbackId: ready.playbackId, videoFileUrl: ready.videoFileUrl }) });
+        updated++;
+      }
+    }
+    console.log(JSON.stringify({ updated })); return;
+  }
   if (group === 'campaign' && action === 'push' && directory) {
     const { campaign, durationSec } = await loadCampaign(directory);
     const result = await request(`/admin/campaigns/${encodeURIComponent(campaign.id)}`, { method: 'PUT', headers: { authorization: `Bearer ${requiredEnv('WORKER_TOKEN')}`, 'content-type': 'application/json' }, body: JSON.stringify({ campaign, durationSec }) });
@@ -50,7 +68,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     const result = await request('/api/public/v1/webhooks', { headers: { 'x-api-key': (process.env.API_KEY || requiredEnv('API_KEYS')).split(',')[0].trim() } });
     console.log(JSON.stringify(result.map((hook: any) => { const url = new URL(hook.webhookUrl); if (url.search) url.search = '?[masked]'; return { ...hook, webhookUrl: url.href }; }), null, 2)); return;
   }
-  throw new Error('Usage: campaign push <dir> | campaign render-test <dir> --website <url> | worker run|once | webhooks list');
+  throw new Error('Usage: campaign push <dir> | campaign render-test <dir> --website <url> | worker run|once | webhooks list | mux backfill-mp4');
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   main().catch(error => { console.error(error instanceof Error ? error.message : 'Command failed'); process.exitCode = 1; });

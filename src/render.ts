@@ -76,7 +76,7 @@ async function fileHash(file: string): Promise<string> {
 }
 
 export async function campaignCacheKey(campaign: Campaign, dir: string): Promise<string> {
-  const digest = createHash('sha256').update('ac-video-render-v3-reveals-isolated-header-sticky-content\n').update(JSON.stringify(campaign));
+  const digest = createHash('sha256').update('ac-video-render-v4-capture-times\n').update(JSON.stringify(campaign));
   for (const relative of [campaign.baseVideo, ...campaign.pages.flatMap(page => page.type === 'image' ? [page.src] : [])]) digest.update(relative).update(await fileHash(await localAsset(dir, relative)));
   return digest.digest('hex');
 }
@@ -98,7 +98,7 @@ export async function chromiumExecutable(): Promise<string | undefined> {
   return undefined;
 }
 
-export interface ScreenshotCapture { path: string; headerPath?: string; headerHeight?: number }
+export interface ScreenshotCapture { path: string; headerPath?: string; headerHeight?: number; recordedAt?: string }
 export class Screenshotter {
   private browser?: Promise<Browser>;
   private queue: Semaphore;
@@ -200,7 +200,6 @@ export class Screenshotter {
               el.removeAttribute('data-ac-video-header-original-style'); el.removeAttribute('data-ac-video-header-no-style'); el.removeAttribute('data-ac-video-header-ancestor');
             }
           }); }
-          await writeFile(output + '.capture.json', JSON.stringify({ headerHeight }));
         }
         await page.addStyleTag({ content: '[data-ac-video-fixed]{visibility:hidden!important}' });
         await page.evaluate(() => window.scrollTo({ left: 0, top: 0, behavior: 'instant' }));
@@ -241,6 +240,8 @@ export class Screenshotter {
         });
         const height = await page.evaluate(() => Math.max(1080, Math.min(8000, Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))));
         await page.screenshot({ path: output, fullPage: true, clip: { x: 0, y: 0, width: 1920, height }, timeout: remaining() });
+        capture.recordedAt = new Date().toISOString();
+        await writeFile(output + '.capture.json', JSON.stringify({ ...(capture.headerHeight ? { headerHeight: capture.headerHeight } : {}), recordedAt: capture.recordedAt }));
         return capture;
         })(), expired]);
       } finally { clearTimeout(timer!); await context.close().catch(() => {}); }
@@ -299,7 +300,7 @@ export async function validateRender(file: string, campaign: Campaign, durationS
   return info;
 }
 
-export interface RenderResult { path: string; durationSec: number; elapsedSec: number; cacheKey: string }
+export interface RenderResult { path: string; durationSec: number; elapsedSec: number; cacheKey: string; backgroundRecordedAt: string }
 export class LocalRenderer {
   readonly screenshots: Screenshotter;
   private encoders: Semaphore;
@@ -319,19 +320,21 @@ export class LocalRenderer {
       await mediaCommand([...FFMPEG, '-f', 'lavfi', '-i', bubbleMaskFilter(diameter), '-frames:v', '1', '-update', '1', path.join(cache, 'mask.png')]);
       await mediaCommand([...FFMPEG, '-i', base, '-vn', '-c:a', 'aac', '-b:a', '128k', path.join(cache, 'audio.m4a')]);
       const captures = new Map<string, Promise<ScreenshotCapture>>();
+      const recordedTimes: string[] = [], imageTimes: string[] = [];
       await settle(campaign.pages.map(async (page, index) => {
         if (page.type === 'website') return;
         let background: string, capture: ScreenshotCapture | undefined;
-        if (page.type === 'image') background = await localAsset(dir, page.src);
+        if (page.type === 'image') { background = await localAsset(dir, page.src); imageTimes.push((await stat(background)).mtime.toISOString()); }
         else {
           if (!captures.has(page.url)) captures.set(page.url, (async () => {
             const screenshot = path.join(cache, `fixed-${index}.png`); return await this.screenshots.capture(page.url, screenshot);
           })());
           capture = await captures.get(page.url)!; background = capture.path;
+          recordedTimes.push(capture.recordedAt!);
         }
         await this.encoders.run(() => mediaCommand(segmentArguments(campaign, index, background, base, path.join(cache, 'mask.png'), path.join(cache, `segment-${index}.mp4`), capture)));
       }));
-      await writeFile(path.join(cache, 'ready.json'), JSON.stringify({ key }));
+      await writeFile(path.join(cache, 'ready.json'), JSON.stringify({ key, backgroundRecordedAt: recordedTimes.sort().at(-1) ?? null, imageSavedAt: imageTimes.sort().at(-1) ?? null }));
       return cache;
     })();
     this.preparing.set(key, preparing);
@@ -340,6 +343,8 @@ export class LocalRenderer {
   async render(options: { campaignDir: string; variables: Record<string, unknown>; outputPath?: string; screenshots?: Record<string, string> }): Promise<RenderResult> {
     const started = performance.now(), { campaign, durationSec, dir } = await loadCampaign(options.campaignDir);
     const key = await campaignCacheKey(campaign, dir), cache = await this.prepare(campaign, dir, key);
+    const cacheMetadata = JSON.parse(await readFile(path.join(cache, 'ready.json'), 'utf8'));
+    const recordedTimes: string[] = cacheMetadata.backgroundRecordedAt ? [cacheMetadata.backgroundRecordedAt] : [];
     const runDir = path.join(this.dataDir, 'renders', `${Date.now()}-${createHash('sha256').update(JSON.stringify(options.variables)).update(String(Math.random())).digest('hex').slice(0, 12)}`);
     ensureDataDirectory(runDir);
     const output = options.outputPath ? path.resolve(options.outputPath) : path.join(runDir, 'video.mp4');
@@ -357,18 +362,26 @@ export class LocalRenderer {
         if (frozen) {
           const file = await realpath(frozen);
           if (!file.startsWith(this.dataDir + path.sep) || !(await stat(file)).isFile()) throw new Error('Frozen screenshots must be inside DATA_DIR');
-          const capture: ScreenshotCapture = { path: file };
+          // shortcut: frozen screenshots without capture metadata use file completion time; supply recordedAt when a source preserves capture metadata.
+          const capture: ScreenshotCapture = { path: file, recordedAt: (await stat(file)).mtime.toISOString() };
           try {
             const meta = JSON.parse(await readFile(file + '.capture.json', 'utf8'));
-            const header = await realpath(file + '.header.png');
-            if (!header.startsWith(this.dataDir + path.sep) || !Number.isFinite(meta.headerHeight) || meta.headerHeight <= 0 || meta.headerHeight > 220) throw new Error('Invalid frozen header');
-            capture.headerPath = header; capture.headerHeight = meta.headerHeight;
+            if (meta.recordedAt !== undefined) {
+              if (typeof meta.recordedAt !== 'string' || !Number.isFinite(Date.parse(meta.recordedAt))) throw new Error('Invalid frozen capture time');
+              capture.recordedAt = meta.recordedAt;
+            }
+            if (meta.headerHeight !== undefined) {
+              const header = await realpath(file + '.header.png');
+              if (!header.startsWith(this.dataDir + path.sep) || !Number.isFinite(meta.headerHeight) || meta.headerHeight <= 0 || meta.headerHeight > 220) throw new Error('Invalid frozen header');
+              capture.headerPath = header; capture.headerHeight = meta.headerHeight;
+            }
           } catch (error: any) { if (error.code !== 'ENOENT') throw error; }
           return capture;
         }
         const screenshot = path.join(runDir, `website-${index}.png`); return await this.screenshots.capture(url, screenshot);
       })());
       const capture = await captures.get(url)!, background = capture.path;
+      recordedTimes.push(capture.recordedAt!);
       segments[index] = path.join(runDir, `segment-${index}.mp4`);
       const base = await localAsset(dir, campaign.baseVideo);
       await this.encoders.run(() => mediaCommand(segmentArguments(campaign, index, background, base, path.join(cache, 'mask.png'), segments[index], capture)));
@@ -380,7 +393,8 @@ export class LocalRenderer {
     await validateRender(partial, campaign, durationSec);
     await rename(partial, output);
     completed = true;
-    return { path: output, durationSec, elapsedSec: (performance.now() - started) / 1000, cacheKey: key };
+    // Image-only campaigns have no website recording; preserve the saved background's time.
+    return { path: output, durationSec, elapsedSec: (performance.now() - started) / 1000, cacheKey: key, backgroundRecordedAt: recordedTimes.sort().at(-1) ?? cacheMetadata.imageSavedAt };
     } finally {
       // Retain only the final bounded upload buffer; screenshots and intermediate segments are transient.
       await rm(output + '.partial.mp4', { force: true });

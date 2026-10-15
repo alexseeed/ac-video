@@ -26,7 +26,7 @@ function create(state: State, variables: Record<string, any> = {}, queue = false
 }
 function rendered(state: State, variables: Record<string, any> = {}, campaignId = state.id) {
   const video = create(state, variables, true, campaignId); const job = state.store.claim(1)[0]; assert.equal(job.id, video.id);
-  state.store.complete(job.id, { muxAssetId: 'asset', playbackId: 'playback', durationSec: 1, leaseToken: job.leaseToken });
+  state.store.complete(job.id, { muxAssetId: 'asset', playbackId: 'playback', videoFileUrl: 'https://stream.mux.com/playback/highest.mp4', backgroundRecordedAt: '2026-10-15T00:00:00.000Z', durationSec: 1, leaseToken: job.leaseToken });
   return video;
 }
 function httpStatus(status: number) { return (error: any) => error.status === status; }
@@ -42,7 +42,7 @@ test('platform campaign projections contain exact safe fields and all status cou
   store.db.prepare("UPDATE videos SET status='failed' WHERE id=?").run(failed.id);
   const summary = store.platformCampaigns().find(row => row.id === id)!;
   assert.deepEqual(Object.keys(summary).sort(), ['id', 'name', 'createdAt', 'domain', 'durationSec', 'pageCount', 'counts'].sort());
-  assert.deepEqual(summary.counts, { total: 5, created: 1, queued: 1, rendering: 1, rendered: 1, failed: 1 });
+  assert.deepEqual(summary.counts, { total: 5, created: 1, queued: 1, rendering: 1, rendered: 1, failed: 1, cancelled: 0 });
   assert.equal(summary.pageCount, 1); assert.equal(summary.domain, 'videos.example.invalid');
   const detail = store.platformCampaign(id); assert.deepEqual(detail.leadSchemaMapping, { website: 'capture_url' });
   assert.deepEqual(detail.variableSchema, store.schema(id, 'schema').variableSchema);
@@ -55,7 +55,7 @@ test('platform campaign projections contain exact safe fields and all status cou
 test('platform video lists filter and paginate lead variables without leaking raw rows or worker internals', t => {
   const state = setup(t); const ready = rendered(state, { email: 'anne@example.invalid', first_name: 'Änne', last_name: 'Müller', company_name: '100% GmbH' });
   const created = create(state, { email: 'grace@example.invalid', firstName: 'Grace', companyName: 'Computing' }); create(state, {}, false, 'other');
-  const raw = state.store.video(ready.id); raw.originalRow.rawOnly = 'not-for-platform'; raw.failureReason = 'https://secret.invalid/?token=secret';
+  const raw = state.store.video(ready.id); assert.ok(typeof raw.originalRow === 'object'); raw.originalRow.rawOnly = 'not-for-platform'; raw.failureReason = 'https://secret.invalid/?token=secret';
   state.store.db.prepare('UPDATE videos SET data=? WHERE id=?').run(JSON.stringify(raw), ready.id);
   state.store.track(ready.shortId, 'VIEWED', 'session'); state.store.track(ready.shortId, 'STARTED', 'session');
   const all = state.store.platformVideos(state.id); assert.equal(all.count, 2); assert.equal(all.videos.length, 2);
@@ -100,7 +100,7 @@ test('platform UTC statistics count accepted session events, unique videos and z
   state.store.track(two.shortId, 'VIEWED', 'second'); state.store.track(foreign.shortId, 'VIEWED', 'foreign');
   state.setTime('2026-10-16T00:00:00.000Z'); state.store.track(two.shortId, 'VIEWED', 'following-day');
   const oneDay = state.store.platformStats(state.id, { from: '2026-10-15', to: '2026-10-15' });
-  assert.deepEqual(oneDay, { from: '2026-10-15', to: '2026-10-15', videos: { total: 3, rendered: 2 },
+  assert.deepEqual(oneDay, { from: '2026-10-15', to: '2026-10-15', videos: { total: 3, rendered: 2, cancelled: 0 },
     events: { VIDEO_VIEWED: 3, VIDEO_STARTED: 2, VIDEO_FINISHED: 2 }, uniqueVideos: { viewed: 2, started: 1, finished: 1 },
     daily: [{ date: '2026-10-15', views: 3, starts: 2, finishes: 2 }] });
   const range = state.store.platformStats(state.id, { from: '2026-10-15', to: '2026-10-17' });
@@ -156,7 +156,7 @@ test('platform webhook projection masks credentials and keeps durable safe deliv
   const hook = store.platformWebhookPut({ campaignId: id, trigger: 'VIDEO_RENDERED', webhookUrl: 'https://hooks.example.invalid/path?token=private#private-fragment' });
   const global = store.platformWebhookPut({ trigger: 'VIDEO_RENDERED', webhookUrl: 'https://hooks.example.invalid/global' });
   assert.equal(hook.target, 'https://hooks.example.invalid/path?***'); assert.equal(hook.campaignName, 'Campaign platform'); assert.equal(global.campaignName, null); assert.equal(global.campaignId, null);
-  assert.deepEqual(hook.delivery, { pending: 0, delivered: 0, dead: 0, lastErrorAt: null, lastErrorCode: null });
+  assert.deepEqual(hook.delivery, { pending: 0, delivered: 0, dead: 0, rejected: 0, lastErrorAt: null, lastErrorCode: null });
   assert.doesNotMatch(JSON.stringify(store.platformWebhooks()), /token|private|webhookUrl|target_url/);
   const video = rendered(state); const deliveries = store.dueOutbox(); assert.equal(deliveries.length, 2);
   const local = deliveries.find(row => row.webhook_id === hook.id)!; const globalDelivery = deliveries.find(row => row.webhook_id === global.id)!;

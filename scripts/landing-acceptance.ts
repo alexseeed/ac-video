@@ -22,7 +22,7 @@ delete campaign.domain;
 const durationSec = campaign.pages.at(-1)!.end;
 validateCampaign(campaign, durationSec); app.store.campaignPut(campaign, durationSec);
 const video = app.store.upsertVideo(campaign.id, { variables: { website_0: 'http://127.0.0.1', website_4: 'http://127.0.0.1', first_name: 'Alex', company_name: 'Beispiel GmbH', email: 'alex@example.invalid' } });
-const job = app.store.claim(1)[0]; app.store.complete(job.id, { muxAssetId: 'offline-asset', playbackId: 'offline-playback', durationSec, leaseToken: job.leaseToken });
+const job = app.store.claim(1)[0]; app.store.complete(job.id, { muxAssetId: 'offline-asset', playbackId: 'offline-playback', videoFileUrl: 'https://stream.mux.com/offline-playback/highest.mp4', backgroundRecordedAt: '2026-10-15T00:00:00.000Z', durationSec, leaseToken: job.leaseToken });
 const pilotPoster = path.join(DEFAULT_DATA_DIR, 'calibration/landing-poster.png');
 let posterPath = pilotPoster;
 if (!existsSync(posterPath)) {

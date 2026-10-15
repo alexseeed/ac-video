@@ -8,6 +8,11 @@ import { campaignFixture, testDir } from './helpers.js';
 import { MuxClient, Worker, type UploadSlot } from '../src/worker.js';
 import { dataDirectory, localAsset, mediaCommand, probe, RenderError, Screenshotter, Semaphore, segmentArguments, segmentFrames } from '../src/render.js';
 import { createApp } from '../src/server.js';
+import { main } from '../src/cli.js';
+
+const recordedAt = '2026-10-15T12:00:00.000Z';
+const staticRenditions = { files: [{ resolution: 'highest', status: 'ready', name: 'highest.mp4', ext: 'mp4' }] };
+const mp4 = (playback: string) => `https://stream.mux.com/${playback}/highest.mp4`;
 
 async function localServer(handler: (request: IncomingMessage, response: ServerResponse) => void | Promise<void>) {
   const server = createServer((request, response) => { Promise.resolve(handler(request, response)).catch(error => { response.statusCode = 500; response.end(String(error)); }); });
@@ -144,19 +149,19 @@ test('fake Mux direct upload uses basic/public/passthrough and restart reuses re
     response.setHeader('content-type', 'application/json');
     if (request.method === 'POST') {
       assert.equal(request.headers.authorization, 'Basic ' + Buffer.from('fake-id:fake-secret').toString('base64'));
-      const value = await body(request); assert.deepEqual(value.new_asset_settings, { video_quality: 'basic', playback_policies: ['public'], max_resolution_tier: '1080p', passthrough: 'test-video' });
+      const value = await body(request); assert.deepEqual(value.new_asset_settings, { video_quality: 'basic', playback_policies: ['public'], max_resolution_tier: '1080p', passthrough: 'test-video', static_renditions: [{ resolution: 'highest' }] });
       created++; response.end(JSON.stringify({ data: { id: 'upload-1', url: base + '/bytes' } }));
     } else if (request.method === 'PUT') { let bytes = ''; for await (const chunk of request) bytes += chunk; assert.equal(bytes, 'fake-local-video'); puts++; response.end('{}'); }
     else if (request.url?.startsWith('/video/v1/uploads/upload-1')) response.end(JSON.stringify({ data: puts ? { id: 'upload-1', status: 'asset_created', asset_id: 'asset-1' } : { id: 'upload-1', status: 'waiting', url: base + '/bytes' } }));
-    else { reads++; response.end(JSON.stringify({ data: { id: 'asset-1', status: reads === 1 ? 'preparing' : 'ready', duration: 12, passthrough: 'test-video', playback_ids: [{ id: 'public-1', policy: 'public' }] } })); }
+    else { reads++; response.end(JSON.stringify({ data: { id: 'asset-1', status: reads === 1 ? 'preparing' : 'ready', static_renditions: { files: [{ resolution: 'highest', status: reads < 3 ? 'preparing' : 'ready', name: 'highest.mp4', ext: 'mp4' }] }, duration: 12, passthrough: 'test-video', playback_ids: [{ id: 'public-1', policy: 'public' }] } })); }
   }); base = server.url;
   try {
     const options = { baseUrl: base, dataDir, tokenId: 'fake-id', tokenSecret: 'fake-secret', pollMs: 0 };
     const result = await new MuxClient(options).upload('test-video', file);
-    assert.deepEqual(result, { muxAssetId: 'asset-1', playbackId: 'public-1', durationSec: 12 });
+    assert.deepEqual(result, { muxAssetId: 'asset-1', playbackId: 'public-1', durationSec: 12, videoFileUrl: mp4('public-1') });
     assert.deepEqual(await new MuxClient(options).resume('test-video'), result);
     assert.deepEqual(await new MuxClient(options).upload('test-video', file), result);
-    assert.equal(created, 1); assert.equal(puts, 1);
+    assert.equal(created, 1); assert.equal(puts, 1); assert.equal(reads, 3, 'asset ready alone does not complete before the MP4 is ready');
     const ledger = await readFile(path.join(dataDir, 'mux-ledger', 'test-video.json'), 'utf8');
     assert.doesNotMatch(ledger, /fake-secret|\/bytes|Basic/);
   } finally { await server.close(); }
@@ -170,9 +175,16 @@ test('restart after create/ledger crash locates passthrough without another uplo
     response.setHeader('content-type', 'application/json');
     if (request.method === 'POST') { creates++; response.end('{}'); }
     else if (request.url?.includes('/assets?')) response.end(JSON.stringify({ data: [{ id: 'found', status: 'ready', passthrough: 'crashed-video' }] }));
-    else response.end(JSON.stringify({ data: { id: 'found', status: 'ready', duration: 12, playback_ids: [{ id: 'playback', policy: 'public' }] } }));
+    else response.end(JSON.stringify({ data: { id: 'found', status: 'ready', static_renditions: staticRenditions, duration: 12, playback_ids: [{ id: 'playback', policy: 'public' }] } }));
   });
-  try { const mux = new MuxClient({ baseUrl: server.url, dataDir, tokenId: 'fake', tokenSecret: 'fake' }); assert.equal((await mux.resume('crashed-video'))?.muxAssetId, 'found'); assert.equal(creates, 0); }
+  try {
+    const mux = new MuxClient({ baseUrl: server.url, dataDir, tokenId: 'fake', tokenSecret: 'fake' });
+    assert.equal((await mux.resume('crashed-video'))?.muxAssetId, 'found');
+    const ledger = path.join(dataDir, 'mux-ledger', 'crashed-video.json'), legacy = JSON.parse(await readFile(ledger, 'utf8'));
+    delete legacy.result.videoFileUrl; await writeFile(ledger, JSON.stringify(legacy));
+    assert.equal((await mux.resume('crashed-video'))?.videoFileUrl, mp4('playback'), 'a legacy ledger result is upgraded rather than returned without a ready MP4');
+    assert.equal(creates, 0);
+  }
   finally { await server.close(); }
 });
 
@@ -182,7 +194,7 @@ test('fake Mux retries throttle independently and rejects redirects', async () =
   const server = await localServer((_request, response) => {
     requests++; response.setHeader('content-type', 'application/json');
     if (requests === 1) { response.statusCode = 429; response.setHeader('retry-after', '1'); response.end('{}'); }
-    else if (requests === 2) response.end(JSON.stringify({ data: { id: 'retry', status: 'ready', duration: 12, playback_ids: [{ id: 'playback', policy: 'public' }] } }));
+    else if (requests === 2) response.end(JSON.stringify({ data: { id: 'retry', status: 'ready', static_renditions: staticRenditions, duration: 12, playback_ids: [{ id: 'playback', policy: 'public' }] } }));
     else { response.statusCode = 302; response.setHeader('location', 'https://example.invalid/forbidden'); response.end('{}'); }
   });
   try { const mux = new MuxClient({ baseUrl: server.url, dataDir, tokenId: 'fake', tokenSecret: 'fake', sleep: async ms => { waits.push(ms); } }); assert.equal((await mux.resume('retry'))?.playbackId, 'playback'); assert.deepEqual(waits, [1000]); await writeFile(path.join(dataDir, 'mux-ledger', 'redirect.json'), JSON.stringify({ assetId: 'redirect' })); await assert.rejects(mux.resume('redirect'), /mux_http_302/); }
@@ -217,6 +229,92 @@ test('terminal Mux upload ledger is reset so next worker attempt can create a re
   } finally { await server.close(); }
 });
 
+test('Mux MP4 backfill CLI reconciles an ambiguous create and delayed file, then persists through the worker endpoint once', async t => {
+  const dataDir = testDir('mux-backfill');
+  let created = 0, reads = 0, lists = 0, updates = 0;
+  const muxServer = await localServer(async (request, response) => {
+    assert.equal(request.headers.authorization, 'Basic ' + Buffer.from('fake:fake').toString('base64'));
+    response.setHeader('content-type', 'application/json');
+    if (request.method === 'POST') {
+      assert.equal(request.url, '/video/v1/assets/old-asset/static-renditions');
+      assert.deepEqual(await body(request), { resolution: 'highest' }); created++;
+      // The provider accepted the request but the response failed before our acknowledgement.
+      response.statusCode = 500; response.end('{}');
+    } else {
+      assert.equal(request.url, '/video/v1/assets/old-asset'); reads++;
+      const files = created && reads > 2 ? [{ resolution: 'highest', status: reads < 4 ? 'preparing' : 'ready', name: 'highest.mp4', ext: 'mp4' }] : [];
+      response.end(JSON.stringify({ data: { id: 'old-asset', status: 'ready', duration: 12, playback_ids: [{ id: 'old-playback', policy: 'public' }], static_renditions: { files } } }));
+    }
+  });
+  const app = createApp({ dataDir: path.join(dataDir, 'server'), publicBaseUrl: 'http://127.0.0.1', apiKeys: ['fake'], workerToken: 'fake-worker', internalViewToken: 'fake-internal', previewSecret: 'fake-preview', dispatch: false });
+  const campaign = campaignFixture(); app.store.campaignPut(campaign, 12);
+  const video = app.store.upsertVideo(campaign.id, { variables: { website_0: 'http://example.invalid', website_4: 'http://example.invalid' } });
+  const legacy = { ...app.store.video(video.id), status: 'rendered', muxAssetId: 'old-asset', playbackId: 'old-playback', durationSec: 12, videoFileUrl: 'https://stream.mux.com/old-playback.m3u8' };
+  app.store.db.prepare("UPDATE videos SET status='rendered',data=? WHERE id=?").run(JSON.stringify(legacy), video.id);
+  const eventsBefore = (app.store.db.prepare('SELECT COUNT(*) AS n FROM events').get() as any).n;
+  app.server.on('request', request => {
+    if (request.url === '/worker/missing-mp4?limit=100') lists++;
+    if (request.url === `/worker/${video.id}/mp4`) updates++;
+  });
+  await new Promise<void>(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const serverUrl = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
+  const overrides = { DATA_DIR: dataDir, SERVER_URL: serverUrl, WORKER_TOKEN: 'fake-worker', MUX_TOKEN_ID: 'fake', MUX_TOKEN_SECRET: 'fake', MUX_BASE_URL: muxServer.url };
+  for (const [key, value] of Object.entries(overrides)) {
+    const before = process.env[key]; process.env[key] = value;
+    t.after(() => { if (before === undefined) delete process.env[key]; else process.env[key] = before; });
+  }
+  try {
+    await main(['mux', 'backfill-mp4']);
+    assert.equal(app.store.getVideo(video.shortId)?.videoFileUrl, mp4('old-playback'));
+    assert.equal(created, 1); assert.equal(reads, 4); assert.equal(lists, 2); assert.equal(updates, 1);
+    assert.equal((app.store.db.prepare('SELECT COUNT(*) AS n FROM events').get() as any).n, eventsBefore, 'backfill emits no duplicate render events');
+    await main(['mux', 'backfill-mp4']); assert.equal(created, 1, 'a repeated command leaves already backfilled assets alone');
+  } finally { await app.close(); await muxServer.close(); }
+});
+
+test('missing campaign releases jobs without consuming attempts and pauses claims for 60 seconds', async t => {
+  const dataDir = testDir('worker-missing-campaign');
+  let now = Date.now(), claims = 0;
+  t.mock.method(Date, 'now', () => now);
+  const app = createApp({ dataDir: path.join(dataDir, 'server'), publicBaseUrl: 'http://127.0.0.1', apiKeys: ['fake'], workerToken: 'fake-worker', internalViewToken: 'fake-internal', previewSecret: 'fake-preview', dispatch: false });
+  const campaign = campaignFixture(); app.store.campaignPut(campaign, 12);
+  const video = app.store.upsertVideo(campaign.id, { variables: { website_0: 'http://example.invalid', website_4: 'http://example.invalid' } });
+  app.server.on('request', request => { if (request.url === '/worker/claim') claims++; });
+  await new Promise<void>(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const logs: string[] = [];
+  const worker = new Worker({ dataDir, campaignsDir: path.join(dataDir, 'missing'), serverUrl: `http://127.0.0.1:${(app.server.address() as { port: number }).port}`, workerToken: 'fake-worker', log: message => logs.push(message), mux: { async resume() { return undefined; }, async upload() { throw new Error('must not upload'); } }, renderer: { async render() { throw new Error('must not render'); } } });
+  try {
+    assert.equal(await worker.once(), 1);
+    assert.equal(app.store.getVideo(video.shortId)?.status, 'queued');
+    assert.deepEqual(app.store.db.prepare('SELECT attempts,lease_token,lease_until FROM videos WHERE id=?').get(video.id), { attempts: 0, lease_token: null, lease_until: null });
+    assert.ok(logs.some(message => message.includes('claims paused 60s')));
+    assert.equal(await worker.once(), 0); now += 59_999; assert.equal(await worker.once(), 0); assert.equal(claims, 1);
+    now++; assert.equal(await worker.once(), 1); assert.equal(claims, 2);
+    assert.equal((app.store.db.prepare('SELECT attempts FROM videos WHERE id=?').get(video.id) as any).attempts, 0);
+  } finally { await worker.close(); await app.close(); }
+});
+
+test('resumed MP4 without local capture metadata releases its lease without attempts or events', async () => {
+  const dataDir = testDir('worker-missing-capture');
+  const app = createApp({ dataDir: path.join(dataDir, 'server'), publicBaseUrl: 'http://127.0.0.1', apiKeys: ['fake'], workerToken: 'fake-worker', internalViewToken: 'fake-internal', previewSecret: 'fake-preview', dispatch: false });
+  const campaign = campaignFixture(); app.store.campaignPut(campaign, 12);
+  const video = app.store.upsertVideo(campaign.id, { variables: { website_0: 'http://example.invalid', website_4: 'http://example.invalid' } });
+  const eventsBefore = (app.store.db.prepare('SELECT COUNT(*) AS n FROM events').get() as any).n;
+  await new Promise<void>(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const logs: string[] = [];
+  const worker = new Worker({ dataDir, campaignsDir: path.join(dataDir, 'unused'), serverUrl: `http://127.0.0.1:${(app.server.address() as { port: number }).port}`, workerToken: 'fake-worker', log: message => logs.push(message), mux: {
+    async resume() { return { muxAssetId: 'asset', playbackId: 'playback', durationSec: 12, videoFileUrl: mp4('playback') }; },
+    async upload() { throw new Error('must not upload'); }
+  }, renderer: { async render() { throw new Error('must not render'); } } });
+  try {
+    assert.equal(await worker.once(), 1);
+    assert.equal(app.store.getVideo(video.shortId)?.status, 'queued');
+    assert.deepEqual(app.store.db.prepare('SELECT attempts,lease_token,lease_until FROM videos WHERE id=?').get(video.id), { attempts: 0, lease_token: null, lease_until: null });
+    assert.equal((app.store.db.prepare('SELECT COUNT(*) AS n FROM events').get() as any).n, eventsBefore);
+    assert.ok(logs.some(message => message.includes('worker_missing_capture_time') && message.includes('claims paused 60s')));
+  } finally { await worker.close(); await app.close(); }
+});
+
 test('worker once keeps other jobs alive, passes lease token, resumes before rendering', async () => {
   const finished: any[] = [], failed: any[] = [], dataDir = testDir('worker');
   const server = await localServer(async (request, response) => {
@@ -225,8 +323,10 @@ test('worker once keeps other jobs alive, passes lease token, resumes before ren
     if (request.url === '/worker/claim') response.end(JSON.stringify({ jobs: ['good', 'bad'].map(id => ({ id, campaignId: 'fixture', variables: {}, campaign: campaignFixture(), leaseToken: `${id}-lease` })) }));
     else { if (request.url?.endsWith('/complete')) finished.push(value); else failed.push(value); response.end('{}'); }
   });
-  const worker = new Worker({ serverUrl: server.url, workerToken: 'fake-worker', campaignsDir: dataDir, dataDir, mux: { async resume(id) { if (id === 'bad') throw new Error('mux_asset_errored'); return { muxAssetId: 'asset', playbackId: 'playback', durationSec: 12 }; }, async upload() { throw new Error('must not upload'); } }, renderer: { async render() { throw new Error('must not render'); } } });
-  try { assert.equal(await worker.once(), 2); assert.equal(finished.length, 1); assert.equal(finished[0].leaseToken, 'good-lease'); assert.equal(failed[0].reason, 'mux_asset_errored'); assert.equal(failed[0].leaseToken, 'bad-lease'); }
+  await mkdir(path.join(dataDir, 'worker-output'), { recursive: true });
+  await writeFile(path.join(dataDir, 'worker-output', 'good.mp4.capture.json'), JSON.stringify({ backgroundRecordedAt: recordedAt }));
+  const worker = new Worker({ serverUrl: server.url, workerToken: 'fake-worker', campaignsDir: dataDir, dataDir, mux: { async resume(id) { if (id === 'bad') throw new Error('mux_asset_errored'); return { muxAssetId: 'asset', playbackId: 'playback', durationSec: 12, videoFileUrl: mp4('playback') }; }, async upload() { throw new Error('must not upload'); } }, renderer: { async render() { throw new Error('must not render'); } } });
+  try { assert.equal(await worker.once(), 2); assert.equal(finished.length, 1); assert.equal(finished[0].leaseToken, 'good-lease'); assert.equal(finished[0].backgroundRecordedAt, recordedAt); assert.equal(finished[0].videoFileUrl, mp4('playback')); assert.equal(failed[0].reason, 'mux_asset_errored'); assert.equal(failed[0].leaseToken, 'bad-lease'); }
   finally { await worker.close(); await server.close(); }
 });
 
@@ -241,8 +341,8 @@ test('real server claimed campaign metadata remains compatible with local assets
   const video = app.store.upsertVideo(campaign.id, { variables: { website_0: 'http://example.invalid' } });
   await new Promise<void>(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const output = path.join(dataDir, 'output.mp4'); let renders = 0, uploads = 0;
-  const worker = new Worker({ dataDir, campaignsDir, serverUrl: `http://127.0.0.1:${(app.server.address() as { port: number }).port}`, workerToken: 'fake-worker', mux: { async resume() { return undefined; }, async upload(id) { uploads++; assert.equal(id, video.id); return { muxAssetId: 'fake-asset', playbackId: 'fake-playback', durationSec: 1 }; } }, renderer: { async render() { renders++; await writeFile(output, 'fake-render'); return { path: output, durationSec: 1, elapsedSec: 0, cacheKey: 'fake' }; } } });
-  try { assert.equal(await worker.once(), 1); assert.equal(renders, 1); assert.equal(uploads, 1); assert.equal(app.store.getVideo(video.shortId)?.status, 'rendered'); await assert.rejects(readFile(output), { code: 'ENOENT' }); }
+  const worker = new Worker({ dataDir, campaignsDir, serverUrl: `http://127.0.0.1:${(app.server.address() as { port: number }).port}`, workerToken: 'fake-worker', mux: { async resume() { return undefined; }, async upload(id) { uploads++; assert.equal(id, video.id); return { muxAssetId: 'fake-asset', playbackId: 'fake-playback', durationSec: 1, videoFileUrl: mp4('fake-playback') }; } }, renderer: { async render() { renders++; await writeFile(output, 'fake-render'); return { path: output, durationSec: 1, elapsedSec: 0, cacheKey: 'fake', backgroundRecordedAt: recordedAt }; } } });
+  try { assert.equal(await worker.once(), 1); assert.equal(renders, 1); assert.equal(uploads, 1); assert.equal(app.store.getVideo(video.shortId)?.status, 'rendered'); assert.equal(app.store.getVideo(video.shortId)?.backgroundRecordedAt, recordedAt); assert.equal(app.store.getVideo(video.shortId)?.videoFileUrl, mp4('fake-playback')); await assert.rejects(readFile(output), { code: 'ENOENT' }); }
   finally { await worker.close(); await app.close(); }
 });
 
@@ -280,7 +380,7 @@ test('worker refills six jobs while Fake-Mux processing is blocked without holdi
         if (id === 'job-3') for (const pending of ready.values()) pending.release();
         await ready.get(id)!.promise;
         processing.delete(id);
-        response.end(JSON.stringify({ data: { id, status: 'ready', duration: 1, playback_ids: [{ id: `playback-${id}`, policy: 'public' }] } }));
+        response.end(JSON.stringify({ data: { id, status: 'ready', static_renditions: staticRenditions, duration: 1, playback_ids: [{ id: `playback-${id}`, policy: 'public' }] } }));
       }
     }
   }); base = muxServer.url;
@@ -304,7 +404,7 @@ test('worker refills six jobs while Fake-Mux processing is blocked without holdi
       try { return await operation(); } finally { slotById.delete(id); activeSlots--; }
     })) },
     renderer: { async render({ outputPath }) {
-      await writeFile(outputPath!, 'fake-video'); return { path: outputPath!, durationSec: 1, elapsedSec: 0, cacheKey: 'fake' };
+      await writeFile(outputPath!, 'fake-video'); return { path: outputPath!, durationSec: 1, elapsedSec: 0, cacheKey: 'fake', backgroundRecordedAt: recordedAt };
     } }
   });
   const watchdog = setTimeout(() => { abort.abort(); firstPuts.release(); for (const pending of ready.values()) pending.release(); }, 120_000);

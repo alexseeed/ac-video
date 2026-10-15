@@ -23,11 +23,12 @@ function setup(t: any) {
   store.campaignPut(template(), 110);
   return { get store() { return store; }, advance(ms: number) { now += ms; }, restart() { store.close(); store = new Store({ dataDir, publicBaseUrl: 'http://localhost:4321', now: () => now }); }, id: template().id };
 }
-function imported(store: Store, id: string, row = lead) {
+function imported(store: Store, id: string, row: Record<string, any> = lead) {
   store.importVideos(id, { videos: [row], importId: 'import-1', queueAllVideosForRender: true, duplicateIdentifierField: 'email' });
   const [job] = store.claim(1); return job;
 }
-function complete(store: Store, job: any) { store.complete(job.id, { muxAssetId: 'asset-1', playbackId: 'playback-1', durationSec: 110, leaseToken: job.leaseToken }); }
+function renderResult(job: any) { return { muxAssetId: 'asset-1', playbackId: 'playback-1', videoFileUrl: 'https://stream.mux.com/playback-1/highest.mp4', backgroundRecordedAt: '2026-10-15T09:59:00.000Z', durationSec: 110, leaseToken: job.leaseToken }; }
+function complete(store: Store, job: any) { store.complete(job.id, renderResult(job)); }
 
 test('campaign and schema API shapes match the captured Pitchlane fixture', t => {
   const { store, id } = setup(t);
@@ -63,6 +64,7 @@ test('single video validates variables and updates a duplicate without rerenderi
   const { store, id } = setup(t);
   assert.throws(() => store.upsertVideo(id, { variables: {} }), (e: any) => e.status === 400 && Array.isArray(e.body.errors));
   const created = store.upsertVideo(id, { variables: lead, duplicateIdentifierField: 'email' });
+  assert.equal(store.video(created.id).importId, 'API import'); assert.equal(store.video(created.id).importSource, 'API');
   const job = store.claim(1)[0]; complete(store, job);
   assert.deepEqual(store.upsertVideo(id, { variables: { ...lead, first_name: 'Grace' }, duplicateIdentifierField: 'email' }), created);
   assert.equal(store.getVideo(created.shortId)?.variables.first_name, 'Grace'); assert.equal(store.claim(1).length, 0);
@@ -120,10 +122,11 @@ test('completion is durable and idempotent for an acknowledged lease', t => {
   const state = setup(t); const job = imported(state.store, state.id); complete(state.store, job); state.restart(); complete(state.store, job);
   const events: any = state.store.db.prepare("SELECT count(*) AS n FROM events WHERE trigger='VIDEO_RENDERED'").get(); assert.equal(events.n, 1);
   assert.equal(state.store.getVideo(job.shortId)?.playbackId, 'playback-1');
-  assert.throws(() => state.store.complete(job.id, { muxAssetId: 'other', playbackId: 'playback-1', durationSec: 110, leaseToken: job.leaseToken }), (e: any) => e.status === 409);
+  assert.throws(() => state.store.complete(job.id, { ...renderResult(job), muxAssetId: 'other' }), (e: any) => e.status === 409);
+  assert.throws(() => state.store.complete(job.id, { ...renderResult(job), backgroundRecordedAt: '2026-10-15T09:58:00.000Z' }), (e: any) => e.status === 409);
 });
 
-test('all ten triggers use native documents and preserve import routing data without aliases', t => {
+test('all ten triggers preserve native event envelopes and untouched DFY routing data', t => {
   const { store, id } = setup(t); const job = imported(store, id); complete(store, job);
   store.track(job.shortId, 'VIEWED', 'session-1'); store.track(job.shortId, 'STARTED', 'session-1'); store.track(job.shortId, 'FINISHED', 'session-1');
   store.importVideos(id, { videos: [{ ...lead, originalUid: 'failing', email: 'bad@example.invalid' }], queueAllVideosForRender: true });
@@ -131,58 +134,179 @@ test('all ten triggers use native documents and preserve import routing data wit
   const events = store.db.prepare('SELECT trigger,payload FROM events').all() as any[];
   assert.deepEqual([...new Set(events.map(e => e.trigger))].sort(), [...TRIGGERS].sort());
   for (const row of events) {
-    const payload = JSON.parse(row.payload); const video = payload.video;
+    const payload = JSON.parse(row.payload); const video = payload.rawVideo ?? payload.video;
     assert.equal(payload.event, row.trigger); assert.match(payload.eventAt, /^2026-10-15T/);
     assert.match(video._id, /^[A-Za-z0-9_-]{21}$/); assert.equal(video.shortId.length, 12); assert.equal(video.campaignId, id);
-    assert.equal(video.variables.website_0, lead.capture_url); assert.equal(video._backupVariables.first_name, 'Ada');
-    assert.equal(video.variables.dfyTag, 'dfy-1'); assert.equal(video._backupVariables.instantly_campaign_id, 'instantly-1'); assert.equal(video.originalRow.close_lead_id, 'close-1');
-    for (const key of ['id', 'email', 'status', 'originalUid', 'thumbnailUrlPNG', 'thumbnailEmbedPNG']) assert.equal(key in video, false, `${row.trigger}: video.${key} is not native`);
-    if (row.trigger === 'VIDEO_CREATED' || row.trigger === 'VIDEO_UNRENDERABLE') assert.equal(payload.viewerUrl, null);
-    else assert.equal(payload.viewerUrl, `http://localhost:4321/video/${job.shortId}`);
+    assert.equal('variables' in video, false);
+    assert.deepEqual(video._backupVariables, { website_0: lead.capture_url, website_4: lead.capture_url });
+    assert.equal(video.originalRow.dfyTag, 'dfy-1'); assert.equal(video.originalRow.instantly_campaign_id, 'instantly-1'); assert.equal(video.originalRow.close_lead_id, 'close-1');
+    assert.deepEqual(video.overrideRow, { capture_url: lead.capture_url });
+    if (payload.rawVideo) {
+      assert.deepEqual(Object.keys(payload).sort(), ['event', 'eventAt', 'rawVideo', 'video']);
+      assert.equal(payload.video.id, video._id); assert.equal('_id' in payload.video, false); assert.equal('triggeredWebhooks' in video, false);
+      for (const key of ['thumbnailUrl', 'thumbnailStorageUrl', 'thumbnailUrlPNG', 'thumbnailStorageUrlPNG', 'thumbnailEmbed', 'thumbnailStorageEmbed', 'thumbnailEmbedPNG', 'thumbnailStorageEmbedPNG', 'videoFileUrl', 'videoUrl']) {
+        assert.equal(typeof payload.video[key], row.trigger === 'VIDEO_CREATED' ? 'object' : 'string');
+        if (row.trigger === 'VIDEO_CREATED') assert.equal(payload.video[key], null);
+      }
+    } else {
+      assert.equal('id' in video, false); assert.equal('thumbnailUrlPNG' in video, false);
+      if (/VIEWED|STARTED|FINISHED/.test(row.trigger)) {
+        assert.deepEqual(Object.keys(payload).sort(), ['event', 'eventAt', 'video', 'viewedAt', 'viewerUrl']);
+        assert.equal(payload.viewedAt, payload.eventAt); assert.equal(payload.viewerUrl, `http://localhost:4321/video/${job.shortId}`);
+      }
+    }
     if (row.trigger === 'VIDEO_RENDERED') {
-      assert.equal(video.videoUrl, payload.viewerUrl);
-      assert.equal(video.thumbnailEmbed, `<div><a target="_blank" href="${video.videoUrl}"><img style="margin:0px;box-sizing:border-box;padding:0px;width:100%;max-width:300px;height:auto" src="http://localhost:4321/thumbnail/${job.shortId}.gif" alt="Video für Ada"></a><br /></div>`);
-      assert.equal(video.videoFileUrl, 'https://stream.mux.com/playback-1.m3u8');
+      assert.equal(payload.video.videoFileUrl, 'https://stream.mux.com/playback-1/highest.mp4');
+      assert.equal(payload.video.thumbnailEmbed, `<div><a target="_blank" href="${payload.video.videoUrl}"><img style="margin:0px;box-sizing:border-box;padding:0px;width:100%;max-width:300px;height:auto" src="http://localhost:4321/thumbnail/${job.shortId}.gif" alt="Video für Ada"></a><br /></div>`);
       assert.equal(video.finalVideoDurationMS, 110000);
-    } else assert.equal('videoUrl' in video, false);
-    if (/VIEWED|STARTED|FINISHED/.test(row.trigger)) assert.equal(payload.viewedAt, payload.eventAt);
+      assert.equal(video.backgroundRecordedAt, '2026-10-15T09:59:00.000Z');
+      assert.equal(video.queuedForRenderingAt, job.queuedAt);
+      assert.match(video.storagePaths.thumbnail_png, /\.png$/);
+      assert.equal(video.storagePaths.video_mp4, payload.video.videoFileUrl);
+      assert.equal(video.renderingState.stage, 'notifying-dashboard');
+    }
   }
 });
 
-test('key sets match every native capture, with explicit differences for each trigger', t => {
-  const { store, id } = setup(t); const job = imported(store, id); complete(store, job);
-  const video = store.video(job.id);
+// Only foreign render-engine internals may differ; every other path and type is native.
+const ENGINE_PATHS = ['temporalRunId', 'temporalWorkflowId', 'recordingOutputs', 'renderingState.workflowId', 'renderingState.runId'];
+function payloadTypes(payload: any) {
+  const paths: Record<string, string> = {};
+  function visit(value: any, path: string) {
+    if (ENGINE_PATHS.some(engine => path === `video.${engine}` || path === `rawVideo.${engine}`)) return;
+    const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+    paths[path] = type;
+    if (Array.isArray(value)) for (const item of value) visit(item, `${path}[]`);
+    else if (type === 'object') for (const key of Object.keys(value).sort()) visit(value[key], path ? `${path}.${key}` : key);
+  }
+  visit(payload, ''); return paths;
+}
+test('every one of the eighteen native captures has exact key, nesting and value types', t => {
+  const { store, id } = setup(t);
+  store.webhookPut({ trigger: 'VIDEO_RENDERED', webhookUrl: 'https://hooks.example.invalid/render' });
+  store.webhookPut({ trigger: 'VIDEO_FIRST_VIEWED', webhookUrl: 'https://hooks.example.invalid/first' });
+  const nativeRow = { capture_url: 'https://www.example.com/', originalUid: 'native-lead' };
+  const job = imported(store, id, nativeRow);
+  const created = JSON.parse((store.db.prepare("SELECT payload FROM events WHERE trigger='VIDEO_CREATED'").get() as any).payload);
+  complete(store, job);
+  const rendered = JSON.parse((store.db.prepare("SELECT payload FROM events WHERE trigger='VIDEO_RENDERED'").get() as any).payload);
+  store.track(job.shortId, 'VIEWED', 'native-session'); store.track(job.shortId, 'STARTED', 'native-session');
+  const emitted = Object.fromEntries((store.db.prepare('SELECT trigger,payload FROM events WHERE video_id=?').all(job.id) as any[]).map(row => [row.trigger, JSON.parse(row.payload)]));
   const directory = join(research, 'native-payloads');
   const captures = readdirSync(directory).filter(name => name.endsWith('.json')).map(name => ({ name, payload: JSON.parse(readFileSync(join(directory, name), 'utf8')) }));
-  assert.ok(captures.length >= 4);
-  const internalFields = ['temporalRunId', 'temporalWorkflowId', 'recordingOutputs', 'renderingState', 'bullmqRootJobId'];
-  const mediaFields = ['videoUrl', 'videoFileUrl', 'thumbnailUrl', 'thumbnailEmbed', 'thumbnailStorageUrl', 'thumbnailStorageEmbed'];
-  // Native captures currently cover VIEWED/FIRST_VIEWED. Other triggers use the same
-  // document contract; media additions are documented only for VIDEO_RENDERED.
-  const differences: Record<string, { omitRoot: string[]; addVideo: string[]; omitVideo: string[] }> = {
-    VIDEO_CREATED: { omitRoot: ['viewedAt'], addVideo: ['variables', 'finalVideoDurationMS'], omitVideo: [...internalFields, 'queuedForRenderingAt'] },
-    VIDEO_RENDERED: { omitRoot: ['viewedAt'], addVideo: ['variables', 'finalVideoDurationMS', ...mediaFields], omitVideo: [...internalFields, 'queuedForRenderingAt'] },
-    VIDEO_RENDERED_FULLY: { omitRoot: ['viewedAt'], addVideo: ['variables', 'finalVideoDurationMS'], omitVideo: [...internalFields, 'queuedForRenderingAt'] },
-    VIDEO_UNRENDERABLE: { omitRoot: ['viewedAt'], addVideo: ['variables', 'finalVideoDurationMS'], omitVideo: [...internalFields, 'queuedForRenderingAt'] },
-    VIDEO_VIEWED: { omitRoot: [], addVideo: ['variables', 'finalVideoDurationMS'], omitVideo: [...internalFields, 'queuedForRenderingAt'] },
-    VIDEO_FIRST_VIEWED: { omitRoot: [], addVideo: ['variables', 'finalVideoDurationMS'], omitVideo: [...internalFields, 'queuedForRenderingAt'] },
-    VIDEO_STARTED: { omitRoot: [], addVideo: ['variables', 'finalVideoDurationMS'], omitVideo: [...internalFields, 'queuedForRenderingAt'] },
-    VIDEO_FIRST_STARTED: { omitRoot: [], addVideo: ['variables', 'finalVideoDurationMS'], omitVideo: [...internalFields, 'queuedForRenderingAt'] },
-    VIDEO_FINISHED: { omitRoot: [], addVideo: ['variables', 'finalVideoDurationMS'], omitVideo: [...internalFields, 'queuedForRenderingAt'] },
-    VIDEO_FIRST_FINISHED: { omitRoot: [], addVideo: ['variables', 'finalVideoDurationMS'], omitVideo: [...internalFields, 'queuedForRenderingAt'] },
-  };
-  for (const trigger of TRIGGERS) {
-    const actual = store.payload(video, trigger); const allowed = differences[trigger];
-    const matching = captures.filter(capture => capture.payload.event === trigger);
-    for (const capture of matching.length ? matching : captures) {
-      assert.deepEqual(Object.keys(actual).sort(), Object.keys(capture.payload).filter(key => !allowed.omitRoot.includes(key)).sort(), `${trigger}: root keys against ${capture.name}`);
-      const expected = [...new Set([...Object.keys(capture.payload.video).filter(key => !allowed.omitVideo.includes(key)), ...allowed.addVideo])].sort();
-      assert.deepEqual(Object.keys(actual.video).sort(), expected, `${trigger}: video keys against ${capture.name}`);
-      assert.deepEqual(Object.keys(actual.video.storagePaths).sort(), Object.keys(capture.payload.video.storagePaths).sort(), `${trigger}: storage keys`);
+  assert.equal(captures.length, 18);
+  const counts = new Map<string, number>();
+  for (const capture of captures) {
+    const trigger = capture.payload.event;
+    counts.set(trigger, (counts.get(trigger) ?? 0) + 1);
+    const actual = trigger === 'VIDEO_CREATED' ? created : trigger === 'VIDEO_RENDERED' ? rendered : emitted[trigger];
+    assert.deepEqual(payloadTypes(actual), payloadTypes(capture.payload), capture.name);
+    if (capture.payload.video.triggeredWebhooks) {
+      const nativeTriggers: Record<string, string> = { WOLIU_cMr4a5wi: 'VIDEO_RENDERED', '6tT8E_bk4up_1tZJ1q': 'VIDEO_FIRST_VIEWED' };
+      assert.deepEqual(actual.video.triggeredWebhooks, capture.payload.video.triggeredWebhooks.map((value: string) => nativeTriggers[value]), capture.name);
     }
   }
-  const empty = { ...video, variables: {} };
-  assert.equal('variables' in store.payload(empty, 'VIDEO_VIEWED').video, false);
+  assert.equal(counts.size, 6);
+  for (const count of counts.values()) assert.equal(count, 3);
+});
+
+test('only explicit single-video variables are exposed and original row indices are never invented', t => {
+  const { store, id } = setup(t);
+  const rows = [lead, { ...lead, originalUid: 'row-number', originalRowIndex: 42 }, { ...lead, originalUid: 'row-uuid', originalRowIndex: '3d74b9ee-21b3-4af2-a1f4-668fed611010' }, { ...lead, originalUid: 'row-null', originalRowIndex: null }];
+  store.importVideos(id, { videos: rows, queueAllVideosForRender: true });
+  for (const job of store.claim(4)) {
+    const expected = rows.find(row => row.originalUid === job.originalUid)!;
+    assert.deepEqual(job.originalRow, expected);
+    assert.equal(job.originalRowIndex, 'originalRowIndex' in expected ? expected.originalRowIndex : null);
+    const payload = store.payload(job, 'VIDEO_VIEWED');
+    assert.equal('variables' in payload.video, false);
+    assert.deepEqual(payload.video._backupVariables, { website_0: lead.capture_url, website_4: lead.capture_url });
+  }
+  const explicit = { ...lead, originalUid: 'explicit' };
+  const { originalUid, ...expectedVariables } = explicit;
+  const created = store.upsertVideo(id, { variables: explicit, queueForRender: false });
+  const raw = store.payload(store.video(created.id), 'VIDEO_CREATED').rawVideo!;
+  assert.deepEqual(raw.variables, expectedVariables); assert.deepEqual(raw._backupVariables, expectedVariables);
+  assert.deepEqual(raw.originalRow, explicit); assert.equal('website_0' in raw.variables, false);
+  const legacy = { ...store.video(created.id), explicitVariables: { ...explicit, originalData: 'legacy data', originalRow: 'legacy row', originalRowIndex: 5 } };
+  const projected = store.payload(legacy, 'VIDEO_VIEWED').video;
+  assert.deepEqual(projected.variables, expectedVariables); assert.deepEqual(projected._backupVariables, expectedVariables);
+});
+
+test('single-video row metadata parses only JSON objects and preserves other strings', t => {
+  const { store, id } = setup(t);
+  const variables = { website_0: 'https://x.example', website_4: 'https://x.example' };
+  const row = { capture_url: 'https://x.example', originalUid: 'u1' };
+  const cases = [
+    { metadata: { originalData: JSON.stringify(row), originalRowIndex: 0 }, row, index: 0 },
+    { metadata: { originalRow: '{invalid json', originalData: JSON.stringify(row), originalRowIndex: '3' }, row: '{invalid json', index: null },
+    { metadata: { originalData: '{invalid data', originalRowIndex: 1.5 }, row: '{invalid data', index: null },
+    { metadata: { originalRow: '[1,2]', originalRowIndex: false }, row: '[1,2]', index: null },
+    { metadata: { originalRow: 'null' }, row: 'null', index: null },
+    { metadata: { originalRow: '"text"', originalRowIndex: null }, row: '"text"', index: null },
+    { metadata: { originalRow: '', originalData: JSON.stringify(row), originalRowIndex: -1 }, row: '', index: -1 },
+    { metadata: { originalRow: null, originalData: JSON.stringify(row) }, row, index: null },
+  ];
+  for (const [index, sample] of cases.entries()) {
+    const created = store.upsertVideo(id, { variables: { ...variables, ...sample.metadata, originalUid: `row-${index}` }, queueForRender: false });
+    const video = store.video(created.id);
+    assert.deepEqual(video.variables, variables); assert.deepEqual(video.explicitVariables, variables);
+    assert.deepEqual(video.originalRow, sample.row); assert.equal(video.originalRowIndex, sample.index);
+    const listed = store.listVideos(id).videos.find((video: any) => video._id === created.id)!;
+    assert.deepEqual(listed.originalRow, sample.row); assert.deepEqual(listed.overrideRow, {});
+  }
+});
+
+test('single-video originalUid dedupe retains mapped identifiers and interoperates with bulk imports', t => {
+  const { store, id } = setup(t);
+  store.campaignPut({ ...template(), leadSchemaMapping: { website: 'capture_url', originalUid: 'external_id' } }, 110);
+  const variables = { capture_url: 'https://x.example', external_id: 'mapped-uid' };
+  const created = store.upsertVideo(id, { variables, queueForRender: false });
+  assert.equal(store.video(created.id).originalUid, 'mapped-uid');
+  assert.equal('originalUid' in store.video(created.id).variables, false);
+  assert.deepEqual(store.upsertVideo(id, { variables, queueForRender: false }), created);
+  assert.equal(store.importVideos(id, { videos: [variables] }).duplicates, 1);
+  assert.equal(store.importVideos(id, { videos: [{ ...variables, external_id: 'bulk-uid' }] }).inserted, 1);
+  const upserted = store.upsertVideo(id, { variables: { ...variables, external_id: 'bulk-uid' }, queueForRender: false });
+  assert.equal(store.listVideos(id).count, 2); assert.equal(store.video(upserted.id).originalUid, 'bulk-uid');
+});
+
+test('completion rejects an HLS URL, another asset and invalid capture timestamps before emitting', t => {
+  const { store, id } = setup(t); const job = imported(store, id); const result = renderResult(job);
+  for (const invalid of [
+    { videoFileUrl: undefined }, { videoFileUrl: 'https://stream.mux.com/playback-1.m3u8' },
+    { videoFileUrl: 'https://stream.mux.com/other/highest.mp4' }, { videoFileUrl: 'https://stream.mux.com/playback-1/../highest.mp4' },
+    { videoFileUrl: 'https://stream.mux.com/playback-1/highest.mp4?token=secret' },
+    { backgroundRecordedAt: undefined }, { backgroundRecordedAt: '2026-02-30T09:59:00.000Z' }, { backgroundRecordedAt: 'not-a-date' },
+  ]) assert.throws(() => store.complete(job.id, { ...result, ...invalid }), (error: any) => error.status === 400);
+  assert.equal(store.video(job.id).status, 'rendering');
+  assert.equal((store.db.prepare("SELECT count(*) n FROM events WHERE trigger='VIDEO_RENDERED'").get() as any).n, 0);
+  complete(store, job);
+});
+
+test('tracking snapshots list prior one-shot trigger names and never hook IDs or recurring events', t => {
+  const { store, id } = setup(t);
+  const render = store.webhookPut({ trigger: 'VIDEO_RENDERED', webhookUrl: 'https://hooks.example.invalid/render' });
+  const view = store.webhookPut({ trigger: 'VIDEO_VIEWED', webhookUrl: 'https://hooks.example.invalid/view' });
+  const first = store.webhookPut({ trigger: 'VIDEO_FIRST_VIEWED', webhookUrl: 'https://hooks.example.invalid/first' });
+  const started = store.webhookPut({ trigger: 'VIDEO_STARTED', webhookUrl: 'https://hooks.example.invalid/started' });
+  const job = imported(store, id); complete(store, job);
+  store.track(job.shortId, 'VIEWED', 'session-1');
+  const viewed = JSON.parse((store.db.prepare("SELECT payload FROM events WHERE trigger='VIDEO_VIEWED'").get() as any).payload);
+  assert.deepEqual(viewed.video.triggeredWebhooks, ['VIDEO_RENDERED']);
+  const firstViewed = JSON.parse((store.db.prepare("SELECT payload FROM events WHERE trigger='VIDEO_FIRST_VIEWED'").get() as any).payload);
+  assert.deepEqual(firstViewed.video.triggeredWebhooks, ['VIDEO_RENDERED']);
+  assert.deepEqual(store.video(job.id).triggeredWebhooks, ['VIDEO_RENDERED', 'VIDEO_FIRST_VIEWED']);
+  store.track(job.shortId, 'STARTED', 'session-1');
+  const start = JSON.parse((store.db.prepare("SELECT payload FROM events WHERE trigger='VIDEO_STARTED'").get() as any).payload);
+  assert.deepEqual(start.video.triggeredWebhooks, ['VIDEO_RENDERED', 'VIDEO_FIRST_VIEWED']);
+  assert.equal(firstViewed.video.triggeredWebhooks.includes(started.id), false);
+  assert.deepEqual(firstViewed.video.renderingState, { executionStatus: 'COMPLETED', stage: 'completed', lastError: null, updatedAt: '2026-10-15T10:00:00.000Z' });
+  const legacy = store.video(job.id); legacy.triggeredWebhooks = [render.id, view.id, first.id, started.id];
+  store.db.prepare('UPDATE videos SET data=? WHERE id=?').run(JSON.stringify(legacy), job.id);
+  assert.deepEqual(store.payload(legacy, 'VIDEO_VIEWED').video.triggeredWebhooks, ['VIDEO_RENDERED', 'VIDEO_FIRST_VIEWED']);
+  store.track(job.shortId, 'VIEWED', 'session-2');
+  assert.deepEqual(store.video(job.id).triggeredWebhooks, ['VIDEO_RENDERED', 'VIDEO_FIRST_VIEWED']);
 });
 
 test('tracking deduplicates viewed and started for 30 minutes and first triggers once per video', t => {
@@ -208,7 +332,7 @@ test('webhook subscription shapes, scoped target selection, durable delivery lea
   assert.throws(() => store.webhookPut({ trigger: 'INVALID', webhookUrl: 'not-url' }), (e: any) => e.status === 400 && e.body.errors[0].path === 'webhookUrl');
   const job = imported(store, id); complete(store, job);
   const due = store.dueOutbox(); assert.equal(due.length, 2); assert.equal(store.dueOutbox().length, 0);
-  state.advance(30_000); state.restart(); assert.equal(state.store.dueOutbox().length, 2);
+  state.advance(90_000); state.restart(); assert.equal(state.store.dueOutbox().length, 2);
   state.store.outboxSuccess(due[0].id); const retries = [60_000, 300_000, 1_800_000, 7_200_000, 43_200_000];
   for (const [index, delay] of retries.entries()) {
     state.store.outboxFailure(due[1].id, 'https://hooks.example.invalid/?token=private');
@@ -226,7 +350,7 @@ test('webhook subscription shapes, scoped target selection, durable delivery lea
 test('non-string import titles use campaign text while the original value is preserved', t => {
   const { store, id } = setup(t);
   assert.equal(store.importVideos(id, { videos: [{ ...lead, title: 123 }], queueAllVideosForRender: true }).inserted, 1);
-  const video = store.video(store.claim(1)[0].id); assert.equal(video.title, 'Video für Ada'); assert.equal(video.originalRow.title, 123);
+  const video = store.video(store.claim(1)[0].id); assert.equal(video.title, 'Video für Ada'); assert.ok(typeof video.originalRow === 'object'); assert.equal(video.originalRow.title, 123);
 });
 
 test('legacy outbox migration shares the durable event payload and recovers an empty event copy', t => {
@@ -248,7 +372,7 @@ test('legacy outbox migration shares the durable event payload and recovers an e
   assert.deepEqual(state.store.db.pragma('foreign_key_check'), []);
   const restored: any = state.store.db.prepare("SELECT payload FROM events WHERE trigger='VIDEO_RENDERED'").get();
   assert.equal(restored.payload, before.payload);
-  state.advance(30_000); state.restart(); assert.equal(state.store.dueOutbox().length, 2);
+  state.advance(90_000); state.restart(); assert.equal(state.store.dueOutbox().length, 2);
 });
 
 test('migration rolls back if a pending delivery has no recoverable event payload', t => {

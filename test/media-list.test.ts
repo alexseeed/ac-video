@@ -14,7 +14,7 @@ test('public video list restores rendered media including PNG without changing p
   const lead = { capture_url: 'http://localhost', email: 'ready@example.invalid', first_name: '<Ada & Grace>' };
   const ready = app.store.upsertVideo(campaignFixture().id, { variables: lead });
   const job = app.store.claim(1)[0];
-  app.store.complete(job.id, { muxAssetId: 'fixture-asset', playbackId: 'fixture-playback', durationSec: 12, leaseToken: job.leaseToken });
+  app.store.complete(job.id, { muxAssetId: 'fixture-asset', playbackId: 'fixture-playback', videoFileUrl: 'https://stream.mux.com/fixture-playback/highest.mp4', backgroundRecordedAt: '2026-10-15T00:00:00.000Z', durationSec: 12, leaseToken: job.leaseToken });
   const pending = app.store.upsertVideo(campaignFixture().id, { variables: { ...lead, email: 'pending@example.invalid' }, queueForRender: false });
   const endpoint = `${base}/api/public/v1/campaigns/${campaignFixture().id}/videos`;
   assert.equal((await fetch(endpoint)).status, 401);
@@ -27,7 +27,7 @@ test('public video list restores rendered media including PNG without changing p
   const video = list.videos.find((row: any) => row._id === ready.id);
   const media = {
     videoUrl: `http://localhost/video/${ready.shortId}`,
-    videoFileUrl: 'https://stream.mux.com/fixture-playback.m3u8',
+    videoFileUrl: 'https://stream.mux.com/fixture-playback/highest.mp4',
     thumbnailUrl: `http://localhost/thumbnail/${ready.shortId}.gif`,
     thumbnailStorageUrl: 'https://image.mux.com/fixture-playback/animated.gif?start=0&end=4&width=600&fps=12',
     thumbnailUrlPNG: `http://localhost/thumbnail/${ready.shortId}.png`,
@@ -43,7 +43,7 @@ test('public video list restores rendered media including PNG without changing p
   for (const key of [...Object.keys(media), 'thumbnailEmbed', 'thumbnailStorageEmbed', 'thumbnailEmbedPNG', 'thumbnailStorageEmbedPNG']) assert.equal(key in pendingRow, false, key);
   assert.deepEqual(video.originalRow, lead);
   const event = app.store.payload(app.store.video(ready.id), 'VIDEO_RENDERED');
-  assert.equal('thumbnailUrlPNG' in event.video, false);
+  assert.equal('thumbnailUrlPNG' in event.video, true);
   assert.equal(event.video.videoUrl, video.videoUrl);
   const png = await new Promise<http.IncomingMessage>((done, reject) => {
     http.get(`${base}/thumbnail/${ready.shortId}.png?time=99&width=1`, { headers: { host: 'localhost' } }, response => { response.resume(); done(response); }).on('error', reject);

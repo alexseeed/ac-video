@@ -13,6 +13,7 @@ services:
       DATA_ROOT_DIR: /opt/ac-video/data
       DATA_DIR: /opt/ac-video/data
       PUBLIC_BASE_URL: https://${PUBLIC_HOST:?Set PUBLIC_HOST in .env}
+      DISPATCH_ENABLED: ${DISPATCH_ENABLED:-1}
     volumes:
       - /opt/ac-video/data:/opt/ac-video/data
     read_only: true

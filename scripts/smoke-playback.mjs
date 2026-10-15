@@ -48,6 +48,8 @@ export async function smokePlayback(landingUrl, { outputDir, timeoutMs = 45_000 
         }, start);
         const playingStart = await page.evaluate(() => document.querySelector('mux-player').currentTime);
         await page.waitForTimeout(8000);
+        // Media clocks can lag wall time by a frame; require eight seconds of actual playback too.
+        await page.waitForFunction(initial => document.querySelector('mux-player').currentTime - initial >= 8, playingStart);
         const state = await page.evaluate(() => {
           const player = document.querySelector('mux-player');
           const state = { currentTime: Number(player.currentTime), duration: Number(player.duration), paused: player.paused, ended: player.ended };

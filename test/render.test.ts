@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { readFile, rm } from 'node:fs/promises';
+import { copyFile, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { Screenshotter, bubbleMaskFilter, mediaCommand, probe, scrollExpression, segmentArguments } from '../src/render.js';
+import { LocalRenderer, Screenshotter, bubbleMaskFilter, mediaCommand, probe, scrollExpression, segmentArguments } from '../src/render.js';
 import { campaignFixture, testDir } from './helpers.js';
 
 async function captureSamples(file: string, points: [number, number][], output: string): Promise<number[]> {
@@ -35,7 +35,8 @@ test('lazy images are activated by scrolling, and fixed headers have a reusable 
     assert.equal(capture.headerHeight, 80); assert.ok(capture.headerPath);
     assert.equal((await probe(capture.path)).streams[0].height, 4000);
     assert.equal((await probe(capture.headerPath!)).streams[0].height, 80);
-    assert.deepEqual(JSON.parse(await readFile(capture.path + '.capture.json', 'utf8')), { headerHeight: 80 });
+    assert.deepEqual(JSON.parse(await readFile(capture.path + '.capture.json', 'utf8')), { headerHeight: 80, recordedAt: capture.recordedAt });
+    assert.ok(Date.parse(capture.recordedAt!) >= imageFinishedAt);
     const samples = path.join(dir, 'pixels.pgm');
     await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-i', capture.path, '-i', capture.headerPath!, '-filter_complex',
       '[0:v]format=gray,split[top][lazy];[top]crop=1:1:50:50[a];[lazy]crop=1:1:50:2350[b];[1:v]format=gray,crop=1:1:50:20[c];[a][b][c]hstack=inputs=3[pixels]',
@@ -164,4 +165,31 @@ test('bubble alpha has intermediate coverage within a two-pixel circumference', 
     assert.equal(pixels.length, 10000); assert.equal(pixels[50 * 100 + 50], 255); assert.equal(pixels[0], 0);
     assert.ok(pixels.some(value => value > 0 && value < 255));
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a cached website background preserves its capture completion time after renderer restart', async t => {
+  const dir = testDir('capture-cache-time'), recordedAt = '2026-10-15T12:34:56.789Z';
+  const campaign = campaignFixture({ output: { width: 64, height: 64, fps: 30 }, pages: [{ type: 'url', start: 0, end: .5, url: 'http://capture.invalid' }, { type: 'image', start: .5, end: 1, src: 'still.png' }] });
+  await writeFile(path.join(dir, 'campaign.json'), JSON.stringify(campaign));
+  await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'h264_videotoolbox', '-c:a', 'aac', path.join(dir, 'base.mp4')]);
+  await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=white:size=64x64', '-frames:v', '1', '-update', '1', path.join(dir, 'still.png')]);
+  const first = new LocalRenderer(dir), second = new LocalRenderer(dir);
+  let captures = 0;
+  t.mock.method(first.screenshots, 'capture', async (_url: string, output: string) => {
+    captures++;
+    await copyFile(path.join(dir, 'still.png'), output);
+    return { path: output, recordedAt };
+  });
+  t.mock.method(second.screenshots, 'capture', async () => { throw new Error('cache must reuse the captured background'); });
+  try {
+    const result = await first.render({ campaignDir: dir, variables: {} });
+    assert.equal(result.backgroundRecordedAt, recordedAt);
+    const reused = await second.render({ campaignDir: dir, variables: {} });
+    assert.equal(reused.backgroundRecordedAt, recordedAt); assert.equal(reused.cacheKey, result.cacheKey); assert.equal(captures, 1);
+    campaign.pages[0] = { type: 'website', start: 0, end: .5, variable: 'website_0' };
+    await writeFile(path.join(dir, 'campaign.json'), JSON.stringify(campaign));
+    await writeFile(path.join(dir, 'still.png.capture.json'), JSON.stringify({ recordedAt }));
+    const frozen = await second.render({ campaignDir: dir, variables: { website_0: 'http://capture.invalid' }, screenshots: { 'http://capture.invalid': path.join(dir, 'still.png') } });
+    assert.equal(frozen.backgroundRecordedAt, recordedAt, 'a recently prepared image never overrides the frozen website capture time');
+  } finally { await first.close(); await second.close(); await rm(dir, { recursive: true, force: true }); }
 });

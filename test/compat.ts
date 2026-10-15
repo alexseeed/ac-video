@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { cp, lstat, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -77,6 +77,13 @@ try {
   store.close();
 }
 payloads.OBSERVED_VIEWED = JSON.parse(await readFile(path.join(fixtures, 'pitchlane-viewed-observed.json'), 'utf8'));
+const nativeDirectory = fileURLToPath(new URL('../../research/native-payloads/', import.meta.url));
+const nativeNames: string[] = [];
+for (const filename of (await readdir(nativeDirectory)).filter(name => name.endsWith('.json')).sort()) {
+  const name = `NATIVE_${filename.replace(/\.json$/, '')}`;
+  payloads[name] = JSON.parse(await readFile(path.join(nativeDirectory, filename), 'utf8'));
+  nativeNames.push(name);
+}
 const payloadPath = path.join(runDir, 'server-payloads.json');
 await writeFile(payloadPath, JSON.stringify(payloads, null, 2));
 const sandbox = '/usr/bin/sandbox-exec';
@@ -110,32 +117,35 @@ for (const trigger of triggers) {
     assert.deepEqual(video._backupVariables[key], row[key], `${trigger}: _backupVariables.${key}`);
   }
   assert.equal(agency[trigger].email, row.email, `${trigger}: Agency email`);
-  assert.equal(agency[trigger].video_url, video.videoUrl, `${trigger}: Agency video URL`);
+  assert.equal(agency[trigger].video_url, trigger === 'VIDEO_RENDERED' ? payload.viewerUrl : '', `${trigger}: Agency extraction follows native media availability`);
   for (const key of ['dfyTag', 'instantly_campaign_id', 'close_lead_id']) {
     assert.equal(agency[trigger].merged[key], row[key], `${trigger}: Agency ${key}`);
   }
   assert.equal(agency[trigger].merged.campaignId, campaign.id);
-  assert.equal(agency[trigger].merged.id, video.id);
+  assert.equal(agency[trigger].merged._id, video._id);
   if (trigger === 'VIDEO_RENDERED') assert.equal(agency[trigger].thumbnail_embed, video.thumbnailEmbed);
   const cockpit = normalizers[trigger].cockpit;
   assert.equal(cockpit.normalizedEmail, row.email);
   assert.equal(cockpit.campaignId, campaign.id);
-  assert.equal(cockpit.videoId, video.id);
+  // This unchanged parser reads video.id, never native video._id. Keep the native
+  // field set and report the same missing field as the captured vendor payloads.
+  assert.equal(cockpit.videoId, null);
+  assert.equal(cockpit.campaignName, null);
   assert.equal(cockpit.videoShortId, video.shortId);
   assert.equal(cockpit.trigger, trigger);
   assert.equal(cockpit.occurredAt, new Date(now).toISOString());
   const normalized = normalizers[trigger].n8n;
   assert.equal(normalized.email, row.email);
   assert.equal(normalized.should_process, true);
-  assert.equal(normalized.viewer_url, video.videoUrl);
-  assert.equal(normalized.source_video_id, video.id);
+  assert.equal(normalized.viewer_url, payload.viewerUrl);
+  assert.equal(normalized.source_video_id, video._id);
   assert.equal(normalized.source_trigger, trigger);
   assert.equal(normalized.clay_fields['Company Name'], row.company_name);
   assert.equal(normalized.clay_fields.Website, row.website_0);
   assert.equal(normalized.clay_fields['Full Name'], `${row.first_name} ${row.last_name}`);
   const line = trigger === 'VIDEO_FINISHED' ? 'Hat das Pitchlane Video ZU ENDE angesehen: ' : 'Hat das Pitchlane Video angesehen: ';
-  assert.equal(normalized.existing_note, `${line}${video.videoUrl}\n\nWebsite: ${row.website_0}`);
-  assert.equal(normalized.fallback_note, `${line}${video.videoUrl}\nWebsite: ${row.website_0}`);
+  assert.equal(normalized.existing_note, `${line}${payload.viewerUrl}\n\nWebsite: ${row.website_0}`);
+  assert.equal(normalized.fallback_note, `${line}${payload.viewerUrl}\nWebsite: ${row.website_0}`);
 }
 // The observed A2 sample has backup fields but no video.variables or video.id.
 // Preserve this evidence instead of presenting inferred aliases as vendor data.
@@ -144,14 +154,31 @@ assert.equal(normalizers.OBSERVED_VIEWED.n8n.email, 'person@example.invalid');
 assert.equal(normalizers.OBSERVED_VIEWED.n8n.viewer_url, payloads.OBSERVED_VIEWED.viewerUrl);
 assert.equal(normalizers.OBSERVED_VIEWED.cockpit.normalizedEmail, null);
 assert.equal(normalizers.OBSERVED_VIEWED.cockpit.videoId, null);
+for (const name of nativeNames) {
+  const native = payloads[name]; const parsed = normalizers[name];
+  assert.equal(parsed.cockpit.videoId, null, `${name}: native _id is not consumed by Cockpit`);
+  assert.equal(parsed.cockpit.campaignName, null, `${name}: native nested campaignName is not consumed by Cockpit`);
+  assert.equal(parsed.cockpit.normalizedEmail, null, `${name}: captures do not have video.variables`);
+  assert.equal(parsed.cockpit.campaignId, native.video.campaignId);
+  assert.equal(parsed.cockpit.videoShortId, native.video.shortId);
+  assert.equal(parsed.cockpit.trigger, native.event);
+  assert.equal(parsed.n8n.viewer_url, native.viewerUrl);
+  assert.equal(parsed.n8n.source_video_id, native.video._id);
+  assert.equal(parsed.n8n.email, native.video._backupVariables.email ?? '');
+  assert.equal(parsed.n8n.should_process, Boolean(native.video._backupVariables.email));
+  assert.equal(agency[name].video_url, '', `${name}: Agency viewer extractor does not consume native viewerUrl`);
+}
 const sha256 = async (filename: string) => createHash('sha256').update(await readFile(filename)).digest('hex');
 const report = {
-  ok: true, generatedTriggers: 4, observedSamples: 1, recipientParsers: ['Agency render extraction', 'Agency viewer extraction', 'Cockpit parser/normalizers', 'n8n Viewed/Finished jsCode'],
+  ok: true, generatedTriggers: 4, observedSamples: 1, nativeSamples: nativeNames.length, recipientParsers: ['Agency render extraction', 'Agency viewer extraction', 'Cockpit parser/normalizers', 'n8n Viewed/Finished jsCode'],
   isolation: 'env -i; macOS sandbox-exec deny network*; Python -I -S -B; no config/settings module import',
   runDir, payloadPath, sourceHashes: { agency: await sha256(path.join(runDir, 'agency/src/agency_anreicherung/clay_callback.py')), cockpit: await sha256(parserPath), n8nViewed: createHash('sha256').update(codes.viewed).digest('hex'), n8nFinished: createHash('sha256').update(codes.finished).digest('hex') },
   limits: [
     'Agency handlers require settings/DB/providers; the exact extraction prefixes and their pure helpers are AST-isolated from the copied source, before any side effects.',
-    'The observed A2 sample contains no video.variables or video.id, so its original Cockpit parser returns null email/videoId. Generated payloads supply both required aliases.',
+    'Native captures have video._id and video.campaignName; Cockpit reads video.id and root campaignName only. Both native and generated payloads yield null videoId/campaignName. No compatibility aliases are added.',
+    'The four native captures and observed A2 sample have no video.variables; Cockpit also yields null email for them. Generated imports retain variables as explicitly required by phase 2.',
+    'Media fields occur on VIDEO_RENDERED only. Viewer callbacks use root viewerUrl, exactly as native captures do.',
+    'Agency viewer extraction reads videoUrl aliases and ignores root viewerUrl; it yields an empty video_url for both native captures and generated viewer events. Agency rendered video URL and thumbnail/DFY extraction remain intact.',
     'Cockpit does not consume media/DFY fields; n8n does not consume thumbnailEmbed/DFY binding. Those remain intact for the actual Agency DFY extractor.',
     'Oktober handler, W5 and private Clay/Zapier configurations are unavailable and cannot be verified offline.',
   ],
@@ -159,4 +186,4 @@ const report = {
 };
 await writeFile(path.join(runDir, 'report.json'), JSON.stringify(report, null, 2));
 await writeFile(path.join(compatRoot, 'report.json'), JSON.stringify(report, null, 2));
-console.log(`compat: PASS — 4 server-generated triggers + observed A2 sample through unchanged recipient parsers; report ${path.join(compatRoot, 'report.json')}`);
+console.log(`compat: PASS — 4 server-generated triggers + ${nativeNames.length} native captures + observed A2 sample through unchanged recipient parsers; native Cockpit gaps recorded; report ${path.join(compatRoot, 'report.json')}`);

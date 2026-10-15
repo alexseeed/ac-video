@@ -5,20 +5,22 @@ import path from 'node:path';
 export interface Campaign {
   id: string; name: string; domain?: string | null; baseVideo: string;
   output: { width: number; height: number; fps: number };
-  bubble: { corner: 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right'; diameterPct: number; marginPct: number };
-  pages: ({ start: number; end: number } & (
+  bubble: { corner: 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right'; diameterPct: number; marginPct: number; shadowBlurPx?: number; shadowOpacity?: number };
+  // Movements use page-local seconds and signed pixels; an empty list keeps the page static.
+  pages: ({ start: number; end: number; scroll?: [number, number, number][] } & (
     { type: 'website'; variable: string; label?: string } |
     { type: 'image'; src: string } | { type: 'url'; url: string }
   ))[];
   leadSchemaMapping?: Record<string, string | null>;
   landing: { title: string; text: string; ctaLabel: string; ctaUrl: string;
-    calendlyEmbedUrl?: string | null; logoUrl?: string | null; brandColor: string; imprintUrl: string; privacyUrl: string };
+    calendlyEmbedUrl?: string | null; logoUrl?: string | null; brandColor: string; imprintUrl: string; privacyUrl: string;
+    backgroundColor?: string; textColor?: string; ctaColor?: string; ctaTextColor?: string; creatorNameColor?: string; creatorName?: string };
   createdAt?: string; archived?: boolean; titleTemplate?: string;
 }
-export const DEFAULT_DATA_DIR = '/Volumes/Untitled/Codex/pitchlane-clone-20261015/data';
+export const DEFAULT_DATA_DIR = path.resolve(process.env.DATA_ROOT_DIR || '/Volumes/Untitled/Codex/pitchlane-clone-20261015/data');
 export function ensureDataDirectory(value = DEFAULT_DATA_DIR): string {
   const requested = path.resolve(value);
-  if (requested !== DEFAULT_DATA_DIR && !requested.startsWith(DEFAULT_DATA_DIR + path.sep)) throw Error('DATA_DIR must be inside the phase1 data directory');
+  if (requested !== DEFAULT_DATA_DIR && !requested.startsWith(DEFAULT_DATA_DIR + path.sep)) throw Error('DATA_DIR must be inside DATA_ROOT_DIR');
   const root = realpathSync(DEFAULT_DATA_DIR);
   let ancestor = requested;
   while (!existsSync(ancestor)) ancestor = path.dirname(ancestor);
@@ -65,11 +67,23 @@ export function validateCampaign(value: unknown, durationSec: number): asserts v
   require(Number.isInteger(c.output.fps) && c.output.fps > 0 && c.output.fps <= 60, 'invalid fps');
   require(c.bubble && ['bottom-left', 'bottom-right', 'top-left', 'top-right'].includes(c.bubble.corner), 'invalid bubble corner');
   require(Number.isFinite(c.bubble.diameterPct) && c.bubble.diameterPct > 0 && c.bubble.diameterPct <= 80 && Number.isFinite(c.bubble.marginPct) && c.bubble.marginPct >= 0 && c.bubble.marginPct <= 20 && c.bubble.diameterPct + 2 * c.bubble.marginPct <= 100, 'invalid bubble dimensions');
+  require(c.bubble.shadowBlurPx === undefined || (Number.isFinite(c.bubble.shadowBlurPx) && c.bubble.shadowBlurPx >= 0 && c.bubble.shadowBlurPx <= 30), 'invalid bubble shadow blur');
+  require(c.bubble.shadowOpacity === undefined || (Number.isFinite(c.bubble.shadowOpacity) && c.bubble.shadowOpacity >= 0 && c.bubble.shadowOpacity <= 1), 'invalid bubble shadow opacity');
   require(Number.isFinite(durationSec) && durationSec > 0 && Array.isArray(c.pages) && c.pages.length > 0, 'duration and pages required');
   let end = 0;
   for (const page of c.pages) {
     require(page && Number.isFinite(page.start) && Number.isFinite(page.end) && Math.abs(page.start - end) < 1e-6 && page.end > page.start, 'pages must be contiguous and increasing from zero');
     require(Math.abs(page.start * c.output.fps - Math.round(page.start * c.output.fps)) < 1e-5 && Math.abs(page.end * c.output.fps - Math.round(page.end * c.output.fps)) < 1e-5, 'page boundaries must align to frames');
+    if (page.scroll !== undefined) {
+      require(Array.isArray(page.scroll) && page.scroll.length <= 100, 'scroll must be a movement list');
+      let previous = 0;
+      for (const movement of page.scroll) {
+        require(Array.isArray(movement) && movement.length === 3 && movement.every(Number.isFinite), 'invalid scroll movement');
+        const [start, end, delta] = movement;
+        require(start >= previous && end > start && end <= page.end - page.start + 1e-6 && Math.abs(delta) <= 8000, 'scroll movements must be ordered inside the page');
+        previous = end;
+      }
+    }
     if (page.type === 'website') { require(page.label === undefined || typeof page.label === 'string', 'website label must be a string'); require(typeof page.variable === 'string' && page.variable.length > 0 && !['__proto__', 'constructor', 'prototype'].includes(page.variable), 'website variable required'); }
     else if (page.type === 'image') require(asset(page.src), 'relative image src required');
     else if (page.type === 'url') require(safeHttpUrl(page.url), 'valid page URL required');
@@ -80,6 +94,8 @@ export function validateCampaign(value: unknown, durationSec: number): asserts v
   require(!c.leadSchemaMapping || (typeof c.leadSchemaMapping === 'object' && !Array.isArray(c.leadSchemaMapping) && Object.values(c.leadSchemaMapping).every(v => v === null || typeof v === 'string')), 'invalid leadSchemaMapping');
   require(c.landing && ['title', 'text', 'ctaLabel'].every(k => typeof (c.landing as any)[k] === 'string'), 'landing text required');
   require(/^#[a-f0-9]{6}$/i.test(c.landing.brandColor), 'brandColor must be hex');
+  for (const key of ['backgroundColor', 'textColor', 'ctaColor', 'ctaTextColor', 'creatorNameColor'] as const) require(c.landing[key] === undefined || /^#[a-f0-9]{6}$/i.test(c.landing[key]!), `${key} must be hex`);
+  require(c.landing.creatorName === undefined || typeof c.landing.creatorName === 'string', 'creatorName must be a string');
   for (const key of ['ctaUrl', 'imprintUrl', 'privacyUrl', 'logoUrl', 'calendlyEmbedUrl'] as const) {
     const url = c.landing[key]; require(!url || safeHttpUrl(url), `invalid landing ${key}`);
   }

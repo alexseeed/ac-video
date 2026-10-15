@@ -21,11 +21,13 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   if (group === 'campaign' && action === 'render-test' && directory) {
     const websiteIndex = args.indexOf('--website'), website = websiteIndex >= 0 ? args[websiteIndex + 1] : undefined;
     if (!website) throw new Error('Usage: campaign render-test <dir> --website <url>');
+    const screenshotIndex = args.indexOf('--screenshot'), screenshot = screenshotIndex >= 0 ? args[screenshotIndex + 1] : undefined;
+    if (screenshotIndex >= 0 && !screenshot) throw new Error('--screenshot requires a frozen image path inside DATA_DIR');
     const { campaign } = await loadCampaign(directory), dataDir = await dataDirectory();
     const outputDir = path.join(dataDir, 'render-tests', `${campaign.id}-${Date.now()}`);
     ensureDataDirectory(outputDir);
     const variables = Object.fromEntries(campaign.pages.flatMap(page => page.type === 'website' ? [[page.variable, website]] : []));
-    const result = await renderCampaign({ campaignDir: directory, variables, dataDir, outputPath: path.join(outputDir, 'video.mp4') });
+    const result = await renderCampaign({ campaignDir: directory, variables, dataDir, outputPath: path.join(outputDir, 'video.mp4'), screenshots: screenshot ? { [website]: screenshot } : undefined });
     const screenshots: string[] = [];
     for (let i = 0; i < campaign.pages.length; i++) {
       const page = campaign.pages[i], image = path.join(outputDir, `segment-${i + 1}.png`);

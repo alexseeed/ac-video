@@ -1,0 +1,42 @@
+services:
+  ac-video:
+    image: ac-video:${AC_VIDEO_IMAGE_TAG:-phase2}
+    container_name: ac-video
+    init: true
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      DATA_ROOT_DIR: /opt/ac-video/data
+      DATA_DIR: /opt/ac-video/data
+      PUBLIC_BASE_URL: https://${PUBLIC_HOST:?Set PUBLIC_HOST in .env}
+    volumes:
+      - /opt/ac-video/data:/opt/ac-video/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=root_default
+      - traefik.http.routers.ac-video.rule=Host(`${PUBLIC_HOST:?Set PUBLIC_HOST in .env}`)
+      - traefik.http.routers.ac-video.entrypoints=websecure
+      - traefik.http.routers.ac-video.tls=true
+      - traefik.http.routers.ac-video.tls.certresolver=mytlschallenge
+      - traefik.http.routers.ac-video-http.rule=Host(`${PUBLIC_HOST:?Set PUBLIC_HOST in .env}`)
+      - traefik.http.routers.ac-video-http.entrypoints=web
+      - traefik.http.routers.ac-video-http.middlewares=ac-video-https-redirect
+      - traefik.http.middlewares.ac-video-https-redirect.redirectscheme.scheme=https
+      - traefik.http.services.ac-video.loadbalancer.server.port=3000
+    networks:
+      - root_default
+
+networks:
+  root_default:
+    external: true

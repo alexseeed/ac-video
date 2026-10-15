@@ -7,7 +7,7 @@ import path from 'node:path';
 import { chromium, type Browser } from 'playwright';
 import { type Campaign, ensureDataDirectory, safeHttpUrl, validateCampaign } from './model.js';
 
-const DEFAULT_DATA = path.resolve(import.meta.dirname, '../../data');
+const DEFAULT_DATA = process.env.DATA_ROOT_DIR || path.resolve(import.meta.dirname, '../../data');
 const FFMPEG = ['-hide_banner', '-nostdin', '-y', '-loglevel', 'warning'];
 export class RenderError extends Error {
   constructor(public reason: string) { super(reason); }
@@ -76,13 +76,13 @@ async function fileHash(file: string): Promise<string> {
 }
 
 export async function campaignCacheKey(campaign: Campaign, dir: string): Promise<string> {
-  const digest = createHash('sha256').update('ac-video-render-v1\n').update(JSON.stringify(campaign));
+  const digest = createHash('sha256').update('ac-video-render-v2-soft-scroll\n').update(JSON.stringify(campaign));
   for (const relative of [campaign.baseVideo, ...campaign.pages.flatMap(page => page.type === 'image' ? [page.src] : [])]) digest.update(relative).update(await fileHash(await localAsset(dir, relative)));
   return digest.digest('hex');
 }
 
 // These selectors only hide known consent layers; no consent is granted and no button is clicked.
-export const CMP_CSS = `#usercentrics-root,#usercentrics-cmp-ui,#CybotCookiebotDialog,#CybotCookiebotDialogBodyUnderlay,#BorlabsCookieBox,.borlabs-cookie,#onetrust-consent-sdk,#onetrust-banner-sdk,.onetrust-pc-dark-filter,.cmplz-cookiebanner,.cmplz-popup-overlay,.rcb-banner,.rcb-consent,.cky-consent-container,.cky-overlay,#cookie-law-info-bar,.cli-modal-backdrop,[data-cookiebanner],#CookiebotWidget{display:none!important;visibility:hidden!important}html,body{overflow:auto!important}`;
+export const CMP_CSS = `#usercentrics-root,#usercentrics-cmp-ui,#CybotCookiebotDialog,#CybotCookiebotDialogBodyUnderlay,#BorlabsCookieBox,.borlabs-cookie,#onetrust-consent-sdk,#onetrust-banner-sdk,.onetrust-pc-dark-filter,.cmplz-cookiebanner,.cmplz-popup-overlay,.rcb-banner,.rcb-consent,.cky-consent-container,.cky-overlay,#cookie-law-info-bar,.cli-modal-backdrop,[data-cookiebanner],#CookiebotWidget{display:none!important;visibility:hidden!important}html,body{overflow:auto!important;scroll-behavior:auto!important}`;
 
 export async function chromiumExecutable(): Promise<string | undefined> {
   if (process.env.CHROMIUM_EXECUTABLE) return process.env.CHROMIUM_EXECUTABLE;
@@ -98,6 +98,7 @@ export async function chromiumExecutable(): Promise<string | undefined> {
   return undefined;
 }
 
+export interface ScreenshotCapture { path: string; headerPath?: string; headerHeight?: number }
 export class Screenshotter {
   private browser?: Promise<Browser>;
   private queue: Semaphore;
@@ -112,9 +113,10 @@ export class Screenshotter {
     })();
     return this.browser;
   }
-  async capture(url: string, output: string): Promise<void> {
+  async capture(url: string, output: string): Promise<ScreenshotCapture> {
     if (!safeHttpUrl(url)) throw new RenderError('website_unreachable');
-    await this.queue.run(async () => {
+    ensureDataDirectory(path.dirname(path.resolve(output)));
+    return await this.queue.run(async () => {
       const browser = await this.getBrowser();
       const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, serviceWorkers: 'block' });
       const deadline = Date.now() + this.timeoutMs;
@@ -122,14 +124,42 @@ export class Screenshotter {
       let timer: ReturnType<typeof setTimeout>;
       const expired = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => { reject(new RenderError('website_unreachable')); void context.close().catch(() => {}); }, this.timeoutMs); });
       try {
-        await Promise.race([(async () => {
+        return await Promise.race([(async () => {
         const page = await context.newPage();
         const response = await page.goto(url, { waitUntil: 'load', timeout: remaining() });
         if (!response || response.status() >= 400) throw new RenderError('website_unreachable');
         await page.addStyleTag({ content: CMP_CSS });
         await page.evaluate(timeout => Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, timeout))]), Math.min(1500, remaining()));
+        // Trigger JS and native lazy images without spending the screenshot's reserved deadline.
+        for (let y = 800; y < 8000 && remaining() > 2000; y += 800) {
+          const bottom = await page.evaluate(y => { window.scrollTo({ left: 0, top: y, behavior: 'instant' }); return Math.min(8000, Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)) - innerHeight; }, y);
+          await page.waitForTimeout(Math.min(100, remaining()));
+          if (y >= bottom) break;
+        }
+        // shortcut: preserve wide top headers up to 220 px; extend when a campaign needs sidebars or transformed header wrappers.
+        const headerHeight = await page.evaluate(() => {
+          let height = 0;
+          for (const el of document.querySelectorAll<HTMLElement>('body *')) {
+            const style = getComputedStyle(el), rect = el.getBoundingClientRect();
+            if (!['fixed', 'sticky'].includes(style.position) || rect.width === 0 || rect.height === 0) continue;
+            el.setAttribute('data-ac-video-fixed', '');
+            if (rect.top >= -1 && rect.top < 10 && rect.width >= innerWidth * .5 && rect.height <= 220) height = Math.max(height, Math.ceil(rect.bottom));
+          }
+          return height;
+        });
+        try { await page.waitForLoadState('networkidle', { timeout: Math.min(800, remaining()) }); } catch { remaining(); }
+        const capture: ScreenshotCapture = { path: output };
+        if (headerHeight > 0) {
+          capture.headerPath = output + '.header.png'; capture.headerHeight = headerHeight;
+          await page.screenshot({ path: capture.headerPath, clip: { x: 0, y: 0, width: 1920, height: headerHeight }, timeout: remaining() });
+          await writeFile(output + '.capture.json', JSON.stringify({ headerHeight }));
+        }
+        await page.addStyleTag({ content: '[data-ac-video-fixed]{visibility:hidden!important}' });
+        await page.evaluate(() => window.scrollTo({ left: 0, top: 0, behavior: 'instant' }));
+        await page.waitForTimeout(Math.min(50, remaining()));
         const height = await page.evaluate(() => Math.max(1080, Math.min(8000, Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))));
         await page.screenshot({ path: output, fullPage: true, clip: { x: 0, y: 0, width: 1920, height }, timeout: remaining() });
+        return capture;
         })(), expired]);
       } catch { throw new RenderError('website_unreachable'); }
       finally { clearTimeout(timer!); await context.close(); }
@@ -145,14 +175,31 @@ async function settle(tasks: Promise<unknown>[]): Promise<void> {
   if (failure?.status === 'rejected') throw failure.reason;
 }
 
-export function segmentArguments(campaign: Campaign, pageIndex: number, background: string, base: string, mask: string, output: string): string[] {
+export function scrollExpression(page: Campaign['pages'][number], duration: number): string {
+  if (page.scroll === undefined) return `(ih-oh)*min(t/${duration},1)`;
+  return `max(0,min(ih-oh,${page.scroll.map(([start, end, delta]) => {
+    const progress = `min(1,max(0,(t-${start})/${end - start}))`;
+    return `${delta}*(${progress})*(${progress})*(3-2*(${progress}))`;
+  }).join('+') || '0'}))`;
+}
+
+export function bubbleMaskFilter(diameter: number): string {
+  // Two output pixels interpolate alpha at the circumference instead of a binary staircase.
+  return `nullsrc=size=${diameter}x${diameter},format=gray,geq=lum='255*clip((${diameter}/2-sqrt((X-(W-1)/2)^2+(Y-(H-1)/2)^2))/2,0,1)'`;
+}
+
+export function segmentArguments(campaign: Campaign, pageIndex: number, background: string, base: string, mask: string, output: string, header?: ScreenshotCapture): string[] {
   const page = campaign.pages[pageIndex], { width, height, fps } = campaign.output;
   const frames = segmentFrames(page.start, page.end, fps), duration = frames / fps;
   const diameter = Math.max(2, 2 * Math.round(width * campaign.bubble.diameterPct / 200));
   const margin = Math.round(width * campaign.bubble.marginPct / 100);
   const left = campaign.bubble.corner.endsWith('left'), top = campaign.bubble.corner.startsWith('top');
-  const graph = `[0:v]scale=${width}:-2,pad=${width}:max(ih\\,${height}):0:0:color=white,format=yuv420p,loop=loop=-1:size=1:start=0,setpts=N/(${fps}*TB),crop=${width}:${height}:0:'(ih-oh)*min(t/${duration},1)'[bg];[1:v]setpts=PTS-STARTPTS,scale=${diameter}:${diameter}:force_original_aspect_ratio=increase,crop=${diameter}:${diameter}[small];[small][2:v]alphamerge,format=yuva420p[cam];[bg][cam]overlay=x=${left ? margin : `W-w-${margin}`}:y=${top ? margin : `H-h-${margin}`}:format=yuv420:shortest=1[v]`;
-  return [...FFMPEG, '-threads', '2', '-framerate', String(fps), '-i', background, '-ss', String(page.start), '-threads', '2', '-i', base, '-i', mask, '-filter_complex_threads', '2', '-filter_complex', graph, '-map', '[v]', '-an', '-frames:v', String(frames), '-r', String(fps), '-fps_mode', 'cfr', '-c:v', 'h264_videotoolbox', '-allow_sw', '0', '-b:v', '4500k', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level:v', '4.1', '-g', String(fps * 2), '-bf', '0', '-force_key_frames', '0', '-video_track_timescale', '90000', '-movflags', '+faststart', output];
+  const fixed = header?.headerPath ? `[3:v]scale=${width}:-1[header];[background][header]overlay=0:0[bg]` : '[background]null[bg]';
+  const shadow = (campaign.bubble.shadowBlurPx || 0) > 0 && (campaign.bubble.shadowOpacity ?? .25) > 0;
+  const padding = Math.ceil((campaign.bubble.shadowBlurPx || 0) * 3), shadowSize = diameter + padding * 2;
+  const shadowGraph = shadow ? `[2:v]split[alpha][rawshadow];[rawshadow]pad=${shadowSize}:${shadowSize}:${padding}:${padding}:color=black,gblur=sigma=${campaign.bubble.shadowBlurPx}[shadowalpha];color=black:size=${shadowSize}x${shadowSize}:r=${fps},format=rgba[black];[black][shadowalpha]alphamerge,colorchannelmixer=aa=${campaign.bubble.shadowOpacity ?? .25}[shadow];[bg][shadow]overlay=x=${left ? margin - padding : `W-w-${margin - padding}`}:y=${top ? margin - padding : `H-h-${margin - padding}`}[canvas]` : '[2:v]null[alpha];[bg]null[canvas]';
+  const graph = `[0:v]scale=${width}:-2,pad=${width}:max(ih\\,${height}):0:0:color=white,format=yuv420p,loop=loop=-1:size=1:start=0,setpts=N/(${fps}*TB),crop=${width}:${height}:0:'${scrollExpression(page, duration)}'[background];${fixed};[1:v]setpts=PTS-STARTPTS,scale=${diameter}:${diameter}:force_original_aspect_ratio=increase,crop=${diameter}:${diameter}[small];${shadowGraph};[small][alpha]alphamerge,format=yuva420p[cam];[canvas][cam]overlay=x=${left ? margin : `W-w-${margin}`}:y=${top ? margin : `H-h-${margin}`}:format=yuv420:shortest=1[v]`;
+  return [...FFMPEG, '-threads', '2', '-framerate', String(fps), '-i', background, '-ss', String(page.start), '-threads', '2', '-i', base, '-i', mask, ...(header?.headerPath ? ['-i', header.headerPath] : []), '-filter_complex_threads', '2', '-filter_complex', graph, '-map', '[v]', '-an', '-frames:v', String(frames), '-r', String(fps), '-fps_mode', 'cfr', '-c:v', 'h264_videotoolbox', '-allow_sw', '0', '-b:v', '4500k', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level:v', '4.1', '-g', String(fps * 2), '-bf', '0', '-force_key_frames', '0', '-video_track_timescale', '90000', '-movflags', '+faststart', output];
 }
 
 export async function validateRender(file: string, campaign: Campaign, durationSec: number): Promise<any> {
@@ -188,20 +235,20 @@ export class LocalRenderer {
       try { await stat(path.join(cache, 'ready.json')); return cache; } catch {}
       const base = await localAsset(dir, campaign.baseVideo);
       const diameter = Math.max(2, 2 * Math.round(campaign.output.width * campaign.bubble.diameterPct / 200));
-      await mediaCommand([...FFMPEG, '-f', 'lavfi', '-i', `nullsrc=size=${diameter}x${diameter},format=gray,geq=lum='if(lte((X-(W-1)/2)^2+(Y-(H-1)/2)^2,(${diameter}/2-1)^2),255,0)'`, '-frames:v', '1', '-update', '1', path.join(cache, 'mask.png')]);
+      await mediaCommand([...FFMPEG, '-f', 'lavfi', '-i', bubbleMaskFilter(diameter), '-frames:v', '1', '-update', '1', path.join(cache, 'mask.png')]);
       await mediaCommand([...FFMPEG, '-i', base, '-vn', '-c:a', 'aac', '-b:a', '128k', path.join(cache, 'audio.m4a')]);
-      const captures = new Map<string, Promise<string>>();
+      const captures = new Map<string, Promise<ScreenshotCapture>>();
       await settle(campaign.pages.map(async (page, index) => {
         if (page.type === 'website') return;
-        let background: string;
+        let background: string, capture: ScreenshotCapture | undefined;
         if (page.type === 'image') background = await localAsset(dir, page.src);
         else {
           if (!captures.has(page.url)) captures.set(page.url, (async () => {
-            const screenshot = path.join(cache, `fixed-${index}.png`); await this.screenshots.capture(page.url, screenshot); return screenshot;
+            const screenshot = path.join(cache, `fixed-${index}.png`); return await this.screenshots.capture(page.url, screenshot);
           })());
-          background = await captures.get(page.url)!;
+          capture = await captures.get(page.url)!; background = capture.path;
         }
-        await this.encoders.run(() => mediaCommand(segmentArguments(campaign, index, background, base, path.join(cache, 'mask.png'), path.join(cache, `segment-${index}.mp4`))));
+        await this.encoders.run(() => mediaCommand(segmentArguments(campaign, index, background, base, path.join(cache, 'mask.png'), path.join(cache, `segment-${index}.mp4`), capture)));
       }));
       await writeFile(path.join(cache, 'ready.json'), JSON.stringify({ key }));
       return cache;
@@ -209,7 +256,7 @@ export class LocalRenderer {
     this.preparing.set(key, preparing);
     try { return await preparing; } catch (error) { this.preparing.delete(key); throw error; }
   }
-  async render(options: { campaignDir: string; variables: Record<string, unknown>; outputPath?: string }): Promise<RenderResult> {
+  async render(options: { campaignDir: string; variables: Record<string, unknown>; outputPath?: string; screenshots?: Record<string, string> }): Promise<RenderResult> {
     const started = performance.now(), { campaign, durationSec, dir } = await loadCampaign(options.campaignDir);
     const key = await campaignCacheKey(campaign, dir), cache = await this.prepare(campaign, dir, key);
     const runDir = path.join(this.dataDir, 'renders', `${Date.now()}-${createHash('sha256').update(JSON.stringify(options.variables)).update(String(Math.random())).digest('hex').slice(0, 12)}`);
@@ -219,18 +266,31 @@ export class LocalRenderer {
     ensureDataDirectory(path.dirname(output));
     let completed = false;
     try {
-    const captures = new Map<string, Promise<string>>(), segments: string[] = [];
+    const captures = new Map<string, Promise<ScreenshotCapture>>(), segments: string[] = [];
     await settle(campaign.pages.map(async (page, index) => {
       if (page.type !== 'website') { segments[index] = path.join(cache, `segment-${index}.mp4`); return; }
       const url = options.variables[page.variable];
       if (typeof url !== 'string' || !safeHttpUrl(url)) throw new RenderError('website_unreachable');
       if (!captures.has(url)) captures.set(url, (async () => {
-        const screenshot = path.join(runDir, `website-${index}.png`); await this.screenshots.capture(url, screenshot); return screenshot;
+        const frozen = options.screenshots?.[url];
+        if (frozen) {
+          const file = await realpath(frozen);
+          if (!file.startsWith(this.dataDir + path.sep) || !(await stat(file)).isFile()) throw new Error('Frozen screenshots must be inside DATA_DIR');
+          const capture: ScreenshotCapture = { path: file };
+          try {
+            const meta = JSON.parse(await readFile(file + '.capture.json', 'utf8'));
+            const header = await realpath(file + '.header.png');
+            if (!header.startsWith(this.dataDir + path.sep) || !Number.isFinite(meta.headerHeight) || meta.headerHeight <= 0 || meta.headerHeight > 220) throw new Error('Invalid frozen header');
+            capture.headerPath = header; capture.headerHeight = meta.headerHeight;
+          } catch (error: any) { if (error.code !== 'ENOENT') throw error; }
+          return capture;
+        }
+        const screenshot = path.join(runDir, `website-${index}.png`); return await this.screenshots.capture(url, screenshot);
       })());
-      const background = await captures.get(url)!;
+      const capture = await captures.get(url)!, background = capture.path;
       segments[index] = path.join(runDir, `segment-${index}.mp4`);
       const base = await localAsset(dir, campaign.baseVideo);
-      await this.encoders.run(() => mediaCommand(segmentArguments(campaign, index, background, base, path.join(cache, 'mask.png'), segments[index])));
+      await this.encoders.run(() => mediaCommand(segmentArguments(campaign, index, background, base, path.join(cache, 'mask.png'), segments[index], capture)));
     }));
     const list = path.join(runDir, 'concat.txt');
     await writeFile(list, segments.map(segment => `file '${segment.replaceAll("'", "'\\''")}'`).join('\n'));
@@ -253,7 +313,7 @@ export class LocalRenderer {
   async close(): Promise<void> { await this.screenshots.close(); }
 }
 
-export async function renderCampaign(options: { campaignDir: string; variables: Record<string, unknown>; dataDir?: string; outputPath?: string }): Promise<RenderResult> {
+export async function renderCampaign(options: { campaignDir: string; variables: Record<string, unknown>; dataDir?: string; outputPath?: string; screenshots?: Record<string, string> }): Promise<RenderResult> {
   const renderer = new LocalRenderer(await dataDirectory(options.dataDir));
   try { return await renderer.render(options); } finally { await renderer.close(); }
 }

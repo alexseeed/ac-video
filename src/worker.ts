@@ -10,6 +10,7 @@ interface MuxAsset { id: string; status: string; duration?: number; passthrough?
 interface MuxUpload { id: string; url?: string; status?: string; asset_id?: string; new_asset_settings?: { passthrough?: string } }
 interface UploadState { creating?: boolean; uploadId?: string; assetId?: string; result?: MuxResult }
 export interface MuxResult { muxAssetId: string; playbackId: string; durationSec: number }
+export type UploadSlot = <T>(operation: () => Promise<T>) => Promise<T>;
 
 export class MuxClient {
   private auth: string;
@@ -93,7 +94,7 @@ export class MuxClient {
       await (this.options.sleep || pause)(this.options.pollMs ?? 2000);
     }
   }
-  async upload(videoId: string, file: string): Promise<MuxResult> {
+  async upload(videoId: string, file: string, withUploadSlot: UploadSlot = operation => operation()): Promise<MuxResult> {
     let state = await this.load(videoId);
     if (state?.creating && !state.uploadId && !state.assetId) {
       // shortcut: unmatched ambiguous Mux creates are held for manual reconciliation; replace only with documented provider idempotency support.
@@ -102,12 +103,15 @@ export class MuxClient {
       state = found;
     }
     if (!state?.uploadId && !state?.assetId) {
-      await this.save(videoId, { creating: true });
-      // A persisted intent lets a restart recover the POST/ledger boundary by passthrough.
-      const response = await this.request('/uploads', { method: 'POST', body: JSON.stringify({ new_asset_settings: { video_quality: 'basic', playback_policies: ['public'], max_resolution_tier: '1080p', passthrough: videoId }, timeout: 3600 }) });
-      state = { uploadId: response.data.id };
-      if (!state.uploadId) throw new Error('mux_upload_missing_id');
-      await this.save(videoId, state);
+      state = await withUploadSlot(async () => {
+        await this.save(videoId, { creating: true });
+        // A persisted intent lets a restart recover the POST/ledger boundary by passthrough.
+        const response = await this.request('/uploads', { method: 'POST', body: JSON.stringify({ new_asset_settings: { video_quality: 'basic', playback_policies: ['public'], max_resolution_tier: '1080p', passthrough: videoId }, timeout: 3600 }) });
+        const created = { uploadId: response.data.id };
+        if (!created.uploadId) throw new Error('mux_upload_missing_id');
+        await this.save(videoId, created);
+        return created;
+      });
     }
     const started = Date.now();
     let sent = false;
@@ -121,8 +125,11 @@ export class MuxClient {
         if (upload.url && !sent) {
           const url = new URL(upload.url);
           if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('mux_invalid_upload_url');
-          const response = await fetch(url, { method: 'PUT', body: createReadStream(file) as unknown as BodyInit, duplex: 'half', redirect: 'manual', signal: AbortSignal.timeout(20 * 60_000) } as RequestInit);
-          if (!response.ok) throw new Error(`mux_upload_http_${response.status}`);
+          await withUploadSlot(async () => {
+            const response = await fetch(url, { method: 'PUT', body: createReadStream(file) as unknown as BodyInit, duplex: 'half', redirect: 'manual', signal: AbortSignal.timeout(20 * 60_000) } as RequestInit);
+            await response.body?.cancel();
+            if (!response.ok) throw new Error(`mux_upload_http_${response.status}`);
+          });
           sent = true;
         }
       }
@@ -153,7 +160,7 @@ export class Worker {
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(job.id)) { this.options.log?.('invalid job id'); return; }
     let output = path.join(this.options.dataDir, 'worker-output', `${job.id}.mp4`);
     try {
-      let result = await this.uploads.run(() => this.options.mux.resume(job.id));
+      let result = await this.options.mux.resume(job.id);
       if (!result) {
         if (!/^[A-Za-z0-9_-]{1,100}$/.test(job.campaignId)) throw new Error('invalid_campaign_id');
         const campaignDir = path.join(this.options.campaignsDir, job.campaignId);
@@ -164,7 +171,7 @@ export class Worker {
         if (!isDeepStrictEqual(local, remote)) throw new Error('campaign_template_mismatch');
         const rendered = await this.renderer.render({ campaignDir, variables: job.variables, outputPath: output });
         output = rendered.path;
-        result = await this.uploads.run(() => this.options.mux.upload(job.id, rendered.path));
+        result = await this.options.mux.upload(job.id, rendered.path, operation => this.uploads.run(operation));
       }
       await this.server(`/worker/${encodeURIComponent(job.id)}/complete`, { ...result, leaseToken: job.leaseToken });
       if (output && !this.options.keepOutput) await rm(output, { force: true });
@@ -177,17 +184,43 @@ export class Worker {
       if (!this.options.keepOutput) await rm(output, { force: true });
     }
   }
-  async once(): Promise<number> {
-    const response = await this.server('/worker/claim', { limit: this.options.batchSize ?? 8 });
+  private async claim(limit: number): Promise<WorkerJob[]> {
+    const response = await this.server('/worker/claim', { limit });
     const jobs: WorkerJob[] = Array.isArray(response) ? response : response.jobs;
-    if (!Array.isArray(jobs)) throw new Error('invalid_claim_response');
+    if (!Array.isArray(jobs) || jobs.length > limit) throw new Error('invalid_claim_response');
+    return jobs;
+  }
+  async once(): Promise<number> {
+    const jobs = await this.claim(this.options.batchSize ?? 8);
     await Promise.allSettled(jobs.map(job => this.process(job)));
     return jobs.length;
   }
   async run(signal?: AbortSignal): Promise<void> {
-    while (!signal?.aborted) {
-      try { if (await this.once() === 0) await pause(3000); }
-      catch { this.options.log?.('claim unavailable; retrying'); await pause(5000); }
+    const active = new Set<Promise<void>>(), limit = this.options.batchSize ?? 8;
+    const wait = (ms: number) => new Promise<void>(resolve => {
+      const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+      const timer = setTimeout(done, ms);
+      signal?.addEventListener('abort', done, { once: true });
+      for (const job of active) void job.then(done, done);
+      if (signal?.aborted) done();
+    });
+    try {
+      while (!signal?.aborted) {
+        try {
+          if (active.size < limit) {
+            const jobs = await this.claim(limit - active.size);
+            for (const job of jobs) {
+              const pending = this.process(job).catch(() => { this.options.log?.(`job cleanup deferred ${job.id}`); }).finally(() => { active.delete(pending); });
+              active.add(pending);
+            }
+            if (jobs.length && active.size < limit) continue;
+          }
+          // Any completion opens capacity immediately, including while other assets still process.
+          await wait(3000);
+        } catch { this.options.log?.('claim unavailable; retrying'); await wait(5000); }
+      }
+    } finally {
+      await Promise.allSettled(active);
     }
   }
   async close(): Promise<void> { await this.renderer.close?.(); }

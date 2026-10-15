@@ -30,6 +30,7 @@ function beacon(html: string) { const match = html.match(/const shortId=(".*?"),
 
 test('HTTP API auth, shapes, headers, invalid JSON and authenticated webhook disclosure', async t => {
   const app = await setup(t); const id = campaignFixture().id;
+  const health = await app.request('/healthz'); assert.equal(health.status, 200); assert.deepEqual(await health.json(), { status: 'ok' });
   assert.equal((await app.request('/api/public/v1/campaigns')).status, 401);
   const auth = { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' };
   const campaigns = await (await app.request('/api/public/v1/campaigns', { headers: auth })).json(); assert.equal(campaigns[0].id, id);
@@ -54,7 +55,7 @@ test('Landing HTML escapes variables, enforces host, redirects fixed thumbnails;
   const before = (app.store.db.prepare('SELECT count(*) n FROM events').get() as any).n;
   const page = await app.request(`/video/${video.shortId}`); const html = await page.text();
   assert.equal(page.status, 200); assert.match(html, /&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt;/); assert.doesNotMatch(html, /<script>alert/);
-  assert.match(html, /name="robots" content="noindex/); assert.match(html, /mux-player@3\.6\.2/); assert.match(html, /aria-label=/);
+  assert.match(html, /name="robots" content="noindex/); assert.match(html, /mux-player@3\.13\.4/); assert.match(html, /aria-label=/);
   assert.ok(page.headers.get('content-security-policy')?.includes("frame-ancestors 'none'"));
   assert.equal((app.store.db.prepare('SELECT count(*) n FROM events').get() as any).n, before);
   assert.equal((await app.request(`/video/${video.shortId}`, { headers: { host: 'wrong.invalid' } })).status, 404);
@@ -62,6 +63,22 @@ test('Landing HTML escapes variables, enforces host, redirects fixed thumbnails;
   const gif = await app.request(`/thumbnail/${video.shortId}.gif?width=1&fps=30`);
   assert.equal(gif.status, 302); assert.equal(gif.headers.get('location'), 'https://image.mux.com/playback-local/animated.gif?start=0&end=4&width=600&fps=12');
   assert.match(gif.headers.get('cache-control')!, /max-age=31536000/);
+});
+
+test('Landing applies campaign colors and escapes creator, with title below player and adjacent calendar', async t => {
+  const app = await setup(t), campaign = campaignFixture();
+  campaign.landing = { ...campaign.landing, backgroundColor: '#111827', textColor: '#FFFFFF', ctaColor: '#007aff', ctaTextColor: '#FFFFFF', creatorNameColor: '#9CA3AF', creatorName: '{{first_name}}', calendlyEmbedUrl: 'https://calendly.com/example/meeting' };
+  app.store.campaignPut(campaign, 12);
+  const video = app.ready(), response = await app.request(`/video/${video.shortId}`), html = await response.text();
+  assert.match(html, /background:#111827;color:#FFFFFF/);
+  assert.match(html, /background:#007aff;color:#FFFFFF/);
+  assert.match(html, /Created by &lt;script&gt;/);
+  assert.ok(html.indexOf('<mux-player') < html.indexOf('<h1'));
+  assert.match(html, /class="calendar" aria-label="Termin buchen"/);
+  assert.match(html, /iframe title="Termin über Calendly buchen"/);
+  assert.match(html, /grid-template-columns:minmax\(0,1fr\)/);
+  assert.match(html, /a:focus-visible/);
+  assert.ok(response.headers.get('content-security-policy')?.includes('frame-src https://calendly.com'));
 });
 
 test('Only valid human beacons track, FIRST once; dedupe 30m and internal cookie', async t => {

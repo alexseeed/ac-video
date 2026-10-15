@@ -44,6 +44,11 @@ export function createApp(options: AppOptions) {
   if (!safeHttpUrl(options.publicBaseUrl)) throw Error('PUBLIC_BASE_URL must be an HTTP(S) URL without credentials');
   const dataDir = ensureDataDirectory(options.dataDir);
   const store = new Store({ dataDir, publicBaseUrl: options.publicBaseUrl, now: options.now });
+  store.cleanup();
+  const cleanupTimer = setInterval(() => {
+    try { store.cleanup(); } catch { console.error('ac-video retention cleanup deferred'); }
+  }, 24 * 60 * 60_000);
+  cleanupTimer.unref();
   const now = options.now ?? Date.now;
   const beaconSecret = options.workerToken || randomBytes(32).toString('hex');
   const internalValue = sign('internal-preview', options.internalViewToken || beaconSecret);
@@ -60,6 +65,10 @@ export function createApp(options: AppOptions) {
     try {
       const url = new URL(req.url ?? '/', options.publicBaseUrl);
       const path = url.pathname; const method = req.method;
+      if (path === '/healthz' && method === 'GET') {
+        store.db.prepare('SELECT 1').get();
+        return json(res, { status: 'ok' });
+      }
       const jar = cookies(req.headers.cookie);
       const internal = !!options.internalViewToken && !!jar.ac_internal && secureEqual(jar.ac_internal, internalValue);
       const authorizeWorker = () => {
@@ -140,7 +149,7 @@ export function createApp(options: AppOptions) {
         const token = `${expires}.${sign(`${shortId}:${session}:${expires}`, beaconSecret)}`;
         const nonce = randomBytes(18).toString('base64');
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
-          'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; img-src https: data:; media-src https://stream.mux.com blob:; connect-src 'self' https://*.mux.com https://*.litix.io; frame-src https://calendly.com https://*.calendly.com; font-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` });
+          'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; img-src https: data:; media-src https://stream.mux.com https://image.mux.com blob:; connect-src 'self' https://*.mux.com https://*.litix.io; frame-src https://calendly.com https://*.calendly.com; font-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` });
         return res.end(landingPage(campaign, video, token, internal).replaceAll('BEACON_NONCE', nonce));
       }
       if (path === '/e' && method === 'POST') {
@@ -165,7 +174,7 @@ export function createApp(options: AppOptions) {
     }
   });
   server.requestTimeout = 30_000; server.headersTimeout = 15_000;
-  return { server, store, close: async () => { if (timer) clearInterval(timer); await new Promise<void>((done, reject) => server.close(e => e ? reject(e) : done())); store.db.close(); } };
+  return { server, store, close: async () => { clearInterval(cleanupTimer); if (timer) clearInterval(timer); await new Promise<void>((done, reject) => server.close(e => e ? reject(e) : done())); store.db.close(); } };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const { DATA_DIR, PUBLIC_BASE_URL, API_KEYS, WORKER_TOKEN, INTERNAL_VIEW_TOKEN } = process.env;

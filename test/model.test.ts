@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { deriveSchema, escapeHtml, randomId, safeHttpUrl, validateCampaign } from '../src/model.js';
-import { campaignFixture } from './helpers.js';
+import { campaignFixture, testDir } from './helpers.js';
 
 test('campaign schema matches research fixture exactly; invalid timeline, asset, URL and CSS rejected', () => {
   const c = campaignFixture(); validateCampaign(c, 12);
@@ -14,6 +16,9 @@ test('campaign schema matches research fixture exactly; invalid timeline, asset,
     (v: any) => v.baseVideo = '../base.mp4', (v: any) => v.landing.ctaUrl = 'javascript:alert(1)',
     (v: any) => v.landing.brandColor = 'red;display:none', (v: any) => v.output.width = 1919,
     (v: any) => v.bubble.diameterPct = Infinity, (v: any) => v.titleTemplate = 42, (v: any) => v.pages[0].label = 42,
+    (v: any) => v.pages[0].scroll = [[0, 2, 9000]], (v: any) => v.pages[0].scroll = [[1, 3, 200], [2, 4, 200]],
+    (v: any) => v.pages[0].scroll = [[0, 5, 200]], (v: any) => v.landing.ctaColor = 'red',
+    (v: any) => v.landing.creatorName = 42, (v: any) => v.bubble.shadowOpacity = 2,
   ]) { const bad = structuredClone(c); mutate(bad); assert.throws(() => validateCampaign(bad, 12)); }
 });
 test('IDs are cryptographic alphabet-safe; HTTP validation and escaping preserve boundaries', () => {
@@ -22,4 +27,27 @@ test('IDs are cryptographic alphabet-safe; HTTP validation and escaping preserve
   assert.equal(safeHttpUrl('https://example.invalid/a?b=1'), true);
   for (const url of ['javascript:1', 'file:///tmp/x', 'http://user:pass@example.invalid', {}, null]) assert.equal(safeHttpUrl(url), false);
   assert.equal(escapeHtml('<img src="x">&\''), '&lt;img src=&quot;x&quot;&gt;&amp;&#39;');
+});
+
+test('configured DATA_ROOT_DIR is the default mount and rejects directory or symlink escapes', t => {
+  const fixture = testDir('configured-root'), root = join(fixture, 'mounted-data'), sibling = root + '-sibling';
+  t.after(() => rmSync(fixture, { recursive: true, force: true }));
+  mkdirSync(root); mkdirSync(sibling); symlinkSync(sibling, join(root, 'linked-out'));
+  const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { existsSync, realpathSync } from 'node:fs';
+    import { join } from 'node:path';
+    const { DEFAULT_DATA_DIR, ensureDataDirectory } = await import(process.argv[1]);
+    const root = process.env.DATA_ROOT_DIR;
+    assert.equal(DEFAULT_DATA_DIR, root);
+    assert.equal(ensureDataDirectory(), realpathSync(root));
+    assert.equal(ensureDataDirectory(join(root, 'worker', 'output')), realpathSync(join(root, 'worker', 'output')));
+    assert.throws(() => ensureDataDirectory(root + '-sibling/escaped'), /inside DATA_ROOT_DIR/);
+    assert.throws(() => ensureDataDirectory(join(root, 'linked-out', 'escaped')), /symlink escapes/);
+    assert.equal(existsSync(root + '-sibling/escaped'), false);
+  `, new URL('../src/model.ts', import.meta.url).href], { env: { ...process.env, DATA_ROOT_DIR: root }, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(existsSync(join(root, 'worker', 'output')), true);
+  assert.equal(existsSync(join(sibling, 'escaped')), false);
 });

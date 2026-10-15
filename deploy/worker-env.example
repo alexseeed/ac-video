@@ -1,0 +1,14 @@
+# Copy to ~/.config/ac-video/worker.env; chmod 600. Shell assignments only.
+SERVER_URL=https://video.agentur-consulting.de
+WORKER_TOKEN=REPLACE_WITH_SERVER_WORKER_TOKEN
+MUX_TOKEN_ID=REPLACE_WITH_MUX_TOKEN_ID
+MUX_TOKEN_SECRET=REPLACE_WITH_MUX_TOKEN_SECRET
+DATA_DIR=/Volumes/Untitled/Codex/pitchlane-clone-20261015/data
+CAMPAIGNS_DIR=/Volumes/Untitled/Codex/pitchlane-clone-20261015/data/campaigns
+WORKER_APP_DIR=/Volumes/Untitled/Codex/pitchlane-clone-20261015/app
+NODE_BIN_DIR=/Users/alexanderheeg/.local/bin
+RENDER_PARALLEL=2
+SCREENSHOT_PARALLEL=3
+UPLOAD_PARALLEL=3
+WORKER_BATCH_SIZE=8
+KEEP_OUTPUT=0

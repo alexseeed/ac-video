@@ -9,6 +9,7 @@ export class HttpError extends Error {
 }
 export type StoredVideo = Record<string, any> & { id: string; shortId: string; campaignId: string; variables: Record<string, any>; originalRow: Record<string, any>; status: string };
 const LEASE_MS = 30 * 60_000;
+const RETENTION_MS = 90 * 24 * 60 * 60_000;
 const RETRIES = [60_000, 300_000, 1_800_000, 7_200_000, 43_200_000];
 const object = (value: any): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -39,12 +40,40 @@ export class Store {
       CREATE TABLE IF NOT EXISTS imports (campaign_id TEXT NOT NULL REFERENCES campaigns(id), import_id TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(campaign_id, import_id));
       CREATE TABLE IF NOT EXISTS webhooks (id TEXT PRIMARY KEY, trigger TEXT NOT NULL, target_url TEXT NOT NULL, campaign_id TEXT REFERENCES campaigns(id), created_at TEXT NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS unique_hooks ON webhooks(trigger, target_url, coalesce(campaign_id, ''));
-      CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, video_id TEXT NOT NULL REFERENCES videos(id), trigger TEXT NOT NULL, event_at INTEGER NOT NULL, session TEXT, payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, video_id TEXT NOT NULL REFERENCES videos(id), trigger TEXT NOT NULL, event_at INTEGER NOT NULL, session TEXT, payload TEXT);
       CREATE INDEX IF NOT EXISTS events_tracking ON events(video_id, trigger, session, event_at);
-      CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES events(id), webhook_id TEXT NOT NULL, target_url TEXT NOT NULL, payload TEXT NOT NULL,
+      CREATE INDEX IF NOT EXISTS events_retention ON events(event_at);
+      CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES events(id), webhook_id TEXT NOT NULL, target_url TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, locked_until INTEGER, last_error TEXT, UNIQUE(event_id, webhook_id));
       CREATE INDEX IF NOT EXISTS outbox_due ON outbox(state, next_at);
+      CREATE INDEX IF NOT EXISTS outbox_event ON outbox(event_id);
     `);
+    const legacyOutbox = (this.db.pragma('table_info(outbox)') as any[]).some(column => column.name === 'payload');
+    const legacyEvents = (this.db.pragma('table_info(events)') as any[]).some(column => column.name === 'payload' && column.notnull);
+    if (legacyOutbox || legacyEvents) {
+      try {
+        this.db.transaction(() => {
+          this.db.exec(`
+            CREATE TABLE events_migrating (id TEXT PRIMARY KEY, video_id TEXT NOT NULL REFERENCES videos(id), trigger TEXT NOT NULL, event_at INTEGER NOT NULL, session TEXT, payload TEXT);
+            INSERT INTO events_migrating SELECT id,video_id,trigger,event_at,session,${legacyOutbox ? "coalesce(nullif(payload,''),(SELECT nullif(o.payload,'') FROM outbox o WHERE o.event_id=events.id AND o.payload<>'' LIMIT 1))" : 'payload'} FROM events;
+            CREATE TABLE outbox_migrating (id TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES events_migrating(id), webhook_id TEXT NOT NULL, target_url TEXT NOT NULL,
+              state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, locked_until INTEGER, last_error TEXT, UNIQUE(event_id, webhook_id));
+            INSERT INTO outbox_migrating SELECT id,event_id,webhook_id,target_url,state,attempts,next_at,locked_until,last_error FROM outbox;
+          `);
+          if (this.db.prepare("SELECT 1 FROM outbox_migrating o JOIN events_migrating e ON e.id=o.event_id WHERE o.state IN ('pending','sending') AND (e.payload IS NULL OR e.payload='') LIMIT 1").get()) throw Error('Pending webhook payload is missing; migration cancelled');
+          this.db.exec(`
+            DROP TABLE outbox;
+            DROP TABLE events;
+            ALTER TABLE events_migrating RENAME TO events;
+            ALTER TABLE outbox_migrating RENAME TO outbox;
+            CREATE INDEX events_tracking ON events(video_id, trigger, session, event_at);
+            CREATE INDEX events_retention ON events(event_at);
+            CREATE INDEX outbox_due ON outbox(state, next_at);
+            CREATE INDEX outbox_event ON outbox(event_id);
+          `);
+        })();
+      } catch (error) { this.db.close(); throw error; }
+    }
   }
   close() { this.db.close(); }
   campaignPut(template: Campaign, durationSec: number): Campaign {
@@ -215,42 +244,38 @@ export class Store {
     if (!result.changes) throw new HttpError(404, { message: 'Webhook not found' });
     return { success: true };
   }
-  private publicVideo(video: StoredVideo) {
+  private publicVideo(video: StoredVideo, includeMedia = false) {
     const campaign = this.campaign(video.campaignId); const ready = video.status === 'rendered' && Boolean(video.playbackId);
     const base = videoBaseUrl(campaign, this.publicBaseUrl);
     const videoUrl = ready ? `${base}/video/${video.shortId}` : null;
     const thumbnailUrl = ready ? `${base}/thumbnail/${video.shortId}.gif` : null;
-    const thumbnailUrlPNG = ready ? `${base}/thumbnail/${video.shortId}.jpg` : null;
     const thumbnailStorageUrl = ready ? `https://image.mux.com/${video.playbackId}/animated.gif?start=0&end=4&width=600&fps=12` : null;
-    const thumbnailStorageUrlPNG = ready ? `https://image.mux.com/${video.playbackId}/thumbnail.jpg` : null;
     const embed = (url: string | null) => videoUrl && url ? `<div><a target="_blank" href="${escapeHtml(videoUrl)}"><img style="margin:0px;box-sizing:border-box;padding:0px;width:100%;max-width:300px;height:auto" src="${escapeHtml(url)}" alt="${escapeHtml(video.title)}"></a><br /></div>` : null;
     const renderingStatus = ({ created: 'CREATED', queued: 'QUEUED', rendering: 'RENDERING', rendered: 'RENDERED', failed: 'FAILED' } as any)[video.status];
-    return { ...clone(video.variables), id: video.id, _id: video.id, shortId: video.shortId, title: video.title, campaignId: video.campaignId, campaignName: campaign.name,
-      userId: 'ac-video', meta: {}, importId: video.importId, importSource: video.importSource, originalUid: video.originalUid, originalRowIndex: video.originalRowIndex,
+    return { _id: video.id, shortId: video.shortId, title: video.title, campaignId: video.campaignId, campaignName: campaign.name,
+      userId: 'ac-video', meta: {}, importId: video.importId, importSource: video.importSource, originalRowIndex: video.originalRowIndex,
       createdAt: video.createdAt, queuedAt: video.queuedAt, startedProcessingAt: video.startedProcessingAt ?? null, startedRenderingAt: video.startedRenderingAt ?? null,
-      backgroundRecordedAt: video.backgroundRecordedAt ?? null, renderedAt: video.renderedAt ?? null, isTestVideoQuality: false,
-      variables: clone(video.variables), _backupVariables: clone(video.variables), originalRow: clone(video.originalRow), overrideRow: {}, renderingStatus, status: video.status,
+      backgroundRecordedAt: video.backgroundRecordedAt ?? null, renderedAt: video.renderedAt ?? null,
+      finalVideoDurationMS: video.durationSec ? Math.round(video.durationSec * 1000) : null, triggeredWebhooks: clone(video.triggeredWebhooks ?? []),
+      ...(Object.keys(video.variables).length ? { variables: clone(video.variables) } : {}), _backupVariables: clone(video.variables), originalRow: clone(video.originalRow), overrideRow: {}, renderingStatus,
       storagePaths: ready ? { video: `${video.id}.mp4`, video_mp4: `${video.id}.mp4`, thumbnail: `${video.id}.gif`, thumbnail_png: `${video.id}.jpg` } : {},
-      videoUrl, videoFileUrl: ready ? `https://stream.mux.com/${video.playbackId}.m3u8` : null,
-      thumbnailUrl, thumbnailStorageUrl, thumbnailUrlPNG, thumbnailStorageUrlPNG, thumbnailEmbed: embed(thumbnailUrl), thumbnailStorageEmbed: embed(thumbnailStorageUrl),
-      thumbnailEmbedPNG: embed(thumbnailUrlPNG), thumbnailStorageEmbedPNG: embed(thumbnailStorageUrlPNG) };
+      ...(includeMedia ? { videoUrl, videoFileUrl: ready ? `https://stream.mux.com/${video.playbackId}.m3u8` : null,
+        thumbnailUrl, thumbnailStorageUrl, thumbnailEmbed: embed(thumbnailUrl), thumbnailStorageEmbed: embed(thumbnailStorageUrl) } : {}) };
   }
   payload(video: StoredVideo, event: Trigger, at = new Date(this.now()).toISOString()) {
     if (!TRIGGERS.includes(event)) throw new HttpError(400, { errors: ['Unknown trigger'] });
-    const publicVideo = this.publicVideo(video); const campaign = this.campaign(video.campaignId);
-    return { ...clone(video.variables), event, trigger: event, type: event, eventName: event, eventAt: at,
-      ...(/VIEWED|STARTED|FINISHED/.test(event) ? { viewedAt: at } : {}), viewerUrl: publicVideo.videoUrl,
-      video: publicVideo, rawVideo: { ...publicVideo }, originalRow: clone(video.originalRow), campaignId: video.campaignId, campaignName: campaign.name,
-      campaign: { id: campaign.id, name: campaign.name }, videoId: video.id, videoShortId: video.shortId, createdAt: video.createdAt,
-      videoUrl: publicVideo.videoUrl, videoFileUrl: publicVideo.videoFileUrl, thumbnailUrl: publicVideo.thumbnailUrl, thumbnailEmbed: publicVideo.thumbnailEmbed,
-      thumbnailStorageUrl: publicVideo.thumbnailStorageUrl, thumbnailStorageEmbed: publicVideo.thumbnailStorageEmbed };
+    const document = this.publicVideo(video, event === 'VIDEO_RENDERED');
+    const viewerUrl = video.status === 'rendered' && video.playbackId ? `${videoBaseUrl(this.campaign(video.campaignId), this.publicBaseUrl)}/video/${video.shortId}` : null;
+    return { video: document, eventAt: at, event, viewerUrl, ...(/VIEWED|STARTED|FINISHED/.test(event) ? { viewedAt: at } : {}) };
   }
   private emit(video: StoredVideo, event: Trigger, session: string | null = null) {
-    const id = randomId(); const payload = { ...this.payload(video, event), eventId: id }; const json = JSON.stringify(payload);
-    this.db.prepare('INSERT INTO events(id,video_id,trigger,event_at,session,payload) VALUES(?,?,?,?,?,?)').run(id, video.id, event, this.now(), session, json);
     const targets = this.db.prepare('SELECT * FROM webhooks WHERE trigger=? AND (campaign_id IS NULL OR campaign_id=?)').all(event, video.campaignId) as any[];
-    const insert = this.db.prepare('INSERT INTO outbox(id,event_id,webhook_id,target_url,payload,next_at) VALUES(?,?,?,?,?,?)');
-    for (const target of targets) insert.run(randomId(), id, target.id, target.target_url, json, this.now());
+    video.triggeredWebhooks = [...new Set([...(video.triggeredWebhooks ?? []), ...targets.map(target => target.id)])];
+    this.db.prepare('UPDATE videos SET data=? WHERE id=?').run(JSON.stringify(video), video.id);
+    const id = randomId(); const payload = this.payload(video, event); const json = JSON.stringify(payload);
+    this.db.prepare('INSERT INTO events(id,video_id,trigger,event_at,session,payload) VALUES(?,?,?,?,?,?)').run(id, video.id, event, this.now(), session, json);
+    const insert = this.db.prepare('INSERT INTO outbox(id,event_id,webhook_id,target_url,next_at) VALUES(?,?,?,?,?)');
+    for (const target of targets) insert.run(randomId(), id, target.id, target.target_url, this.now());
     return payload;
   }
   claim(limit = 1) {
@@ -315,10 +340,19 @@ export class Store {
   }
   dueOutbox(limit = 20) {
     return this.db.transaction(() => {
-      const rows = this.db.prepare("SELECT * FROM outbox WHERE (state='pending' AND next_at<=?) OR (state='sending' AND locked_until<=?) ORDER BY next_at,rowid LIMIT ?").all(this.now(), this.now(), limit) as any[];
+      const rows = this.db.prepare("SELECT o.*,e.payload FROM outbox o JOIN events e ON e.id=o.event_id WHERE (o.state='pending' AND o.next_at<=?) OR (o.state='sending' AND o.locked_until<=?) ORDER BY o.next_at,o.rowid LIMIT ?").all(this.now(), this.now(), limit) as any[];
       const lock = this.db.prepare("UPDATE outbox SET state='sending',locked_until=? WHERE id=?");
       for (const row of rows) lock.run(this.now() + 30_000, row.id);
       return rows.map(row => ({ ...row, webhookUrl: row.target_url, payload: JSON.parse(row.payload) }));
+    })();
+  }
+  cleanup() {
+    return this.db.transaction(() => {
+      const cutoff = this.now() - RETENTION_MS;
+      const outbox = this.db.prepare("DELETE FROM outbox WHERE state IN ('delivered','dead') AND event_id IN (SELECT id FROM events WHERE event_at<?)").run(cutoff).changes;
+      // Keep undelivered payloads even after a long outage. Event identity/time remain for FIRST and dedupe.
+      const payloads = this.db.prepare('UPDATE events SET payload=NULL WHERE event_at<? AND payload IS NOT NULL AND NOT EXISTS (SELECT 1 FROM outbox WHERE event_id=events.id)').run(cutoff).changes;
+      return { outbox, payloads };
     })();
   }
   outboxSuccess(id: string) { this.db.prepare("UPDATE outbox SET state='delivered',locked_until=NULL,last_error=NULL WHERE id=?").run(id); }

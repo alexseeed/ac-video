@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { readFile, writeFile, mkdir, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { campaignFixture, testDir } from './helpers.js';
-import { MuxClient, Worker } from '../src/worker.js';
+import { MuxClient, Worker, type UploadSlot } from '../src/worker.js';
 import { dataDirectory, localAsset, mediaCommand, probe, Screenshotter, Semaphore, segmentArguments, segmentFrames } from '../src/render.js';
 import { createApp } from '../src/server.js';
 
@@ -169,4 +169,69 @@ test('real server claimed campaign metadata remains compatible with local assets
   const worker = new Worker({ dataDir, campaignsDir, serverUrl: `http://127.0.0.1:${(app.server.address() as { port: number }).port}`, workerToken: 'fake-worker', mux: { async resume() { return undefined; }, async upload(id) { uploads++; assert.equal(id, video.id); return { muxAssetId: 'fake-asset', playbackId: 'fake-playback', durationSec: 1 }; } }, renderer: { async render() { renders++; await writeFile(output, 'fake-render'); return { path: output, durationSec: 1, elapsedSec: 0, cacheKey: 'fake' }; } } });
   try { assert.equal(await worker.once(), 1); assert.equal(renders, 1); assert.equal(uploads, 1); assert.equal(app.store.getVideo(video.shortId)?.status, 'rendered'); await assert.rejects(readFile(output), { code: 'ENOENT' }); }
   finally { await worker.close(); await app.close(); }
+});
+
+test('worker refills six jobs while Fake-Mux processes for two seconds without holding upload slots', async t => {
+  const dataDir = testDir('worker-throughput'), campaignsDir = path.join(dataDir, 'campaigns');
+  const campaign = campaignFixture({ pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
+  const campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
+  await writeFile(path.join(campaignDir, 'campaign.json'), JSON.stringify(campaign));
+  await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'h264_videotoolbox', '-c:a', 'aac', path.join(campaignDir, 'base.mp4')]);
+  const abort = new AbortController(), slotById = new Set<string>(), sentAt = new Map<string, number>();
+  let base = '', activeSlots = 0, peakSlots = 0, claimed = 0, completed = 0, refilledWhileActive = false;
+  const muxServer = await localServer(async (request, response) => {
+    response.setHeader('content-type', 'application/json');
+    if (request.method === 'POST') {
+      const input = await body(request), id = input.new_asset_settings.passthrough;
+      response.end(JSON.stringify({ data: { id, url: `${base}/bytes/${id}` } }));
+    } else if (request.method === 'PUT') {
+      const id = request.url!.split('/').at(-1)!;
+      for await (const _chunk of request) { /* consume fake video */ }
+      await new Promise(resolve => setTimeout(resolve, 30));
+      sentAt.set(id, Date.now()); response.end('{}');
+    } else {
+      const id = request.url!.split('/').at(-1)!;
+      if (request.url!.includes('/uploads/')) response.end(JSON.stringify({ data: sentAt.has(id) ? { id, asset_id: id } : { id, url: `${base}/bytes/${id}` } }));
+      else {
+        assert.equal(slotById.has(id), false, 'asset-ready polling must run outside its upload slot');
+        response.end(JSON.stringify({ data: { id, status: Date.now() - sentAt.get(id)! >= 2000 ? 'ready' : 'preparing', duration: 1, playback_ids: [{ id: `playback-${id}`, policy: 'public' }] } }));
+      }
+    }
+  }); base = muxServer.url;
+  const server = await localServer(async (request, response) => {
+    const input = await body(request); response.setHeader('content-type', 'application/json');
+    if (request.url === '/worker/claim') {
+      if (claimed >= 3 && completed > 0 && completed < claimed) refilledWhileActive = true;
+      const jobs = Array.from({ length: Math.min(input.limit, 6 - claimed) }, () => {
+        const id = `job-${claimed++}`; return { id, campaignId: campaign.id, campaign, variables: {}, leaseToken: id };
+      });
+      response.end(JSON.stringify({ jobs }));
+    } else {
+      assert.ok(request.url!.endsWith('/complete'), 'all six jobs should complete');
+      completed++; response.end('{}'); if (completed === 6) abort.abort();
+    }
+  });
+  const mux = new MuxClient({ baseUrl: base, dataDir, tokenId: 'fake', tokenSecret: 'fake', pollMs: 20 });
+  const worker = new Worker({ serverUrl: server.url, workerToken: 'fake', campaignsDir, dataDir, batchSize: 3, uploadParallel: 2,
+    mux: { resume: id => mux.resume(id), upload: (id, file, withSlot: UploadSlot = operation => operation()) => mux.upload(id, file, operation => withSlot(async () => {
+      slotById.add(id); activeSlots++; peakSlots = Math.max(peakSlots, activeSlots);
+      try { return await operation(); } finally { slotById.delete(id); activeSlots--; }
+    })) },
+    renderer: { async render({ outputPath }) {
+      const number = Number(path.basename(outputPath!).match(/job-(\d+)/)?.[1]);
+      await new Promise(resolve => setTimeout(resolve, number % 3 === 2 ? 200 : 0));
+      await writeFile(outputPath!, 'fake-video'); return { path: outputPath!, durationSec: 1, elapsedSec: 0, cacheKey: 'fake' };
+    } }
+  });
+  const started = Date.now(), watchdog = setTimeout(() => abort.abort(), 10_000);
+  try {
+    await worker.run(abort.signal);
+    assert.equal(completed, 6); assert.equal(peakSlots, 2); assert.equal(activeSlots, 0);
+    assert.equal(refilledWhileActive, true, 'a new claim must not wait for the previous batch');
+    const elapsedMs = Date.now() - started;
+    assert.ok(elapsedMs < 8000, 'six two-second jobs must finish faster than sequential processing');
+    const metrics = { jobs: completed, processingMsPerJob: 2000, elapsedMs, peakUploadSlots: peakSlots, uploadParallel: 2, slotsHeldDuringReady: false, refilledWhileActive };
+    await writeFile(path.join(dataDir, 'throughput.json'), JSON.stringify(metrics, null, 2) + '\n');
+    t.diagnostic(JSON.stringify({ ...metrics, metricsPath: path.join(dataDir, 'throughput.json') }));
+  } finally { clearTimeout(watchdog); await worker.close(); await server.close(); await muxServer.close(); }
 });

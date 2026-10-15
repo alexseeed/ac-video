@@ -7,7 +7,7 @@
   "bin": { "campaign": "bin/campaign", "worker": "bin/worker", "webhooks": "bin/webhooks" },
   "scripts": {
     "start": "tsx src/server.ts",
-    "test": "tsx --test test/*.test.ts",
+    "test": "tsx --test --test-concurrency=1 test/*.test.ts",
     "compat": "tsx test/compat.ts",
     "check": "tsc --noEmit",
     "campaign": "tsx src/cli.ts campaign",

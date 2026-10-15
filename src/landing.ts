@@ -20,6 +20,9 @@ export function landingPage(campaign: Campaign, video: any, beacon: string, inte
   const l = campaign.landing;
   const title = interpolate(l.title || video.title || campaign.name, vars);
   const text = interpolate(l.text, vars);
+  const creator = interpolate(l.creatorName ?? '', vars);
+  const background = l.backgroundColor ?? '#111827', foreground = l.textColor ?? '#FFFFFF';
+  const ctaColor = l.ctaColor ?? l.brandColor, ctaText = l.ctaTextColor ?? '#FFFFFF', creatorColor = l.creatorNameColor ?? '#9CA3AF';
   const link = (value: string | null | undefined) => { const url = interpolate(value ?? '', vars); return safeHttpUrl(url) ? url : ''; };
   const ctaUrl = link(l.ctaUrl), logoUrl = link(l.logoUrl), calendlyUrl = link(l.calendlyEmbedUrl), imprintUrl = link(l.imprintUrl), privacyUrl = link(l.privacyUrl);
   const playback = encodeURIComponent(video.playbackId);
@@ -33,13 +36,15 @@ player.addEventListener('timeupdate',()=>{if(!finished&&Number.isFinite(player.d
 })();</script>`;
   return `<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${h(title)}</title>
-<script defer src="https://cdn.jsdelivr.net/npm/@mux/mux-player@3.6.2/dist/mux-player.js"></script>
-<style nonce="BEACON_NONCE">*{box-sizing:border-box}body{margin:0;background:#f5f6f8;color:#111827;font-family:system-ui,sans-serif;line-height:1.6}main{max-width:1000px;margin:32px auto;padding:24px}h1{font-size:clamp(1.5rem,4vw,2.4rem);line-height:1.25;overflow-wrap:anywhere}.logo{max-width:180px;max-height:70px}mux-player{display:block;aspect-ratio:16/9;width:100%;background:#111;border-radius:12px;overflow:hidden}.text{white-space:pre-wrap;overflow-wrap:anywhere}.cta{display:inline-block;margin:20px 0;padding:14px 22px;border:2px solid ${h(l.brandColor)};border-radius:8px;background:white;color:${h(l.brandColor)};font-weight:700;text-decoration:underline}.cta:focus-visible,a:focus-visible{outline:3px solid #2563eb;outline-offset:5px}footer{display:flex;gap:24px;flex-wrap:wrap;margin-top:32px}footer a{color:#26364b}iframe{width:100%;height:700px;border:0}.internal{font-size:.9rem}@media(max-width:500px){main{margin:8px auto;padding:16px}footer{gap:18px}iframe{height:650px}}</style></head>
-<body><main>${logoUrl ? `<img class="logo" src="${h(logoUrl)}" alt="${h(campaign.name)}">` : ''}<h1>${h(title)}</h1>
+<script defer src="https://cdn.jsdelivr.net/npm/@mux/mux-player@3.13.4/dist/mux-player.js"></script>
+<style nonce="BEACON_NONCE">*{box-sizing:border-box}body{margin:0;background:${h(background)};color:${h(foreground)};font-family:system-ui,sans-serif;line-height:1.6}main{max-width:1480px;margin:48px auto;padding:24px}.layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(340px,1fr);gap:32px;align-items:start}.layout.without-calendar{grid-template-columns:minmax(0,1fr);max-width:1000px;margin:auto}.video-panel,.calendar{min-width:0}h1{font-size:clamp(1.5rem,3vw,2rem);line-height:1.25;margin:0;overflow-wrap:anywhere}.logo{max-width:180px;max-height:70px;margin-bottom:24px}mux-player{display:block;aspect-ratio:16/9;width:100%;background:#000;border-radius:12px;overflow:hidden}.details{display:flex;gap:20px;justify-content:space-between;align-items:start;margin-top:24px}.heading{min-width:0}.creator{color:${h(creatorColor)};margin:8px 0 0;overflow-wrap:anywhere}.text{white-space:pre-wrap;overflow-wrap:anywhere}.cta{display:inline-block;flex-shrink:0;max-width:100%;padding:12px 20px;border:2px solid ${h(ctaColor)};border-radius:8px;background:${h(ctaColor)};color:${h(ctaText)};font-weight:700;text-align:center;text-decoration:none;overflow-wrap:anywhere}a{color:inherit}a:focus-visible,iframe:focus-visible{outline:3px solid currentColor;outline-offset:5px}.calendar{border-radius:12px;overflow:hidden}.calendar p{font-size:.875rem;margin:12px 0}footer{display:flex;gap:24px;flex-wrap:wrap;margin-top:40px;font-size:.875rem}iframe{display:block;width:100%;height:700px;border:0;border-radius:12px;background:#fff}.internal{font-size:.9rem;margin:0 0 16px}@media(max-width:850px){main{margin:12px auto;padding:16px}.layout{grid-template-columns:minmax(0,1fr);gap:28px}.details{flex-wrap:wrap}.cta{margin-left:auto}footer{gap:18px}iframe{height:650px}}</style></head>
+<body><main>${logoUrl ? `<img class="logo" src="${h(logoUrl)}" alt="${h(campaign.name)}">` : ''}
 ${internal ? '<p class="internal" role="status">Interne Vorschau · Tracking deaktiviert</p>' : ''}
+<div class="layout${calendlyUrl ? '' : ' without-calendar'}"><section class="video-panel" aria-labelledby="video-title">
 <mux-player playback-id="${h(video.playbackId)}" poster="https://image.mux.com/${playback}/thumbnail.jpg?time=0&amp;width=600" stream-type="on-demand" metadata-video-title="${h(title)}" aria-label="${h(title)}" accent-color="${h(l.brandColor)}"></mux-player>
+<div class="details"><div class="heading"><h1 id="video-title">${h(title)}</h1>${creator ? `<p class="creator">Created by ${h(creator)}</p>` : ''}</div>
+${ctaUrl && l.ctaLabel ? `<a class="cta" href="${h(ctaUrl)}" rel="noopener noreferrer">${h(interpolate(l.ctaLabel, vars))}</a>` : ''}</div>
 ${text ? `<p class="text">${h(text)}</p>` : ''}
-${ctaUrl && l.ctaLabel ? `<a class="cta" href="${h(ctaUrl)}" rel="noopener noreferrer">${h(interpolate(l.ctaLabel, vars))}</a>` : ''}
-${calendlyUrl ? `<section aria-label="Termin buchen"><iframe title="Termin über Calendly buchen" src="${h(calendlyUrl)}" loading="lazy"></iframe><p><a href="${h(calendlyUrl)}">Kalender in einem eigenen Fenster öffnen</a></p></section>` : ''}
+</section>${calendlyUrl ? `<section class="calendar" aria-label="Termin buchen"><iframe title="Termin über Calendly buchen" src="${h(calendlyUrl)}" loading="lazy"></iframe><p><a href="${h(calendlyUrl)}" target="_blank" rel="noopener noreferrer">Kalender in einem eigenen Fenster öffnen</a></p></section>` : ''}</div>
 <footer>${imprintUrl ? `<a href="${h(imprintUrl)}">Impressum</a>` : ''}${privacyUrl ? `<a href="${h(privacyUrl)}">Datenschutz</a>` : ''}</footer></main>${tracking}</body></html>`;
 }

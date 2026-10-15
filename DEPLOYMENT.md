@@ -1,0 +1,84 @@
+# ac-video: vorbereiteter Betrieb
+
+Diese Anleitung ist für den späteren Controllerlauf. In Phase 2 wurden weder Docker, DNS, LaunchAgents, produktive Webhooks noch echte Mux-Aufrufe gestartet. Die Beispiele enthalten keine Zugangsdaten. Der Server braucht nur Node 22 und SQLite; ffmpeg, Chromium, Playwright und Mux-Tokens bleiben auf dem Air.
+
+## Hostinger: DNS und Erststart
+
+1. Den geplanten Host `video.agentur-consulting.de` auf die VPS-IP zeigen lassen (A; AAAA nur bei tatsächlich funktionierendem IPv6). Traefik muss Port 80/443 bedienen; das externe Docker-Netz `root_default` und der vorhandene Resolver `mytlschallenge` müssen bestehen.
+2. Nur App-Dateien nach `/opt/ac-video` übertragen. Das bestehende Datenverzeichnis niemals durch Quellcode-Synchronisation überschreiben oder mit `rsync --delete` behandeln. `/opt/ac-video/data` vor dem ersten Start anlegen und dem Image-Benutzer UID/GID 1000 übergeben. Bestehende Dateien/Rechte vorher prüfen; keine pauschale rekursive Änderung an fremden Daten.
+3. `.env.example` nach `.env` kopieren, `chmod 600 .env` setzen und alle `REPLACE_...`-Werte durch vom Controller bereitgestellte eigene Werte ersetzen. `WORKER_TOKEN` ist auf Server und Air identisch. `API_KEYS` erlaubt eine Kommaliste. Der Server lädt keine Env-Datei selbst; Compose übergibt `.env`. Keine Mux-Tokens auf dem Server hinterlegen.
+4. Beim Controllerlauf in `/opt/ac-video` ausführen:
+
+```sh
+docker compose --env-file .env -f compose.hostinger.yml config --quiet
+docker compose --env-file .env -f compose.hostinger.yml build
+docker compose --env-file .env -f compose.hostinger.yml up -d
+docker compose --env-file .env -f compose.hostinger.yml ps
+curl --fail --silent --show-error https://video.agentur-consulting.de/healthz
+```
+
+`/healthz` prüft SQLite und antwortet mit HTTP 200 und `{"status":"ok"}`; der Docker-Healthcheck verwendet denselben Pfad intern. Es wird kein Serverport nach außen veröffentlicht; nur Traefik erreicht Port 3000. Das Laufzeitimage startet als `node` (1000), nutzt ein schreibgeschütztes Root-Dateisystem und bindet `/opt/ac-video/data` schreibbar unter demselben Pfad ein. `DATA_ROOT_DIR` setzt die erlaubte Datengrenze für den Container; auf dem Air bleibt standardmäßig der externe Phase-1/2-Datenroot aktiv. Der Mount muss vor Start vorhanden sein.
+
+Das Build-Image kompiliert nur den Server-Abhängigkeitsgraph und übernimmt die Bot-UA-Datei. Dev-Abhängigkeiten und Playwright werden vor der Laufzeitstufe entfernt. Compiler und ffmpeg werden nicht ins Laufzeitimage kopiert. Docker-Build und Laufzeit/TLS sind hier noch ungeprüft.
+
+## SQLite-Backup und Wiederherstellung
+
+Wie bei ac-platform muss ein laufender WAL-Datenbestand über die SQLite-Online-Backup-API gesichert werden. Eine alleinige Kopie von `ac-video.sqlite` kann aktuelle Daten aus der WAL-Datei verlieren. Der folgende Controllerbefehl nutzt die SQLite-CLI auf dem Host, deren `.backup` diese API verwendet:
+
+```sh
+umask 077
+mkdir -p /opt/ac-video/data/backups
+ac_video_backup="/opt/ac-video/data/backups/ac-video-$(date -u +%Y%m%dT%H%M%SZ).sqlite"
+sqlite3 -readonly /opt/ac-video/data/ac-video.sqlite ".backup '$ac_video_backup'"
+sqlite3 -readonly "$ac_video_backup" 'PRAGMA integrity_check; SELECT count(*) FROM videos;'
+```
+
+Erwartet wird `ok` und eine plausible Videoanzahl. Vor jedem Release sichern; für den Dauerbetrieb täglich per Controller-Cron sichern, Erfolg und Integrität überwachen und mindestens 14 Tagesstände aufbewahren. Zusätzlich verschlüsselt außerhalb des VPS sichern. Diese Jobs sind vorbereitet zu planen, hier nicht installiert. Backups enthalten personenbezogene Importzeilen, Ziel-URLs und gegebenenfalls Querytokens; restriktive Rechte beibehalten und niemals aus dem Web ausliefern. Kampagnenassets und Mux-Ledger auf dem Air separat unter dem externen Datenroot sichern; sie liegen nicht im Serverimage.
+
+Vor einem Rollback das aktuell laufende Image mit einem zusätzlichen lokalen Tag sichern, z. B. `docker image tag ac-video:phase2 ac-video:rollback-<datum>`, und den vorherigen Tag dokumentieren. Der Rollback verändert keine Kampagnenassets auf dem Air:
+
+1. Aktuellen Datenstand online sichern, Worker anhalten und `docker compose --env-file .env -f compose.hostinger.yml stop ac-video` ausführen.
+2. Bei einem reinen Coderevert `AC_VIDEO_IMAGE_TAG` in `.env` auf den erhaltenen vorherigen Tag setzen und `up -d --no-build` ausführen. Vorher dessen Schema-Kompatibilität prüfen.
+3. Bei einer erforderlichen Datenrücksetzung zuerst `integrity_check` des gewählten Backups prüfen. Hauptdatei **und** vorhandene `-wal`/`-shm` nach einem neuen Verzeichnis unter `data/backups/replaced-<datum>/` verschieben und erhalten; danach das Backup als `data/ac-video.sqlite` kopieren und UID/GID 1000 setzen. Niemals eine alte WAL neben eine zurückgespielte Hauptdatei legen. Zurücksetzen verwirft zwischenzeitliche Änderungen; der Controller entscheidet dies bewusst.
+4. Den passenden Image-Tag mit `up -d --no-build` starten, Healthcheck und authentifizierte Kampagnen-/Videoliste prüfen, erst dann den Worker wieder starten. Erhaltene Datenkopien erst nach gesonderter Prüfung bereinigen.
+
+## Air: LaunchAgent und Worker
+
+`deploy/com.agentur-consulting.ac-video-worker.plist` startet `deploy/worker-launch.sh`. Das Skript prüft Eigentümer und Modus 600 von `~/.config/ac-video/worker.env`, lädt ausschließlich diese vom Controller angelegte Datei und führt den Worker unter `caffeinate -i` aus. Es schreibt nach `$DATA_DIR/logs/worker.log` und `worker-error.log`; ein Absturz wird nach mindestens 10 Sekunden neu gestartet, ein reguläres Beenden nicht. Die externe Platte muss vor Start bereit sein.
+
+Der Controller kopiert `deploy/worker-env.example` nach `~/.config/ac-video/worker.env`, setzt `chmod 600` und ersetzt Platzhalter. `NODE_BIN_DIR` muss den vorhandenen Node-22-Interpreter enthalten (`dirname "$(command -v node)"`); der Beispielpfad entspricht diesem Air. ffmpeg/ffprobe müssen über den ergänzten Homebrew-PATH erreichbar sein. Kampagnen bleiben in `$CAMPAIGNS_DIR/<id>/`; der Worker verweigert von der serverseitigen Vorlage abweichende lokale Assets/Settings.
+
+Erst im später autorisierten Controllerlauf:
+
+```sh
+mkdir -p "$HOME/Library/LaunchAgents"
+cp deploy/com.agentur-consulting.ac-video-worker.plist "$HOME/Library/LaunchAgents/"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.agentur-consulting.ac-video-worker.plist"
+launchctl print "gui/$(id -u)/com.agentur-consulting.ac-video-worker"
+```
+
+Zum Anhalten `launchctl bootout "gui/$(id -u)/com.agentur-consulting.ac-video-worker"` verwenden. Bereits laufende Jobs besitzen Leases von 30 Minuten; nach einem harten Abbruch darf der nächste Worker diese erst nach Ablauf übernehmen. Der lokale Mux-Ledger erhält Uploadabsicht/IDs und verhindert erneute Creates nach unklaren Antworten. `WORKER_BATCH_SIZE` begrenzt gleichzeitig aktive Jobs (Standard 8); Render/Screenshot/Upload-Parallelität bleibt 2/3/3. Asset-Verarbeitung bei Mux belegt keinen Uploadslot. Die Logdateien nach Bedarf bei gestopptem Worker reversibel archivieren; automatische Logrotation ist noch nicht eingerichtet.
+
+## Lokaler End-to-End-Lauf (Controller)
+
+`scripts/e2e-local.sh` liest `MUX_TOKEN_ID`/`MUX_TOKEN_SECRET` ausschließlich aus der Prozessumgebung; es lädt keine Secretdatei und startet echten Mux nur im späteren Controllerlauf. Der Aufruf startet eine frische, nur an `127.0.0.1` gebundene Serverinstanz auf Port 3012, ohne registrierte Webhookziele, unter `$DATA_DIR/e2e-local/run-*/`. Die Pilotvorlage und ihre referenzierten Assets werden dort als lokale Kopie mit leerer Domain abgelegt; die Originalkampagne bleibt erhalten. Danach: `campaign push`, Import genau eines Testvideos mit `website_0 = website_4 = https://www.agentur-consulting.de`, `worker once`, Prüfung auf `RENDERED` und Ausgabe von Landingpage-URL mit `?internal=` sowie GIF-URL. Die URLs und Server-PID stehen ebenfalls in `result.json` (Modus 600). Das Skript fordert die Landingpage/GIF nicht an und löst keine Views aus.
+
+```sh
+# Nur beim später ausdrücklich autorisierten echten Lauf, mit bereits gesetzter Mux-Umgebung:
+./scripts/e2e-local.sh
+```
+
+Bei Erfolg bleibt der lokale Server für die Kontrolle verfügbar; mit der ausgegebenen PID beenden. `E2E_STOP_SERVER=1` beendet ihn auch bei Erfolg. Fehler beenden den gestarteten Server. Logs liegen im ausgegebenen `runDir`. `E2E_PORT` wählt einen anderen freien lokalen Port. Nur Offline-Tests setzen `MUX_BASE_URL` auf lokalen Fake-Mux sowie `E2E_CAMPAIGN_DIR`/`E2E_WEBSITE_URL` auf eine synthetische lokale Vorlage/Website; externe Overrides für Fake-Mux/Testwebsite werden abgewiesen. Der vorhandene Offline-Test führt das Shellskript mit synthetischem Render und Fake-Mux aus.
+
+## Webhook-Migration
+
+`scripts/migrate-webhooks.ts` liest eine bereits exportierte JSON-Datei im Rootarrayformat von `GET /webhooks`. Es kontaktiert ausschließlich die eigene API, niemals Pitchlane oder ein Webhookziel. Export und Vergleich behandeln Trigger, vollständige Ziel-URL und Kampagnenbindung als Identität; IDs des alten Anbieters werden nicht übertragen. Alle Eingaben werden vor dem ersten Request validiert, Duplikate entfernt, vorhandene Hooks übersprungen. Ausgabe maskiert Pfad und Query jeder Ziel-URL.
+
+```sh
+# SERVER_URL und API_KEY (oder erster Wert aus API_KEYS) aus bereits gesetzter Controller-Umgebung:
+node --import tsx scripts/migrate-webhooks.ts /pfad/im/datenroot/webhooks.json
+# Erst nach Prüfung des Dry-Runs schreiben:
+node --import tsx scripts/migrate-webhooks.ts /pfad/im/datenroot/webhooks.json --apply
+```
+
+Der Standardlauf ist ein Dry-Run mit authentifiziertem GET zur Bestandsprüfung. `--apply` legt globale Hooks unter `/webhooks`, gebundene unter `/campaigns/:id/webhooks` an. Kampagnen vorher pushen. Teilfehler sind durch erneuten Lauf fortsetzbar; das Skript entfernt oder verändert keine bestehenden Hooks. Neue produktive Ziele dürfen erst nach gesonderter Controllerfreigabe aktiviert werden, weil anschließend echte Events zugestellt würden. Im Rahmen dieser Umsetzung wurden ausschließlich lokale Fake-API-Tests verwendet.

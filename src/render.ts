@@ -76,7 +76,7 @@ async function fileHash(file: string): Promise<string> {
 }
 
 export async function campaignCacheKey(campaign: Campaign, dir: string): Promise<string> {
-  const digest = createHash('sha256').update('ac-video-render-v2-soft-scroll\n').update(JSON.stringify(campaign));
+  const digest = createHash('sha256').update('ac-video-render-v3-reveals-isolated-header-sticky-content\n').update(JSON.stringify(campaign));
   for (const relative of [campaign.baseVideo, ...campaign.pages.flatMap(page => page.type === 'image' ? [page.src] : [])]) digest.update(relative).update(await fileHash(await localAsset(dir, relative)));
   return digest.digest('hex');
 }
@@ -102,14 +102,17 @@ export interface ScreenshotCapture { path: string; headerPath?: string; headerHe
 export class Screenshotter {
   private browser?: Promise<Browser>;
   private queue: Semaphore;
-  constructor(private dataDir: string, parallel = 3, private timeoutMs = 20_000) { this.dataDir = ensureDataDirectory(dataDir); this.queue = new Semaphore(parallel); }
+  constructor(private dataDir: string, parallel = 3, private timeoutMs = Number(process.env.SCREENSHOT_TIMEOUT_MS ?? 45_000)) {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) throw new Error('SCREENSHOT_TIMEOUT_MS must be a positive timer-safe integer');
+    this.dataDir = ensureDataDirectory(dataDir); this.queue = new Semaphore(parallel);
+  }
   private async getBrowser(): Promise<Browser> {
     this.browser ??= (async () => {
       const temp = path.join(this.dataDir, 'tmp');
       ensureDataDirectory(temp);
       // Playwright itself creates its profile and artifacts with os.tmpdir().
       process.env.TMPDIR = temp;
-      return await chromium.launch({ headless: true, timeout: 20_000, executablePath: await chromiumExecutable(), downloadsPath: temp, artifactsDir: temp, args: [`--disk-cache-dir=${path.join(temp, 'chromium-cache')}`], env: { ...process.env, TMPDIR: temp } });
+      return await chromium.launch({ headless: true, timeout: this.timeoutMs, executablePath: await chromiumExecutable(), downloadsPath: temp, artifactsDir: temp, args: [`--disk-cache-dir=${path.join(temp, 'chromium-cache')}`], env: { ...process.env, TMPDIR: temp } });
     })();
     return this.browser;
   }
@@ -120,20 +123,24 @@ export class Screenshotter {
       const browser = await this.getBrowser();
       const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, serviceWorkers: 'block' });
       const deadline = Date.now() + this.timeoutMs;
-      const remaining = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new RenderError('website_unreachable'); return ms; };
+      const remaining = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new RenderError('render_failed'); return ms; };
       let timer: ReturnType<typeof setTimeout>;
-      const expired = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => { reject(new RenderError('website_unreachable')); void context.close().catch(() => {}); }, this.timeoutMs); });
+      const expired = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => { reject(new RenderError('render_failed')); void context.close().catch(() => {}); }, this.timeoutMs); });
       try {
         return await Promise.race([(async () => {
         const page = await context.newPage();
-        const response = await page.goto(url, { waitUntil: 'load', timeout: remaining() });
+        const response = await page.goto(url, { waitUntil: 'load', timeout: remaining() }).catch((error: Error) => {
+          // Navigation timeouts can be slow assets or CPU contention on an otherwise reachable page.
+          if (/net::ERR_(NAME_NOT_RESOLVED|CONNECTION_\w+|ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|INTERNET_DISCONNECTED|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|EMPTY_RESPONSE|INVALID_RESPONSE|SSL_\w+|CERT_\w+)\b/.test(error.message)) throw new RenderError('website_unreachable');
+          throw new RenderError('render_failed');
+        });
         if (!response || response.status() >= 400) throw new RenderError('website_unreachable');
         await page.addStyleTag({ content: CMP_CSS });
         await page.evaluate(timeout => Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, timeout))]), Math.min(1500, remaining()));
         // Trigger JS and native lazy images without spending the screenshot's reserved deadline.
         for (let y = 800; y < 8000 && remaining() > 2000; y += 800) {
           const bottom = await page.evaluate(y => { window.scrollTo({ left: 0, top: y, behavior: 'instant' }); return Math.min(8000, Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)) - innerHeight; }, y);
-          await page.waitForTimeout(Math.min(100, remaining()));
+          await page.waitForTimeout(Math.min(250, remaining()));
           if (y >= bottom) break;
         }
         // shortcut: preserve wide top headers up to 220 px; extend when a campaign needs sidebars or transformed header wrappers.
@@ -142,28 +149,102 @@ export class Screenshotter {
           for (const el of document.querySelectorAll<HTMLElement>('body *')) {
             const style = getComputedStyle(el), rect = el.getBoundingClientRect();
             if (!['fixed', 'sticky'].includes(style.position) || rect.width === 0 || rect.height === 0) continue;
+            // shortcut: identify content stickies by viewport width/height; extend for narrow pinned content layouts.
+            if (style.position === 'sticky' && rect.width >= innerWidth * .5 && rect.height > 220 && !el.closest('header,nav,aside,dialog,[role="banner"],[role="navigation"],[role="dialog"],[role="alertdialog"],[aria-modal="true"],[aria-hidden="true"],[hidden],[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i]')) {
+              el.style.setProperty('position', 'relative', 'important');
+              continue;
+            }
             el.setAttribute('data-ac-video-fixed', '');
-            if (rect.top >= -1 && rect.top < 10 && rect.width >= innerWidth * .5 && rect.height <= 220) height = Math.max(height, Math.ceil(rect.bottom));
+            if (style.visibility === 'visible' && Number(style.opacity) > 0 && rect.top >= -1 && rect.top < 10 && rect.width >= innerWidth * .5 && rect.height <= 220) {
+              el.setAttribute('data-ac-video-header', '');
+              height = Math.max(height, Math.ceil(rect.bottom));
+            }
           }
           return height;
         });
         try { await page.waitForLoadState('networkidle', { timeout: Math.min(800, remaining()) }); } catch { remaining(); }
+        await page.addStyleTag({ content: '*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}' });
         const capture: ScreenshotCapture = { path: output };
         if (headerHeight > 0) {
           capture.headerPath = output + '.header.png'; capture.headerHeight = headerHeight;
-          await page.screenshot({ path: capture.headerPath, clip: { x: 0, y: 0, width: 1920, height: headerHeight }, timeout: remaining() });
+          await page.evaluate(() => {
+            let background = 'white';
+            for (const el of [document.body, document.documentElement]) {
+              const color = getComputedStyle(el).backgroundColor;
+              if (color !== 'rgba(0, 0, 0, 0)' && color !== 'transparent') { background = color; break; }
+            }
+            for (const el of document.querySelectorAll<HTMLElement>('html,body,body *')) {
+              if (el.closest('[data-ac-video-header]')) continue;
+              el.setAttribute('data-ac-video-header-original-style', el.getAttribute('style') ?? '');
+              if (!el.hasAttribute('style')) el.setAttribute('data-ac-video-header-no-style', '');
+              if (el.querySelector('[data-ac-video-header]')) {
+                el.setAttribute('data-ac-video-header-ancestor', '');
+                el.style.setProperty('background', 'none', 'important');
+                el.style.setProperty('box-shadow', 'none', 'important');
+                el.style.setProperty('backdrop-filter', 'none', 'important');
+              } else {
+                // Opacity also hides pseudo-elements and children with explicit visibility:visible.
+                el.style.setProperty('opacity', '0', 'important');
+              }
+            }
+            for (const el of [document.body, document.documentElement]) el.style.setProperty('background', background, 'important');
+          });
+          // Keep layout and the header's own hidden menus, but remove every backdrop pixel from page content.
+          const isolation = await page.addStyleTag({ content: '[data-ac-video-header-ancestor]::before,[data-ac-video-header-ancestor]::after{visibility:hidden!important}' });
+          try { await page.screenshot({ path: capture.headerPath, clip: { x: 0, y: 0, width: 1920, height: headerHeight }, timeout: remaining() }); }
+          finally { await isolation.evaluate(style => {
+            style.parentNode?.removeChild(style);
+            for (const el of document.querySelectorAll('[data-ac-video-header-original-style]')) {
+              if (el.hasAttribute('data-ac-video-header-no-style')) el.removeAttribute('style');
+              else el.setAttribute('style', el.getAttribute('data-ac-video-header-original-style')!);
+              el.removeAttribute('data-ac-video-header-original-style'); el.removeAttribute('data-ac-video-header-no-style'); el.removeAttribute('data-ac-video-header-ancestor');
+            }
+          }); }
           await writeFile(output + '.capture.json', JSON.stringify({ headerHeight }));
         }
         await page.addStyleTag({ content: '[data-ac-video-fixed]{visibility:hidden!important}' });
         await page.evaluate(() => window.scrollTo({ left: 0, top: 0, behavior: 'instant' }));
         await page.waitForTimeout(Math.min(50, remaining()));
+        await page.evaluate(() => {
+          const excluded = 'nav,header,dialog,[role="navigation"],[role="banner"],[role="dialog"],[role="alertdialog"],[role="menu"],[role="menubar"],[aria-modal="true"],[aria-hidden="true"],[hidden],[popover],details:not([open]),[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],#usercentrics-root,#usercentrics-cmp-ui';
+          const blocked = new Set<Element>(), transparent = new Set<Element>(), reveal: HTMLElement[] = [];
+          for (const el of document.querySelectorAll<HTMLElement>('body *')) {
+            const style = getComputedStyle(el), rect = el.getBoundingClientRect();
+            const zeroOpacity = Number(style.opacity) === 0;
+            if (zeroOpacity || transparent.has(el.parentElement!)) transparent.add(el);
+            // shortcut: freeze overlapping absolute slide groups on their visible or first state; refine for other carousel layouts.
+            let inactivePanel = zeroOpacity && style.position === 'absolute' && style.pointerEvents === 'none';
+            if (inactivePanel) {
+              const panels = [...el.parentElement!.children].filter(sibling => {
+                const rect = sibling.getBoundingClientRect();
+                return getComputedStyle(sibling).position === 'absolute' && rect.width > 0 && rect.height > 0;
+              });
+              inactivePanel = panels.length < 2 || panels[0] !== el || panels.some(panel => Number(getComputedStyle(panel).opacity) > 0);
+            }
+            if (blocked.has(el.parentElement!) || el.matches(excluded) || ['fixed', 'sticky'].includes(style.position) || inactivePanel) {
+              // Preserve invisibility inherited from a reveal parent that will become visible below.
+              if (!blocked.has(el.parentElement!)) {
+                if (transparent.has(el)) el.style.setProperty('opacity', '0', 'important');
+                if (style.visibility !== 'visible') el.style.setProperty('visibility', 'hidden', 'important');
+              }
+              blocked.add(el); continue;
+            }
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            const movedOffscreen = style.transform !== 'none' && (rect.right <= 0 || rect.left >= innerWidth || rect.bottom + scrollY <= 0);
+            if (zeroOpacity || style.visibility !== 'visible' || movedOffscreen) reveal.push(el);
+          }
+          for (const el of reveal) {
+            el.style.setProperty('opacity', '1', 'important');
+            el.style.setProperty('visibility', 'visible', 'important');
+            el.style.setProperty('transform', 'none', 'important');
+          }
+        });
         const height = await page.evaluate(() => Math.max(1080, Math.min(8000, Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))));
         await page.screenshot({ path: output, fullPage: true, clip: { x: 0, y: 0, width: 1920, height }, timeout: remaining() });
         return capture;
         })(), expired]);
-      } catch { throw new RenderError('website_unreachable'); }
-      finally { clearTimeout(timer!); await context.close(); }
-    });
+      } finally { clearTimeout(timer!); await context.close().catch(() => {}); }
+    }).catch(error => { throw error instanceof RenderError ? error : new RenderError('render_failed'); });
   }
   async close(): Promise<void> { if (this.browser) await (await this.browser).close(); }
 }

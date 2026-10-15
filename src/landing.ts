@@ -2,6 +2,9 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { escapeHtml as h, interpolate, safeHttpUrl, type Campaign } from './model.js';
 
+export const MUX_PLAYER_VERSION = '3.13.4';
+export const MUX_PLAYER_URL = `https://cdn.jsdelivr.net/npm/@mux/mux-player@${MUX_PLAYER_VERSION}/dist/mux-player.js`;
+
 const botWords = readFileSync(new URL('./bot-user-agents.txt', import.meta.url), 'utf8').trim().split(/\r?\n/).map(s => s.toLowerCase());
 export const isBot = (ua: string) => !ua || botWords.some(word => ua.toLowerCase().includes(word));
 export function secureEqual(a: string, b: string): boolean {
@@ -36,7 +39,7 @@ player.addEventListener('timeupdate',()=>{if(!finished&&Number.isFinite(player.d
 })();</script>`;
   return `<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${h(title)}</title>
-<script defer src="https://cdn.jsdelivr.net/npm/@mux/mux-player@3.13.4/dist/mux-player.js"></script>
+<script defer src="${MUX_PLAYER_URL}"></script>
 <style nonce="BEACON_NONCE">*{box-sizing:border-box}body{margin:0;background:${h(background)};color:${h(foreground)};font-family:system-ui,sans-serif;line-height:1.6}main{max-width:1480px;margin:48px auto;padding:24px}.layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(340px,1fr);gap:32px;align-items:start}.layout.without-calendar{grid-template-columns:minmax(0,1fr);max-width:1000px;margin:auto}.video-panel,.calendar{min-width:0}h1{font-size:clamp(1.5rem,3vw,2rem);line-height:1.25;margin:0;overflow-wrap:anywhere}.logo{max-width:180px;max-height:70px;margin-bottom:24px}mux-player{display:block;aspect-ratio:16/9;width:100%;background:#000;border-radius:12px;overflow:hidden}.details{display:flex;gap:20px;justify-content:space-between;align-items:start;margin-top:24px}.heading{min-width:0}.creator{color:${h(creatorColor)};margin:8px 0 0;overflow-wrap:anywhere}.text{white-space:pre-wrap;overflow-wrap:anywhere}.cta{display:inline-block;flex-shrink:0;max-width:100%;padding:12px 20px;border:2px solid ${h(ctaColor)};border-radius:8px;background:${h(ctaColor)};color:${h(ctaText)};font-weight:700;text-align:center;text-decoration:none;overflow-wrap:anywhere}a{color:inherit}a:focus-visible,iframe:focus-visible{outline:3px solid currentColor;outline-offset:5px}.calendar{border-radius:12px;overflow:hidden}.calendar p{font-size:.875rem;margin:12px 0}footer{display:flex;gap:24px;flex-wrap:wrap;margin-top:40px;font-size:.875rem}iframe{display:block;width:100%;height:700px;border:0;border-radius:12px;background:#fff}.internal{font-size:.9rem;margin:0 0 16px}@media(max-width:850px){main{margin:12px auto;padding:16px}.layout{grid-template-columns:minmax(0,1fr);gap:28px}.details{flex-wrap:wrap}.cta{margin-left:auto}footer{gap:18px}iframe{height:650px}}</style></head>
 <body><main>${logoUrl ? `<img class="logo" src="${h(logoUrl)}" alt="${h(campaign.name)}">` : ''}
 ${internal ? '<p class="internal" role="status">Interne Vorschau · Tracking deaktiviert</p>' : ''}

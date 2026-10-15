@@ -6,6 +6,16 @@ import path from 'node:path';
 import { Screenshotter, bubbleMaskFilter, mediaCommand, probe, scrollExpression, segmentArguments } from '../src/render.js';
 import { campaignFixture, testDir } from './helpers.js';
 
+async function captureSamples(file: string, points: [number, number][], output: string): Promise<number[]> {
+  const graph = [`[0:v]format=gray,split=${points.length}${points.map((_point, index) => `[p${index}]`).join('')}`,
+    ...points.map(([x, y], index) => `[p${index}]crop=1:1:${x}:${y}[s${index}]`),
+    `${points.map((_point, index) => `[s${index}]`).join('')}hstack=inputs=${points.length}[pixels]`].join(';');
+  await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-i', file, '-filter_complex', graph, '-map', '[pixels]', '-frames:v', '1', '-update', '1', output]);
+  const bytes = await readFile(output), pixels = bytes.subarray(bytes.indexOf(Buffer.from('\n255\n')) + 5);
+  assert.equal(pixels.length, points.length);
+  return [...pixels];
+}
+
 test('lazy images are activated by scrolling, and fixed headers have a reusable separate capture', async () => {
   const dir = testDir('lazy-screenshot');
   let imageFinishedAt = 0;
@@ -18,7 +28,7 @@ test('lazy images are activated by scrolling, and fixed headers have a reusable 
     response.end('<!doctype html><style>html{scroll-behavior:smooth}body{margin:0;height:4000px}header{position:fixed;top:0;width:100%;height:80px;background:blue}img{position:absolute;top:2300px}</style><header>Fixed</header><img id="lazy" width="100" height="100"><script>new IntersectionObserver(([entry],observer)=>{if(entry.isIntersecting){entry.target.src="/lazy.svg";observer.disconnect()}}).observe(document.querySelector("#lazy"))</script>');
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const screenshotter = new Screenshotter(dir, 1);
+  const screenshotter = new Screenshotter(dir, 1, 120_000);
   try {
     const capture = await screenshotter.capture(`http://127.0.0.1:${(server.address() as {port:number}).port}`, path.join(dir, 'page.png'));
     assert.ok(imageFinishedAt > 0 && imageFinishedAt <= Date.now(), 'IntersectionObserver image finished before screenshot');
@@ -35,6 +45,100 @@ test('lazy images are activated by scrolling, and fixed headers have a reusable 
     assert.ok(pixels[0] > 220, 'full-page background has no blue fixed header');
     assert.ok(pixels[1] >= 60 && pixels[1] < 110, 'lazy red image is painted in the saved full-page capture');
     assert.ok(pixels[2] < 60, 'separate header capture contains the blue header');
+  } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('scroll reveals are captured without exposing menus, dialogs, overlays or hidden content', async () => {
+  const dir = testDir('scroll-reveals');
+  const server = createServer((_request, response) => {
+    response.setHeader('content-type', 'text/html');
+    response.end(`<!doctype html><style>
+      body{margin:0;height:4200px;background:#fff}
+      .tile{position:absolute;width:100px;height:100px;background:#000}
+      [data-aos]{opacity:0;visibility:hidden;transform:translateY(60px)}
+      #observer{opacity:0;transform:translateY(60px);background:#fff;transition:opacity 100ms,transform 100ms}
+      #observer.revealed{opacity:1;transform:none;background:#000}
+      .concealed{opacity:0;transform:translateY(30px)}
+      header{position:fixed;top:0;left:0;width:100%;height:80px;background:#fff}
+      dialog{margin:0;padding:0;border:0}
+      [hidden]{display:block}
+    </style>
+    <header><span class="tile concealed" style="left:1000px;top:0;height:80px">Dropdown</span></header>
+    <main>
+      <div class="tile" data-aos="fade-up" style="left:100px;top:350px"></div>
+      <div class="tile" style="left:100px;top:1250px;opacity:0;transform:matrix(1,0,0,1,0,60)"></div>
+      <div class="tile" id="observer" style="left:100px;top:2050px"></div>
+      <div style="position:absolute;left:100px;top:2850px;width:100px;height:100px;opacity:0;transform:translateY(60px)"><div class="tile"></div><nav class="tile" style="left:200px"><span style="position:absolute;inset:0;background:#000;visibility:visible">Menu under reveal parent</span></nav></div>
+      <div style="position:absolute;left:0;top:1500px;width:100%;height:1500px"><section style="position:sticky;top:0;width:100%;height:1080px"><div class="tile" style="left:1150px;top:100px;opacity:0;transform:translateY(60px)"></div></section></div>
+      <div style="position:absolute;left:1400px;top:2300px"><div class="tile" style="position:relative;opacity:0;pointer-events:none;transform:translateY(60px)"></div></div>
+      <section style="position:absolute;left:100px;top:3150px;width:100px;height:100px"><div class="tile" style="left:0;top:0;opacity:0;pointer-events:none"></div><div class="tile" style="left:0;top:0;opacity:0;pointer-events:none;background:#fff"><span style="position:absolute;inset:0;background:#fff;visibility:visible">Inactive carousel panel</span></div></section>
+      <section style="position:absolute;left:300px;top:3150px;width:100px;height:100px"><div class="tile" style="left:0;top:0"></div><div class="tile" style="left:0;top:0;opacity:0;pointer-events:none;background:#fff"><span style="position:absolute;inset:0;background:#fff;visibility:visible">Inactive carousel panel</span></div></section>
+      <nav style="position:absolute;left:400px;top:3650px;width:100px;height:100px"><div class="tile concealed">Dropdown</div></nav>
+      <dialog open class="tile concealed" style="left:600px;top:3650px">Dialog</dialog>
+      <div role="dialog" class="tile concealed" style="left:800px;top:3650px">Dialog</div>
+      <div aria-hidden="true" style="position:absolute;left:1000px;top:3650px;width:100px;height:100px"><div class="tile concealed"></div></div>
+      <div hidden class="tile concealed" style="left:1200px;top:3650px"></div>
+      <div class="tile concealed cookie-banner" style="left:1400px;top:3650px">Cookie consent</div>
+      <div id="onetrust-banner-sdk" class="tile concealed" style="left:1600px;top:3650px">Cookie consent</div>
+      <div class="tile concealed" style="left:1800px;top:3650px;pointer-events:none"><span style="position:absolute;inset:0;background:#000;visibility:visible">Inactive carousel panel</span></div>
+      <aside class="tile concealed" style="position:fixed;left:600px;top:500px">Overlay</aside>
+      <aside class="concealed" style="position:sticky;top:650px;margin-left:800px;width:100px;height:100px;background:#000">Sticky overlay</aside>
+    </main>
+    <script>
+      new IntersectionObserver(([entry], observer) => {
+        if (entry.isIntersecting) {
+          setTimeout(() => entry.target.classList.add('revealed'), 75);
+          observer.disconnect();
+        }
+      }).observe(document.querySelector('#observer'));
+    </script>`);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const screenshotter = new Screenshotter(dir, 1, 120_000);
+  try {
+    const capture = await screenshotter.capture(`http://127.0.0.1:${(server.address() as { port: number }).port}`, path.join(dir, 'page.png'));
+    const points: [number, number][] = [[150, 400], [150, 1300], [150, 2100], [150, 2900], [1200, 1650], [1450, 2350], [150, 3200], [350, 3200],
+      [450, 3700], [650, 3700], [850, 3700], [1050, 3700], [1250, 3700], [1450, 3700], [1650, 3700], [650, 550], [850, 700], [350, 2900], [1850, 3700]];
+    const pixels = await captureSamples(capture.path, points, path.join(dir, 'page-pixels.pgm'));
+    for (const [index, name] of ['AOS class', 'Webflow inline style', 'IntersectionObserver reveal', 'nested reveal', 'tall sticky content reveal', 'non-absolute pointer-events:none content', 'first panel of an all-hidden carousel', 'existing active carousel panel'].entries()) {
+      assert.ok(pixels[index] < 10, `${name} paints at its original content position`);
+    }
+    for (const [index, name] of ['nav dropdown', 'native dialog', 'ARIA dialog', 'aria-hidden descendant', 'hidden attribute', 'cookie banner', 'known CMP', 'fixed overlay', 'sticky overlay', 'menu under reveal parent', 'inactive absolute carousel panel'].entries()) {
+      assert.ok(pixels[index + 8] > 245, `${name} stays hidden`);
+    }
+    assert.ok(capture.headerPath);
+    const headerPixels = await captureSamples(capture.headerPath!, [[1050, 40], [50, 40]], path.join(dir, 'header-pixels.pgm'));
+    assert.ok(headerPixels.every(pixel => pixel > 245), 'the hidden header dropdown stays hidden in the separate header capture');
+  } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('transparent backdrop headers are isolated from the page while preserving their own content', async () => {
+  const dir = testDir('isolated-header');
+  const server = createServer((request, response) => {
+    response.setHeader('content-type', 'text/html');
+    response.end(`<!doctype html><style>
+      body{margin:0;height:3000px;background:#fff}
+      main{position:absolute;inset:0;height:3000px}
+      header{position:fixed;top:0;width:100%;height:80px;background:rgba(255,255,255,.4);backdrop-filter:blur(12px)}
+      .mark{position:absolute;left:1800px;top:20px;width:60px;height:40px;background:#000}
+    </style><main style="visibility:visible!important;background:${request.url === '/dark' ? '#000' : '#fff'}!important"></main><header><span class="mark"></span></header>`);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const screenshotter = new Screenshotter(dir, 1, 120_000);
+  try {
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const captures = [];
+    for (const background of ['dark', 'light']) {
+      const capture = await screenshotter.capture(`${url}/${background}`, path.join(dir, `${background}.png`));
+      assert.equal(capture.headerHeight, 80); assert.ok(capture.headerPath);
+      const headerPixels = await captureSamples(capture.headerPath!, [[50, 40], [1830, 40]], path.join(dir, `${background}-header-pixels.pgm`));
+      assert.ok(headerPixels[0] > 245, 'the transparent header has the body background instead of underlying page pixels');
+      assert.ok(headerPixels[1] < 10, 'the header keeps its visible mark');
+      const pagePixels = await captureSamples(capture.path, [[50, 40], [50, 150]], path.join(dir, `${background}-page-pixels.pgm`));
+      assert.ok(pagePixels.every(pixel => background === 'dark' ? pixel < 10 : pixel > 245), 'the full-page capture retains the original page background');
+      captures.push(headerPixels);
+    }
+    assert.deepEqual(captures[0], captures[1], 'different page content cannot bleed into the reusable header');
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 

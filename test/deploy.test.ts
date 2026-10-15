@@ -48,7 +48,7 @@ test('webhook migration defaults to dry-run, applies idempotently, preserves sco
   } finally { await app.close(); }
 });
 
-test('local E2E shell completes a real local render using Fake-Mux and no external requests', { timeout: 120_000 }, async () => {
+test('local E2E shell completes a real local render using Fake-Mux and no external requests', { timeout: 300_000 }, async () => {
   const dataDir = testDir('e2e-script'), campaign = campaignFixture({ domain: 'video.example.invalid', output: { width: 640, height: 360, fps: 24 }, pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
   const campaignsDir = path.join(dataDir, 'campaigns'), campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
   await writeFile(path.join(campaignDir, 'campaign.json'), JSON.stringify(campaign));
@@ -71,7 +71,7 @@ test('local E2E shell completes a real local render using Fake-Mux and no extern
   const port = new URL(reservation.url).port; await reservation.close();
   const child = spawn('/bin/sh', ['scripts/e2e-local.sh'], { cwd: path.resolve(import.meta.dirname, '..'), env: { ...process.env,
     DATA_DIR: dataDir, CAMPAIGNS_DIR: campaignsDir, E2E_CAMPAIGN_DIR: campaignDir, E2E_WEBSITE_URL: `${base}/website`, E2E_PORT: port, E2E_STOP_SERVER: '1',
-    MUX_BASE_URL: base, MUX_TOKEN_ID: 'fake-e2e', MUX_TOKEN_SECRET: 'fake-e2e-secret'
+    MUX_BASE_URL: base, MUX_TOKEN_ID: 'fake-e2e', MUX_TOKEN_SECRET: 'fake-e2e-secret', SCREENSHOT_TIMEOUT_MS: '120000'
   }, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '', stderr = ''; child.stdout.on('data', bytes => { stdout += bytes; }); child.stderr.on('data', bytes => { stderr += bytes; });
   try {

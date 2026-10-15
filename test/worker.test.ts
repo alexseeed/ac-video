@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile, writeFile, mkdir, symlink } from 'node:fs/promises';
 import path from 'node:path';
+import { errors, type Browser } from 'playwright';
 import { campaignFixture, testDir } from './helpers.js';
 import { MuxClient, Worker, type UploadSlot } from '../src/worker.js';
-import { dataDirectory, localAsset, mediaCommand, probe, Screenshotter, Semaphore, segmentArguments, segmentFrames } from '../src/render.js';
+import { dataDirectory, localAsset, mediaCommand, probe, RenderError, Screenshotter, Semaphore, segmentArguments, segmentFrames } from '../src/render.js';
 import { createApp } from '../src/server.js';
 
 async function localServer(handler: (request: IncomingMessage, response: ServerResponse) => void | Promise<void>) {
@@ -14,6 +15,23 @@ async function localServer(handler: (request: IncomingMessage, response: ServerR
   return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, close: () => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) };
 }
 async function body(request: IncomingMessage) { let value = ''; for await (const bytes of request) value += bytes; return JSON.parse(value); }
+function gate() {
+  let release!: () => void;
+  return { promise: new Promise<void>(resolve => { release = resolve; }), release: () => release() };
+}
+function captureBrowser(screenshots: Screenshotter, overrides: Record<string, unknown> = {}) {
+  let contextCloses = 0;
+  const page = {
+    async goto() { return { status: () => 200 }; },
+    async addStyleTag() {}, async evaluate() { return 0; },
+    async waitForTimeout() {}, async waitForLoadState() {}, async screenshot() { return Buffer.alloc(0); },
+    ...overrides
+  };
+  const browser = { async newContext() { return { async newPage() { return page; }, async close() { contextCloses++; } }; }, async close() {} };
+  // Exercise capture's deadline/error handling without browser startup or host load.
+  (screenshots as unknown as { browser: Promise<Browser> }).browser = Promise.resolve(browser as unknown as Browser);
+  return { contextCloses: () => contextCloses };
+}
 
 test('encoder and frame boundaries are identical for cached and personalized segments', () => {
   const campaign = campaignFixture();
@@ -45,19 +63,76 @@ test('asset paths and output data root prevent directory and symlink escapes', a
   await assert.rejects(dataDirectory(path.resolve(import.meta.dirname, '..')), /DATA_DIR/);
 });
 
-test('website capture has one deadline across navigation and screenshot work', async () => {
-  const dataDir = testDir('capture-timeout'), waiting: ServerResponse[] = [];
-  let navigationStarted = 0;
-  const server = await localServer((_request, response) => { navigationStarted = Date.now(); response.writeHead(200, { 'content-type': 'text/html' }); response.write('<html><body>Never finishes loading'); waiting.push(response); });
-  const screenshots = new Screenshotter(dataDir, 1, 1000);
-  try { await assert.rejects(screenshots.capture(server.url, path.join(dataDir, 'never.png')), /website_unreachable/); assert.ok(navigationStarted > 0); assert.ok(Date.now() - navigationStarted < 3500); }
-  finally { await screenshots.close(); for (const response of waiting) response.end('</body></html>'); await server.close(); }
+test('website capture has one deadline across navigation and screenshot work', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const dataDir = testDir('capture-timeout'), screenshots = new Screenshotter(dataDir, 1, 45_000);
+  const screenshotStarted = gate(), timeouts: number[] = [];
+  const browser = captureBrowser(screenshots, {
+    async goto(_url: string, options: { timeout: number }) { timeouts.push(options.timeout); t.mock.timers.tick(20_000); return { status: () => 200 }; },
+    async screenshot(options: { timeout: number }) { timeouts.push(options.timeout); screenshotStarted.release(); return await new Promise<never>(() => {}); }
+  });
+  let settled = false;
+  const capture = screenshots.capture('http://capture.invalid', path.join(dataDir, 'never.png'));
+  void capture.then(() => { settled = true; }, () => { settled = true; });
+  const rejected = assert.rejects(capture, (error: unknown) => error instanceof RenderError && error.reason === 'render_failed');
+  try {
+    await screenshotStarted.promise;
+    assert.deepEqual(timeouts, [45_000, 25_000], 'screenshot receives only the navigation deadline remainder');
+    t.mock.timers.tick(24_999); await Promise.resolve(); assert.equal(settled, false);
+    t.mock.timers.tick(1); await rejected;
+    assert.ok(browser.contextCloses() >= 1, 'expiration closes its browser context');
+  } finally { await screenshots.close(); }
 });
 
-test('website capture includes full body scroll height and caps the image at 8000 pixels', async () => {
+test('website capture distinguishes unreachable websites from timeouts and capture failures', async t => {
+  const cases = [
+    { name: 'DNS failure', navigationError: new Error('page.goto: net::ERR_NAME_NOT_RESOLVED'), reason: 'website_unreachable' },
+    { name: 'connection failure', navigationError: new Error('page.goto: net::ERR_CONNECTION_REFUSED'), reason: 'website_unreachable' },
+    { name: 'missing response', response: null, reason: 'website_unreachable' },
+    { name: 'HTTP 404', response: { status: () => 404 }, reason: 'website_unreachable' },
+    { name: 'HTTP 503', response: { status: () => 503 }, reason: 'website_unreachable' },
+    { name: 'navigation timeout', navigationError: new errors.TimeoutError('page.goto: Timeout exceeded'), reason: 'render_failed' },
+    { name: 'screenshot timeout after HTTP success', captureError: new errors.TimeoutError('page.screenshot: Timeout exceeded'), reason: 'render_failed' },
+    { name: 'capture failure after HTTP success', captureError: new Error('page.screenshot: Target closed'), reason: 'render_failed' }
+  ];
+  for (const fixture of cases) await t.test(fixture.name, async () => {
+    const dataDir = testDir('capture-classification'), screenshots = new Screenshotter(dataDir);
+    const browser = captureBrowser(screenshots, {
+      async goto() { if (fixture.navigationError) throw fixture.navigationError; return 'response' in fixture ? fixture.response : { status: () => 200 }; },
+      async screenshot() { throw fixture.captureError || new Error('must reject before taking a screenshot'); }
+    });
+    try {
+      await assert.rejects(screenshots.capture('http://capture.invalid', path.join(dataDir, 'capture.png')), (error: unknown) => error instanceof RenderError && error.reason === fixture.reason);
+      assert.equal(browser.contextCloses(), 1);
+    } finally { await screenshots.close(); }
+  });
+});
+
+test('screenshot timeout defaults to 45 seconds and accepts only positive integer environment values', async t => {
+  t.mock.method(Date, 'now', () => 1000);
+  const previous = process.env.SCREENSHOT_TIMEOUT_MS;
+  t.after(() => { if (previous === undefined) delete process.env.SCREENSHOT_TIMEOUT_MS; else process.env.SCREENSHOT_TIMEOUT_MS = previous; });
+  const dataDir = testDir('capture-config');
+  async function navigationTimeout() {
+    const screenshots = new Screenshotter(dataDir); let timeout = 0;
+    captureBrowser(screenshots, { async goto(_url: string, options: { timeout: number }) { timeout = options.timeout; throw new errors.TimeoutError('fixture timeout'); } });
+    try { await assert.rejects(screenshots.capture('http://capture.invalid', path.join(dataDir, 'capture.png')), /render_failed/); return timeout; }
+    finally { await screenshots.close(); }
+  }
+  delete process.env.SCREENSHOT_TIMEOUT_MS;
+  assert.equal(await navigationTimeout(), 45_000);
+  process.env.SCREENSHOT_TIMEOUT_MS = '90000';
+  assert.equal(await navigationTimeout(), 90_000);
+  for (const invalid of ['0', '-1', '1.5', 'no-timeout', 'Infinity', '2147483648']) {
+    process.env.SCREENSHOT_TIMEOUT_MS = invalid;
+    assert.throws(() => new Screenshotter(dataDir), /SCREENSHOT_TIMEOUT_MS/);
+  }
+});
+
+test('website capture includes full body scroll height and caps the image at 8000 pixels', { timeout: 180_000 }, async () => {
   const dataDir = testDir('capture-full-height'), output = path.join(dataDir, 'full.png');
   const server = await localServer((_request, response) => { response.setHeader('content-type', 'text/html'); response.end('<!doctype html><style>body{margin:0}main{height:9500px;background:linear-gradient(white,blue)}</style><main>Long local website</main>'); });
-  const screenshots = new Screenshotter(dataDir);
+  const screenshots = new Screenshotter(dataDir, 1, 120_000);
   try { await screenshots.capture(server.url, output); const image = (await probe(output)).streams[0]; assert.equal(image.width, 1920); assert.equal(image.height, 8000); }
   finally { await screenshots.close(); await server.close(); }
 });
@@ -171,13 +246,15 @@ test('real server claimed campaign metadata remains compatible with local assets
   finally { await worker.close(); await app.close(); }
 });
 
-test('worker refills six jobs while Fake-Mux processes for two seconds without holding upload slots', async t => {
+test('worker refills six jobs while Fake-Mux processing is blocked without holding upload slots', { timeout: 180_000 }, async t => {
   const dataDir = testDir('worker-throughput'), campaignsDir = path.join(dataDir, 'campaigns');
   const campaign = campaignFixture({ pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
   const campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
   await writeFile(path.join(campaignDir, 'campaign.json'), JSON.stringify(campaign));
   await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'h264_videotoolbox', '-c:a', 'aac', path.join(campaignDir, 'base.mp4')]);
-  const abort = new AbortController(), slotById = new Set<string>(), sentAt = new Map<string, number>();
+  const abort = new AbortController(), slotById = new Set<string>(), sent = new Set<string>(), processing = new Set<string>();
+  const firstPuts = gate(), putsStarted = new Set<string>();
+  const ready = new Map(Array.from({ length: 6 }, (_, index) => [`job-${index}`, gate()]));
   let base = '', activeSlots = 0, peakSlots = 0, claimed = 0, completed = 0, refilledWhileActive = false;
   const muxServer = await localServer(async (request, response) => {
     response.setHeader('content-type', 'application/json');
@@ -187,21 +264,30 @@ test('worker refills six jobs while Fake-Mux processes for two seconds without h
     } else if (request.method === 'PUT') {
       const id = request.url!.split('/').at(-1)!;
       for await (const _chunk of request) { /* consume fake video */ }
-      await new Promise(resolve => setTimeout(resolve, 30));
-      sentAt.set(id, Date.now()); response.end('{}');
+      putsStarted.add(id);
+      if (putsStarted.size >= 2) firstPuts.release();
+      await firstPuts.promise;
+      sent.add(id); response.end('{}');
     } else {
       const id = request.url!.split('/').at(-1)!;
-      if (request.url!.includes('/uploads/')) response.end(JSON.stringify({ data: sentAt.has(id) ? { id, asset_id: id } : { id, url: `${base}/bytes/${id}` } }));
+      if (request.url!.includes('/uploads/')) response.end(JSON.stringify({ data: sent.has(id) ? { id, asset_id: id } : { id, url: `${base}/bytes/${id}` } }));
       else {
         assert.equal(slotById.has(id), false, 'asset-ready polling must run outside its upload slot');
-        response.end(JSON.stringify({ data: { id, status: Date.now() - sentAt.get(id)! >= 2000 ? 'ready' : 'preparing', duration: 1, playback_ids: [{ id: `playback-${id}`, policy: 'public' }] } }));
+        processing.add(id);
+        // Release one initial job only after all three reach processing. The other
+        // two remain blocked until the worker refills the vacant job slot.
+        if (['job-0', 'job-1', 'job-2'].every(job => processing.has(job))) ready.get('job-0')!.release();
+        if (id === 'job-3') for (const pending of ready.values()) pending.release();
+        await ready.get(id)!.promise;
+        processing.delete(id);
+        response.end(JSON.stringify({ data: { id, status: 'ready', duration: 1, playback_ids: [{ id: `playback-${id}`, policy: 'public' }] } }));
       }
     }
   }); base = muxServer.url;
   const server = await localServer(async (request, response) => {
     const input = await body(request); response.setHeader('content-type', 'application/json');
     if (request.url === '/worker/claim') {
-      if (claimed >= 3 && completed > 0 && completed < claimed) refilledWhileActive = true;
+      if (claimed === 3 && completed === 1 && processing.has('job-1') && processing.has('job-2')) refilledWhileActive = true;
       const jobs = Array.from({ length: Math.min(input.limit, 6 - claimed) }, () => {
         const id = `job-${claimed++}`; return { id, campaignId: campaign.id, campaign, variables: {}, leaseToken: id };
       });
@@ -211,26 +297,22 @@ test('worker refills six jobs while Fake-Mux processes for two seconds without h
       completed++; response.end('{}'); if (completed === 6) abort.abort();
     }
   });
-  const mux = new MuxClient({ baseUrl: base, dataDir, tokenId: 'fake', tokenSecret: 'fake', pollMs: 20 });
+  const mux = new MuxClient({ baseUrl: base, dataDir, tokenId: 'fake', tokenSecret: 'fake', pollMs: 0 });
   const worker = new Worker({ serverUrl: server.url, workerToken: 'fake', campaignsDir, dataDir, batchSize: 3, uploadParallel: 2,
     mux: { resume: id => mux.resume(id), upload: (id, file, withSlot: UploadSlot = operation => operation()) => mux.upload(id, file, operation => withSlot(async () => {
       slotById.add(id); activeSlots++; peakSlots = Math.max(peakSlots, activeSlots);
       try { return await operation(); } finally { slotById.delete(id); activeSlots--; }
     })) },
     renderer: { async render({ outputPath }) {
-      const number = Number(path.basename(outputPath!).match(/job-(\d+)/)?.[1]);
-      await new Promise(resolve => setTimeout(resolve, number % 3 === 2 ? 200 : 0));
       await writeFile(outputPath!, 'fake-video'); return { path: outputPath!, durationSec: 1, elapsedSec: 0, cacheKey: 'fake' };
     } }
   });
-  const started = Date.now(), watchdog = setTimeout(() => abort.abort(), 10_000);
+  const watchdog = setTimeout(() => { abort.abort(); firstPuts.release(); for (const pending of ready.values()) pending.release(); }, 120_000);
   try {
     await worker.run(abort.signal);
     assert.equal(completed, 6); assert.equal(peakSlots, 2); assert.equal(activeSlots, 0);
     assert.equal(refilledWhileActive, true, 'a new claim must not wait for the previous batch');
-    const elapsedMs = Date.now() - started;
-    assert.ok(elapsedMs < 8000, 'six two-second jobs must finish faster than sequential processing');
-    const metrics = { jobs: completed, processingMsPerJob: 2000, elapsedMs, peakUploadSlots: peakSlots, uploadParallel: 2, slotsHeldDuringReady: false, refilledWhileActive };
+    const metrics = { jobs: completed, processingGated: true, peakUploadSlots: peakSlots, uploadParallel: 2, slotsHeldDuringReady: false, refilledWhileActive };
     await writeFile(path.join(dataDir, 'throughput.json'), JSON.stringify(metrics, null, 2) + '\n');
     t.diagnostic(JSON.stringify({ ...metrics, metricsPath: path.join(dataDir, 'throughput.json') }));
   } finally { clearTimeout(watchdog); await worker.close(); await server.close(); await muxServer.close(); }

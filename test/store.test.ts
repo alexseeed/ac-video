@@ -88,6 +88,34 @@ test('leases expire after 30 minutes, reject stale workers and stop after three 
   state.advance(30 * 60_000); assert.equal(state.store.claim(1).length, 0); assert.equal(state.store.video(third.id).status, 'failed');
 });
 
+test('render failures retry exactly three times without emitting VIDEO_UNRENDERABLE', t => {
+  const state = setup(t); let job = imported(state.store, state.id);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    assert.equal(job.attempts, attempt);
+    assert.equal(state.store.fail(job.id, 'render_failed', job.leaseToken).status, attempt < 3 ? 'queued' : 'failed');
+    assert.equal(state.store.video(job.id).failureReason, 'render_failed');
+    assert.equal((state.store.db.prepare("SELECT count(*) AS n FROM events WHERE video_id=? AND trigger='VIDEO_UNRENDERABLE'").get(job.id) as any).n, 0);
+    state.restart();
+    const jobs = state.store.claim(1);
+    if (attempt < 3) { assert.equal(jobs.length, 1); assert.equal(jobs[0].id, job.id); job = jobs[0]; }
+    else assert.deepEqual(jobs, []);
+  }
+  assert.equal(state.store.video(job.id).status, 'failed');
+  assert.equal(state.store.video(job.id).attempts, 3);
+});
+
+test('an unreachable website retains its failure reason and emits VIDEO_UNRENDERABLE once across retries', t => {
+  const state = setup(t); let job = imported(state.store, state.id);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    state.store.fail(job.id, 'website_unreachable', job.leaseToken);
+    assert.equal(state.store.video(job.id).failureReason, 'website_unreachable');
+    assert.equal((state.store.db.prepare("SELECT count(*) AS n FROM events WHERE video_id=? AND trigger='VIDEO_UNRENDERABLE'").get(job.id) as any).n, 1);
+    if (attempt < 3) { state.restart(); job = state.store.claim(1)[0]; }
+  }
+  assert.equal(state.store.video(job.id).status, 'failed');
+  assert.deepEqual(state.store.claim(1), []);
+});
+
 test('completion is durable and idempotent for an acknowledged lease', t => {
   const state = setup(t); const job = imported(state.store, state.id); complete(state.store, job); state.restart(); complete(state.store, job);
   const events: any = state.store.db.prepare("SELECT count(*) AS n FROM events WHERE trigger='VIDEO_RENDERED'").get(); assert.equal(events.n, 1);

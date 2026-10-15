@@ -21,6 +21,16 @@ curl --fail --silent --show-error https://video.agentur-consulting.de/healthz
 
 Das Build-Image kompiliert nur den Server-Abhängigkeitsgraph und übernimmt die Bot-UA-Datei. Dev-Abhängigkeiten und Playwright werden vor der Laufzeitstufe entfernt. Compiler und ffmpeg werden nicht ins Laufzeitimage kopiert. Docker-Build und Laufzeit/TLS sind hier noch ungeprüft.
 
+## Pflicht nach jedem Deploy: echte Player-Wiedergabe
+
+Nach jedem Deploy und Rollback auf dem Air aus dem App-Checkout mit installiertem Playwright/Chromium und den vorhandenen Dev-Abhängigkeiten ausführen. Eine eigene, bereits gerenderte Landingpage als interne Vorschau verwenden (`?internal=` mit dem vom Controller bereitgestellten Token); dadurch entstehen keine View-/Playback-Webhooks. Keine echte Pitchlane-Videoseite verwenden.
+
+```sh
+node scripts/smoke-playback.mjs "$AC_VIDEO_INTERNAL_LANDING_URL"
+```
+
+Der Smoke-Test lädt das unveränderte CDN-Skript und den echten Player in Chromium, wartet auf die Definition von `mux-player` und prüft je acht Sekunden stumme Wiedergabe auf Desktop (1440 px) und Mobil (390 px). Er meldet `currentTime`, `duration` und CSP-Verletzungen; Desktop-/Mobil-Screenshots und `report.json` landen in einem neuen Verzeichnis unter `data/phase2b/playback-smoke-*`. Interne Querytokens werden nicht ausgegeben. Chromium wird wie beim Renderer gesucht; `CHROMIUM_EXECUTABLE` überschreibt den Pfad. Exit 1 bei nicht geladenem/stehendem Player oder fehlender Dokumentation durch Screenshots: Release erst nach erfolgreicher Wiederholung freigeben; gemeldete CSP-Verletzungen zusätzlich prüfen. Der Test braucht ein Video mit mindestens acht Sekunden verbleibender Laufzeit. In Phase 2b wird das Skript ausschließlich gegen lokale Fake-Seiten ausgeführt; die echte CDN-/Mux-Prüfung ist Aufgabe des autorisierten Controllers nach dem Deploy.
+
 ## SQLite-Backup und Wiederherstellung
 
 Wie bei ac-platform muss ein laufender WAL-Datenbestand über die SQLite-Online-Backup-API gesichert werden. Eine alleinige Kopie von `ac-video.sqlite` kann aktuelle Daten aus der WAL-Datei verlieren. Der folgende Controllerbefehl nutzt die SQLite-CLI auf dem Host, deren `.backup` diese API verwendet:

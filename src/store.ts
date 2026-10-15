@@ -11,6 +11,8 @@ export type StoredVideo = Record<string, any> & { id: string; shortId: string; c
 const LEASE_MS = 30 * 60_000;
 const RETENTION_MS = 90 * 24 * 60 * 60_000;
 const RETRIES = [60_000, 300_000, 1_800_000, 7_200_000, 43_200_000];
+const VIDEO_STATUSES = ['created', 'queued', 'rendering', 'rendered', 'failed'];
+const DAY_MS = 24 * 60 * 60_000;
 const object = (value: any): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 export function maskUrl(value: string): string {
@@ -28,6 +30,7 @@ export class Store {
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
+    this.db.function('platform_lower', { deterministic: true }, (value: unknown) => typeof value === 'string' ? value.toLowerCase() : '');
     this.now = now;
     this.publicBaseUrl = publicBaseUrl.replace(/\/$/, '');
     this.db.exec(`
@@ -74,6 +77,15 @@ export class Store {
         })();
       } catch (error) { this.db.close(); throw error; }
     }
+    if (!(this.db.pragma('table_info(webhooks)') as any[]).some(column => column.name === 'last_error_at')) {
+      this.db.transaction(() => {
+        this.db.exec('ALTER TABLE webhooks ADD COLUMN last_error_at INTEGER; ALTER TABLE webhooks ADD COLUMN last_error_code TEXT;');
+        // Existing delivery timestamps are recoverable from the persisted retry schedule.
+        const errors = this.db.prepare('SELECT webhook_id,attempts,next_at FROM outbox WHERE last_error IS NOT NULL AND attempts>0').all() as any[];
+        const update = this.db.prepare("UPDATE webhooks SET last_error_at=?,last_error_code='delivery_failed' WHERE id=? AND (last_error_at IS NULL OR last_error_at<?)");
+        for (const row of errors) { const at = row.next_at - (RETRIES[row.attempts - 1] ?? 0); update.run(at, row.webhook_id, at); }
+      })();
+    }
   }
   close() { this.db.close(); }
   campaignPut(template: Campaign, durationSec: number): Campaign {
@@ -95,6 +107,23 @@ export class Store {
       const c = JSON.parse(row.data); const variableSchema = deriveSchema(c);
       return { id: c.id, name: c.name, createdAt: c.createdAt, variableSchema, examplePayload: this.examples(variableSchema) };
     });
+  }
+  private platformCampaignRow(campaign: Campaign & { durationSec: number }) {
+    const counts: any = this.db.prepare(`SELECT count(*) total,coalesce(sum(status='created'),0) created,coalesce(sum(status='queued'),0) queued,
+      coalesce(sum(status='rendering'),0) rendering,coalesce(sum(status='rendered'),0) rendered,coalesce(sum(status='failed'),0) failed FROM videos WHERE campaign_id=?`).get(campaign.id);
+    return { id: campaign.id, name: campaign.name, createdAt: campaign.createdAt, domain: campaign.domain ?? null, durationSec: campaign.durationSec, pageCount: campaign.pages.length, counts };
+  }
+  platformCampaigns() {
+    return (this.db.prepare('SELECT data FROM campaigns ORDER BY created_at,id').all() as any[]).map(row => this.platformCampaignRow(JSON.parse(row.data)));
+  }
+  platformCampaign(id: string) {
+    const campaign = this.campaign(id);
+    const landing = Object.fromEntries(['title', 'text', 'ctaLabel', 'ctaUrl', 'calendlyEmbedUrl', 'logoUrl', 'brandColor', 'imprintUrl', 'privacyUrl',
+      'backgroundColor', 'textColor', 'ctaColor', 'ctaTextColor', 'creatorNameColor', 'creatorName'].filter(key => key in campaign.landing).map(key => [key, (campaign.landing as any)[key]]));
+    for (const key of ['ctaUrl', 'calendlyEmbedUrl', 'logoUrl', 'imprintUrl', 'privacyUrl']) if (landing[key]) {
+      const url = new URL(landing[key]); url.search = ''; url.hash = ''; landing[key] = url.toString();
+    }
+    return { ...this.platformCampaignRow(campaign), variableSchema: deriveSchema(campaign), leadSchemaMapping: clone(campaign.leadSchemaMapping ?? {}), landing };
   }
   private examples(schema: Record<string, any>) {
     return Object.fromEntries(Object.entries(schema).map(([key, value]) => [key, value.validator?.type === 'url' ? 'https://example.com' : 'exampledata']));
@@ -122,11 +151,87 @@ export class Store {
     if (!video) throw new HttpError(404, { message: 'Video not found' });
     return video;
   }
+  private platformVideoRow(video: StoredVideo) {
+    const document = this.publicVideo(video, true);
+    const row: any = this.db.prepare(`SELECT coalesce(sum(trigger='VIDEO_VIEWED'),0) views,coalesce(sum(trigger='VIDEO_STARTED'),0) starts,
+      coalesce(sum(trigger='VIDEO_FINISHED'),0) finishes,min(CASE WHEN trigger='VIDEO_VIEWED' THEN event_at END) firstViewedAt,
+      max(CASE WHEN trigger='VIDEO_VIEWED' THEN event_at END) lastViewedAt FROM events WHERE video_id=?`).get(video.id);
+    const text = (...keys: string[]) => { for (const key of keys) if (typeof video.variables[key] === 'string') return video.variables[key]; return null; };
+    return { id: video.id, shortId: video.shortId, title: video.title, status: video.status, renderingStatus: document.renderingStatus, attempts: video.attempts,
+      failureReason: ['website_unreachable', 'render_failed'].includes(video.failureReason) ? video.failureReason : null,
+      createdAt: video.createdAt, queuedAt: video.queuedAt ?? null, renderedAt: video.renderedAt ?? null,
+      email: text('email'), firstName: text('first_name', 'firstName'), companyName: text('company_name', 'companyName'), website: text('website'),
+      videoUrl: document.videoUrl, thumbnailUrl: document.thumbnailUrl, thumbnailEmbed: document.thumbnailEmbed,
+      stats: { views: row.views, starts: row.starts, finishes: row.finishes, firstViewedAt: row.firstViewedAt === null ? null : new Date(row.firstViewedAt).toISOString(), lastViewedAt: row.lastViewedAt === null ? null : new Date(row.lastViewedAt).toISOString() } };
+  }
+  platformVideos(campaignId: string, { limit = 100, offset = 0, status, q }: { limit?: number; offset?: number; status?: string; q?: string } = {}) {
+    this.campaign(campaignId);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isSafeInteger(offset) || offset < 0 || (status !== undefined && !VIDEO_STATUSES.includes(status)) || (q !== undefined && typeof q !== 'string')) throw new HttpError(400, { errors: ['Invalid video filter or pagination'] });
+    const clauses = ['campaign_id=?']; const values: any[] = [campaignId];
+    if (status !== undefined) { clauses.push('status=?'); values.push(status); }
+    if (q) {
+      clauses.push(`(${['email', 'company_name', 'companyName', 'first_name', 'firstName', 'last_name', 'lastName', 'name'].map(key => `instr(platform_lower(json_extract(data,'$.variables.${key}')),?)>0`).join(' OR ')})`);
+      values.push(...Array(8).fill(q.toLowerCase()));
+    }
+    const where = clauses.join(' AND ');
+    const count = (this.db.prepare(`SELECT count(*) n FROM videos WHERE ${where}`).get(...values) as any).n;
+    const rows = this.db.prepare(`SELECT * FROM videos WHERE ${where} ORDER BY created_ms,id LIMIT ? OFFSET ?`).all(...values, limit, offset) as any[];
+    return { count, videos: rows.map(row => this.platformVideoRow(this.rowVideo(row)!)) };
+  }
+  platformVideo(campaignId: string, videoId: string) {
+    this.campaign(campaignId); const video = this.video(videoId);
+    if (video.campaignId !== campaignId) throw new HttpError(404, { message: 'Video not found' });
+    const events = (this.db.prepare('SELECT trigger,event_at FROM events WHERE video_id=? ORDER BY event_at DESC,rowid DESC LIMIT 50').all(video.id) as any[])
+      .map(row => ({ trigger: row.trigger, at: new Date(row.event_at).toISOString() }));
+    return { ...this.platformVideoRow(video), variables: clone(video.variables), events };
+  }
+  platformStats(campaignId: string, { from, to }: { from?: string; to?: string } = {}) {
+    this.campaign(campaignId);
+    const day = (value: string | undefined, fallback: number) => {
+      if (value === undefined) return fallback;
+      if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new HttpError(400, { errors: ['Statistics dates must use YYYY-MM-DD'] });
+      const timestamp = Date.parse(`${value}T00:00:00.000Z`);
+      if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString().slice(0, 10) !== value) throw new HttpError(400, { errors: ['Invalid statistics date'] });
+      return timestamp;
+    };
+    const end = day(to, Math.floor(this.now() / DAY_MS) * DAY_MS); const start = day(from, end - 29 * DAY_MS);
+    if (start > end || (end - start) / DAY_MS + 1 > 366) throw new HttpError(400, { errors: ['Statistics window must contain 1 to 366 UTC days'] });
+    const videos: any = this.db.prepare("SELECT count(*) total,coalesce(sum(status='rendered'),0) rendered FROM videos WHERE campaign_id=?").get(campaignId);
+    const rows = this.db.prepare(`SELECT e.trigger,strftime('%Y-%m-%d',e.event_at / 1000,'unixepoch') date,count(*) n
+      FROM events e JOIN videos v ON v.id=e.video_id WHERE v.campaign_id=? AND e.event_at>=? AND e.event_at<?
+      AND e.trigger IN ('VIDEO_VIEWED','VIDEO_STARTED','VIDEO_FINISHED') GROUP BY e.trigger,date ORDER BY date`).all(campaignId, start, end + DAY_MS) as any[];
+    const unique: any = this.db.prepare(`SELECT count(DISTINCT CASE WHEN e.trigger='VIDEO_VIEWED' THEN e.video_id END) viewed,
+      count(DISTINCT CASE WHEN e.trigger='VIDEO_STARTED' THEN e.video_id END) started,count(DISTINCT CASE WHEN e.trigger='VIDEO_FINISHED' THEN e.video_id END) finished
+      FROM events e JOIN videos v ON v.id=e.video_id WHERE v.campaign_id=? AND e.event_at>=? AND e.event_at<?`).get(campaignId, start, end + DAY_MS);
+    const events = { VIDEO_VIEWED: 0, VIDEO_STARTED: 0, VIDEO_FINISHED: 0 };
+    const daily = Array.from({ length: (end - start) / DAY_MS + 1 }, (_, index) => ({ date: new Date(start + index * DAY_MS).toISOString().slice(0, 10), views: 0, starts: 0, finishes: 0 }));
+    const days = new Map(daily.map(row => [row.date, row]));
+    for (const row of rows) { events[row.trigger as keyof typeof events] += row.n; const target = days.get(row.date)!; target[row.trigger === 'VIDEO_VIEWED' ? 'views' : row.trigger === 'VIDEO_STARTED' ? 'starts' : 'finishes'] += row.n; }
+    return { from: new Date(start).toISOString().slice(0, 10), to: new Date(end).toISOString().slice(0, 10), videos, events, uniqueVideos: unique, daily };
+  }
+  retryVideo(campaignId: string, videoId: string) {
+    this.campaign(campaignId);
+    return this.db.transaction(() => {
+      const row: any = this.db.prepare('SELECT * FROM videos WHERE id=? AND campaign_id=?').get(videoId, campaignId);
+      if (!row) throw new HttpError(404, { message: 'Video not found' });
+      const video = this.rowVideo(row)!;
+      if (row.lease_until > this.now()) throw new HttpError(409, { message: 'Video has an active lease' });
+      if (row.status !== 'queued') {
+        if (row.status !== 'failed' && !(row.status === 'created' && !video.queuedAt)) throw new HttpError(409, { message: 'Only failed or unqueued created videos can be retried' });
+        Object.assign(video, { status: 'queued', attempts: 0, queuedAt: new Date(this.now()).toISOString(), failureReason: null });
+        this.db.prepare("UPDATE videos SET status='queued',attempts=0,lease_until=NULL,lease_token=NULL,data=? WHERE id=?").run(JSON.stringify(video), video.id);
+      }
+      return { id: video.id, status: video.status, attempts: video.attempts, queuedAt: video.queuedAt ?? null };
+    })();
+  }
   listVideos(campaignId: string, limit = 100, offset = 0) {
     this.campaign(campaignId);
     if (!Number.isInteger(limit) || limit < 1 || limit > 1000 || !Number.isInteger(offset) || offset < 0) throw new HttpError(400, { errors: ['Invalid pagination'] });
     const counts: any = this.db.prepare("SELECT count(*) AS count, coalesce(sum(status='rendered'),0) AS renderedCount FROM videos WHERE campaign_id=?").get(campaignId);
-    const videos = (this.db.prepare('SELECT * FROM videos WHERE campaign_id=? ORDER BY created_ms,id LIMIT ? OFFSET ?').all(campaignId, limit, offset) as any[]).map(row => this.publicVideo(this.rowVideo(row)!));
+    const videos = (this.db.prepare('SELECT * FROM videos WHERE campaign_id=? ORDER BY created_ms,id LIMIT ? OFFSET ?').all(campaignId, limit, offset) as any[]).map(row => {
+      const video = this.rowVideo(row)!;
+      return this.publicVideo(video, video.status === 'rendered', true);
+    });
     return { ...counts, videos };
   }
   private variables(campaign: Campaign, row: Record<string, any>) {
@@ -165,7 +270,11 @@ export class Store {
     this.emit(video, 'VIDEO_CREATED');
     return video;
   }
-  importVideos(campaignId: string, body: any, _options?: { legacy?: boolean }) {
+  platformImport(campaignId: string, body: any) {
+    if (!object(body) || !Array.isArray(body.videos) || body.videos.length > 2000 || (body.dryRun !== undefined && typeof body.dryRun !== 'boolean')) throw new HttpError(400, { error: 'Invalid import request', variableIssues: null, duplicates: 0 });
+    return this.importVideos(campaignId, body, { dryRun: body.dryRun === true });
+  }
+  importVideos(campaignId: string, body: any, options?: { legacy?: boolean; dryRun?: boolean }) {
     const campaign = this.campaign(campaignId);
     if (!object(body) || !Array.isArray(body.videos) || body.videos.length > 10_000 || (body.importId != null && (typeof body.importId !== 'string' || !body.importId.trim())) || (body.duplicateIdentifierField != null && typeof body.duplicateIdentifierField !== 'string') || (body.titleTemplate != null && typeof body.titleTemplate !== 'string') || ['queueAllVideosForRender', 'renderTestVideo'].some(key => body[key] != null && typeof body[key] !== 'boolean')) {
       throw new HttpError(400, { error: 'Invalid import request', variableIssues: null, duplicates: 0 });
@@ -177,6 +286,7 @@ export class Store {
       const result = { importId, inserted: 0, upserted: 0, duplicates: 0, invalidRows: 0, variableIssues: null as any, testVideoQueued: false };
       const variableIssues: Record<string, any> = {};
       const field = body.duplicateIdentifierField ?? (campaign as any).duplicateIdentifierField ?? 'originalUid';
+      const accepted = new Set<string>();
       for (const [index, row] of body.videos.entries()) {
         const variables = object(row) ? this.variables(campaign, row) : {};
         const issues = object(row) ? this.issues(campaign, variables) : { videos: ['Row must be an object'] };
@@ -185,14 +295,17 @@ export class Store {
           for (const [key, errors] of Object.entries(issues)) (variableIssues[key] ??= { affectedRows: [] }).affectedRows.push({ index, value: String(variables[key] ?? ''), errors });
           continue;
         }
-        if (this.duplicate(campaignId, field, variables)) { result.duplicates++; continue; }
+        const value = variables[field];
+        const identifier = field && value != null && value !== '' && ['string', 'number', 'boolean'].includes(typeof value) ? String(value) : null;
+        if (this.duplicate(campaignId, field, variables) || (identifier !== null && accepted.has(identifier))) { result.duplicates++; continue; }
         const test = body.renderTestVideo === true && !result.testVideoQueued && !body.queueAllVideosForRender;
         const title = interpolate(body.titleTemplate ?? (typeof row.title === 'string' ? row.title : typeof row.titel === 'string' ? row.titel : null) ?? campaign.titleTemplate ?? campaign.landing.title ?? campaign.name, variables);
-        this.insert(campaign, row, variables, importId, title, body.queueAllVideosForRender === true || test, index);
+        if (!options?.dryRun) this.insert(campaign, row, variables, importId, title, body.queueAllVideosForRender === true || test, index);
+        if (identifier !== null) accepted.add(identifier);
         result.inserted++; result.testVideoQueued ||= test;
       }
       result.variableIssues = Object.keys(variableIssues).length ? variableIssues : null;
-      this.db.prepare('INSERT INTO imports(campaign_id,import_id,response) VALUES(?,?,?)').run(campaignId, importId, JSON.stringify(result));
+      if (!options?.dryRun) this.db.prepare('INSERT INTO imports(campaign_id,import_id,response) VALUES(?,?,?)').run(campaignId, importId, JSON.stringify(result));
       return result;
     })();
   }
@@ -220,6 +333,30 @@ export class Store {
     return rows.map(row => ({ id: row.id, trigger: row.trigger, webhookUrl: row.target_url, userId: 'ac-video', createdAt: row.created_at, campaignId: row.campaign_id,
       ...(row.campaign_id ? { campaign: { _id: row.campaign_id, name: this.campaign(row.campaign_id).name } } : {}) }));
   }
+  platformWebhooks() {
+    const rows = this.db.prepare(`SELECT w.*,c.data campaign_data,
+      (SELECT count(*) FROM outbox o WHERE o.webhook_id=w.id AND o.state IN ('pending','sending')) pending,
+      (SELECT count(*) FROM outbox o WHERE o.webhook_id=w.id AND o.state='delivered') delivered,
+      (SELECT count(*) FROM outbox o WHERE o.webhook_id=w.id AND o.state='dead') dead
+      FROM webhooks w LEFT JOIN campaigns c ON c.id=w.campaign_id ORDER BY w.created_at,w.id`).all() as any[];
+    return rows.map(row => {
+      const url = new URL(row.target_url);
+      return { id: row.id, trigger: row.trigger, campaignId: row.campaign_id, campaignName: row.campaign_data ? JSON.parse(row.campaign_data).name : null,
+        target: `${url.origin}${url.pathname}${url.search ? '?***' : ''}`, createdAt: row.created_at,
+        delivery: { pending: row.pending, delivered: row.delivered, dead: row.dead, lastErrorAt: row.last_error_at === null ? null : new Date(row.last_error_at).toISOString(), lastErrorCode: row.last_error_code === 'delivery_failed' ? 'delivery_failed' : null } };
+    });
+  }
+  platformWebhookPut(body: any) {
+    if (!object(body)) this.validateHook(body);
+    const input = { trigger: body.trigger, webhookUrl: body.webhookUrl, campaignId: body.campaignId };
+    const hook = this.webhookPut(input);
+    return this.platformWebhooks().find(row => row.id === hook.id)!;
+  }
+  platformWebhookDelete(id: string) {
+    if (typeof id !== 'string' || !id) throw new HttpError(400, { errors: ['Webhook id is required'] });
+    if (!this.db.prepare('DELETE FROM webhooks WHERE id=?').run(id).changes) throw new HttpError(404, { message: 'Webhook not found' });
+    return { success: true };
+  }
   private validateHook(body: any) {
     const errors: any[] = [];
     if (!object(body) || !safeHttpUrl(body.webhookUrl)) errors.push({ validation: 'url', code: 'invalid_string', message: 'Invalid url', path: 'webhookUrl' });
@@ -244,12 +381,14 @@ export class Store {
     if (!result.changes) throw new HttpError(404, { message: 'Webhook not found' });
     return { success: true };
   }
-  private publicVideo(video: StoredVideo, includeMedia = false) {
+  private publicVideo(video: StoredVideo, includeMedia = false, includePng = false) {
     const campaign = this.campaign(video.campaignId); const ready = video.status === 'rendered' && Boolean(video.playbackId);
     const base = videoBaseUrl(campaign, this.publicBaseUrl);
     const videoUrl = ready ? `${base}/video/${video.shortId}` : null;
     const thumbnailUrl = ready ? `${base}/thumbnail/${video.shortId}.gif` : null;
     const thumbnailStorageUrl = ready ? `https://image.mux.com/${video.playbackId}/animated.gif?start=0&end=4&width=600&fps=12` : null;
+    const thumbnailUrlPNG = ready ? `${base}/thumbnail/${video.shortId}.png` : null;
+    const thumbnailStorageUrlPNG = ready ? `https://image.mux.com/${video.playbackId}/thumbnail.png?time=0&width=600` : null;
     const embed = (url: string | null) => videoUrl && url ? `<div><a target="_blank" href="${escapeHtml(videoUrl)}"><img style="margin:0px;box-sizing:border-box;padding:0px;width:100%;max-width:300px;height:auto" src="${escapeHtml(url)}" alt="${escapeHtml(video.title)}"></a><br /></div>` : null;
     const renderingStatus = ({ created: 'CREATED', queued: 'QUEUED', rendering: 'RENDERING', rendered: 'RENDERED', failed: 'FAILED' } as any)[video.status];
     return { _id: video.id, shortId: video.shortId, title: video.title, campaignId: video.campaignId, campaignName: campaign.name,
@@ -260,7 +399,8 @@ export class Store {
       ...(Object.keys(video.variables).length ? { variables: clone(video.variables) } : {}), _backupVariables: clone(video.variables), originalRow: clone(video.originalRow), overrideRow: {}, renderingStatus,
       storagePaths: ready ? { video: `${video.id}.mp4`, video_mp4: `${video.id}.mp4`, thumbnail: `${video.id}.gif`, thumbnail_png: `${video.id}.jpg` } : {},
       ...(includeMedia ? { videoUrl, videoFileUrl: ready ? `https://stream.mux.com/${video.playbackId}.m3u8` : null,
-        thumbnailUrl, thumbnailStorageUrl, thumbnailEmbed: embed(thumbnailUrl), thumbnailStorageEmbed: embed(thumbnailStorageUrl) } : {}) };
+        thumbnailUrl, thumbnailStorageUrl, thumbnailEmbed: embed(thumbnailUrl), thumbnailStorageEmbed: embed(thumbnailStorageUrl),
+        ...(includePng ? { thumbnailUrlPNG, thumbnailStorageUrlPNG, thumbnailEmbedPNG: embed(thumbnailUrlPNG), thumbnailStorageEmbedPNG: embed(thumbnailStorageUrlPNG) } : {}) } : {}) };
   }
   payload(video: StoredVideo, event: Trigger, at = new Date(this.now()).toISOString()) {
     if (!TRIGGERS.includes(event)) throw new HttpError(400, { errors: ['Unknown trigger'] });
@@ -331,7 +471,7 @@ export class Store {
     return this.db.transaction(() => {
       const video = this.getVideo(shortId);
       if (!video || video.status !== 'rendered') return { accepted: false };
-      if (event !== 'VIDEO_FINISHED' && this.db.prepare('SELECT 1 FROM events WHERE video_id=? AND trigger=? AND session=? AND event_at>? LIMIT 1').get(video.id, event, session, this.now() - LEASE_MS)) return { accepted: false };
+      if (this.db.prepare('SELECT 1 FROM events WHERE video_id=? AND trigger=? AND session=? AND event_at>? LIMIT 1').get(video.id, event, session, this.now() - LEASE_MS)) return { accepted: false };
       this.emit(video, event, session);
       const first = event.replace('VIDEO_', 'VIDEO_FIRST_') as Trigger;
       if (!this.db.prepare('SELECT 1 FROM events WHERE video_id=? AND trigger=? LIMIT 1').get(video.id, first)) this.emit(video, first, session);
@@ -358,9 +498,10 @@ export class Store {
   outboxSuccess(id: string) { this.db.prepare("UPDATE outbox SET state='delivered',locked_until=NULL,last_error=NULL WHERE id=?").run(id); }
   outboxFailure(id: string, _error?: string) {
     this.db.transaction(() => {
-      const row: any = this.db.prepare('SELECT attempts FROM outbox WHERE id=?').get(id); if (!row) return;
+      const row: any = this.db.prepare('SELECT attempts,webhook_id FROM outbox WHERE id=?').get(id); if (!row) return;
       const delay = RETRIES[row.attempts];
       this.db.prepare('UPDATE outbox SET attempts=attempts+1,state=?,next_at=?,locked_until=NULL,last_error=? WHERE id=?').run(delay === undefined ? 'dead' : 'pending', this.now() + (delay ?? 0), 'delivery_failed', id);
+      this.db.prepare("UPDATE webhooks SET last_error_at=?,last_error_code='delivery_failed' WHERE id=?").run(this.now(), row.webhook_id);
     })();
   }
 }

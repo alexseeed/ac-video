@@ -8,7 +8,7 @@ import { campaignFixture, testDir } from './helpers.js';
 const apiKey = 'offline-fixture-api'; const workerToken = 'offline-fixture-worker';
 async function setup(t: any) {
   let time = Date.now();
-  const options = { dataDir: testDir('http'), publicBaseUrl: 'http://localhost', apiKeys: [apiKey], workerToken, internalViewToken: 'offline-internal', now: () => time, dispatch: false };
+  const options = { dataDir: testDir('http'), publicBaseUrl: 'http://localhost', apiKeys: [apiKey], workerToken, internalViewToken: 'offline-internal', previewSecret: 'offline-preview-secret', now: () => time, dispatch: false };
   const app = createApp(options); app.store.campaignPut(campaignFixture(), 12);
   await new Promise<void>(done => app.server.listen(0, '127.0.0.1', done));
   const address = app.server.address() as any;

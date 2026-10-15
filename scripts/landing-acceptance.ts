@@ -11,7 +11,7 @@ import { campaignFixture } from '../test/helpers.js';
 const outputDir = path.join(DEFAULT_DATA_DIR, 'landing-phase2');
 await mkdir(path.join(outputDir, 'tmp'), { recursive: true });
 process.env.TMPDIR = path.join(outputDir, 'tmp');
-const options = { dataDir: path.join(outputDir, 'db-' + Date.now()), publicBaseUrl: 'http://127.0.0.1', apiKeys: ['offline-api'], workerToken: 'offline-worker', internalViewToken: 'offline-internal', dispatch: false };
+const options = { dataDir: path.join(outputDir, 'db-' + Date.now()), publicBaseUrl: 'http://127.0.0.1', apiKeys: ['offline-api'], workerToken: 'offline-worker', internalViewToken: 'offline-internal', previewSecret: 'offline-preview', dispatch: false };
 const app = createApp(options);
 await new Promise<void>(done => app.server.listen(0, '127.0.0.1', done));
 options.publicBaseUrl += ':' + (app.server.address() as any).port;

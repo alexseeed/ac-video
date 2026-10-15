@@ -48,7 +48,7 @@ async function main(): Promise<void> {
   const token = () => randomBytes(24).toString('hex');
   const apiKey = token(), workerToken = token(), internalToken = token();
   const env = { ...process.env, HOST: '127.0.0.1', PORT: String(port), PUBLIC_BASE_URL: serverUrl, SERVER_URL: serverUrl,
-    DATA_DIR: serverData, CAMPAIGNS_DIR: localCampaigns, API_KEYS: apiKey, WORKER_TOKEN: workerToken, INTERNAL_VIEW_TOKEN: internalToken };
+    DATA_DIR: serverData, CAMPAIGNS_DIR: localCampaigns, API_KEYS: apiKey, WORKER_TOKEN: workerToken, INTERNAL_VIEW_TOKEN: internalToken, PREVIEW_SECRET: token() };
   const log = await open(path.join(runDir, 'e2e.log'), 'a', 0o600);
   const server = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], { env, detached: true, stdio: ['ignore', log.fd, log.fd] });
   let serverError: Error | undefined;

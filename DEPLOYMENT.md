@@ -6,7 +6,7 @@ Diese Anleitung ist für den späteren Controllerlauf. In Phase 2 wurden weder D
 
 1. Den geplanten Host `video.agentur-consulting.de` auf die VPS-IP zeigen lassen (A; AAAA nur bei tatsächlich funktionierendem IPv6). Traefik muss Port 80/443 bedienen; das externe Docker-Netz `root_default` und der vorhandene Resolver `mytlschallenge` müssen bestehen.
 2. Nur App-Dateien nach `/opt/ac-video` übertragen. Das bestehende Datenverzeichnis niemals durch Quellcode-Synchronisation überschreiben oder mit `rsync --delete` behandeln. `/opt/ac-video/data` vor dem ersten Start anlegen und dem Image-Benutzer UID/GID 1000 übergeben. Bestehende Dateien/Rechte vorher prüfen; keine pauschale rekursive Änderung an fremden Daten.
-3. `.env.example` nach `.env` kopieren, `chmod 600 .env` setzen und alle `REPLACE_...`-Werte durch vom Controller bereitgestellte eigene Werte ersetzen. `WORKER_TOKEN` ist auf Server und Air identisch. `API_KEYS` erlaubt eine Kommaliste. Der Server lädt keine Env-Datei selbst; Compose übergibt `.env`. Keine Mux-Tokens auf dem Server hinterlegen.
+3. `.env.example` nach `.env` kopieren, `chmod 600 .env` setzen und alle `REPLACE_...`-Werte durch vom Controller bereitgestellte eigene Werte ersetzen. `WORKER_TOKEN` ist auf Server und Air identisch. `API_KEYS` erlaubt eine Kommaliste. Ab Phase 3 ist zusätzlich ein eigenes zufälliges `PREVIEW_SECRET` Pflicht; nicht mit API-/Worker-/Betriebstoken teilen und nur im ac-video-Server hinterlegen. Rotation widerruft alle noch gültigen Vorschau-Tickets. Der Server lädt keine Env-Datei selbst; Compose übergibt `.env`. Keine Mux-Tokens auf dem Server hinterlegen.
 4. Beim Controllerlauf in `/opt/ac-video` ausführen:
 
 ```sh
@@ -20,6 +20,16 @@ curl --fail --silent --show-error https://video.agentur-consulting.de/healthz
 `/healthz` prüft SQLite und antwortet mit HTTP 200 und `{"status":"ok"}`; der Docker-Healthcheck verwendet denselben Pfad intern. Es wird kein Serverport nach außen veröffentlicht; nur Traefik erreicht Port 3000. Das Laufzeitimage startet als `node` (1000), nutzt ein schreibgeschütztes Root-Dateisystem und bindet `/opt/ac-video/data` schreibbar unter demselben Pfad ein. `DATA_ROOT_DIR` setzt die erlaubte Datengrenze für den Container; auf dem Air bleibt standardmäßig der externe Phase-1/2-Datenroot aktiv. Der Mount muss vor Start vorhanden sein.
 
 Das Build-Image kompiliert nur den Server-Abhängigkeitsgraph und übernimmt die Bot-UA-Datei. Dev-Abhängigkeiten und Playwright werden vor der Laufzeitstufe entfernt. Compiler und ffmpeg werden nicht ins Laufzeitimage kopiert. Docker-Build und Laufzeit/TLS sind hier noch ungeprüft.
+
+## Phase 3: Plattform-App „Videos“
+
+Die neuen, ausschließlich serviceauthentifizierten Endpunkte liegen unter `/api/platform/v1`; der vollständige Feldvertrag, Import-/Retrygrenzen und Statistiksemantik stehen im [README](README.md#plattformvertrag-apiplatformv1). `/api/public/v1` bleibt Pitchlane-kompatibel, einschließlich der für den Agency-Export wiederhergestellten Medienfelder gerenderter Listenzeilen. DFY-Connect/-Import und produktive Agency-/n8n-Routen werden in dieser Phase nicht umgestellt.
+
+Im später autorisierten Plattformbetrieb `AC_VIDEO_API_ORIGIN=http://ac-video:3000` und `AC_VIDEO_API_KEY` auf einen Wert aus ac-video-`API_KEYS` setzen. Beide Container müssen am vorhandenen externen Docker-Netz `root_default` hängen; ac-video ist dort bereits in Compose konfiguriert. Keine gemeinsame SQLite-Datei mounten. Der Plattformclient muss auf diesen festen Origin beschränkt bleiben, nur `X-Api-Key` verwenden, Redirects ablehnen, 10 s Timeout und höchstens 2 MiB JSON verarbeiten. `PREVIEW_SECRET` und `INTERNAL_VIEW_TOKEN` gehören weder in die Plattform noch in Browsercode. Die Plattform prüft Session, Toolrechte und aktuelle Kundenzuordnung vor jedem Zugriff; der Servicekey selbst enthält keine Nutzerscopes.
+
+Vor einem Phase-3-Release Onlinebackup und Integritätsprüfung wie unten. Beim Start ergänzt der Server die Webhooktabelle um nullable `last_error_at`/`last_error_code` und übernimmt erhaltene Zustellfehler; vorhandene Events und Videos bleiben erhalten. Ein reiner Coderevert auf Phase 2b kann diese zusätzlichen Spalten ignorieren. Weiterhin die dokumentierten Rollbackprüfungen durchführen.
+
+Nach einem später autorisierten Deploy zusätzlich zum echten Player-Smoke: Health prüfen; aus dem Plattformcontainer mit serverseitigem Key Kampagnen, eine Videoliste und Stats (inklusive UTC-Tage `YYYY-MM-DD`, Standard 30, maximal 366) laden; fehlenden Header sowie Query-Key ablehnen lassen. Vorschau-Ticket ausstellen und für genau das Video im neuen Tab öffnen: Hinweis „Vorschau · Tracking deaktiviert“, kein gesetztes Cookie und keine zusätzlichen Events. Falsches Video und abgelaufenes Ticket müssen 403 liefern. Einen synthetischen Dry-Run auf unveränderte Video-/Import-/Eventzahlen prüfen. Retry/Import/Webhook-Schreibsmokes ausschließlich an gesonderten Testdaten nach eigener Betriebsfreigabe durchführen.
 
 ## Pflicht nach jedem Deploy: echte Player-Wiedergabe
 

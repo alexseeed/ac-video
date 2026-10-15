@@ -4,11 +4,12 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Store, HttpError, maskUrl } from './store.js';
 export { maskUrl };
-import { ensureDataDirectory, randomId, safeHttpUrl, validateCampaign } from './model.js';
+import { ensureDataDirectory, randomId, safeHttpUrl, validateCampaign, videoBaseUrl } from './model.js';
 import { cookies, isBot, landingPage, secureEqual, sign, statusPage } from './landing.js';
+import { issuePreviewTicket, validPreviewTicket } from './preview.js';
 
 export interface AppOptions {
-  dataDir?: string; publicBaseUrl: string; apiKeys: string[]; workerToken: string; internalViewToken: string;
+  dataDir?: string; publicBaseUrl: string; apiKeys: string[]; workerToken: string; internalViewToken: string; previewSecret: string;
   now?: () => number; dispatch?: boolean;
 }
 async function body(req: IncomingMessage): Promise<any> {
@@ -24,9 +25,11 @@ async function body(req: IncomingMessage): Promise<any> {
     return data;
   } catch { throw new HttpError(400, { error: 'invalid_json' }); }
 }
-function json(res: ServerResponse, value: unknown, status = 200) {
+function json(res: ServerResponse, value: unknown, status = 200, maxBytes = /^\/api\/platform\/v1(?:[/?]|$)/.test(res.req.url ?? '') ? 2 * 1024 * 1024 : Infinity) {
+  let serialized = status === 204 ? undefined : JSON.stringify(value);
+  if (Buffer.byteLength(serialized ?? '') > maxBytes) { status = 413; serialized = JSON.stringify({ error: 'response_too_large' }); }
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(status === 204 ? undefined : JSON.stringify(value));
+  res.end(serialized);
 }
 export async function dispatchOutbox(store: Store): Promise<void> {
   const rows = store.dueOutbox(20);
@@ -42,6 +45,7 @@ export async function dispatchOutbox(store: Store): Promise<void> {
 }
 export function createApp(options: AppOptions) {
   if (!safeHttpUrl(options.publicBaseUrl)) throw Error('PUBLIC_BASE_URL must be an HTTP(S) URL without credentials');
+  if (!options.previewSecret?.trim()) throw Error('PREVIEW_SECRET is required');
   const dataDir = ensureDataDirectory(options.dataDir);
   const store = new Store({ dataDir, publicBaseUrl: options.publicBaseUrl, now: options.now });
   store.cleanup();
@@ -76,6 +80,51 @@ export function createApp(options: AppOptions) {
         if (!options.workerToken || !secureEqual(token, options.workerToken)) throw new HttpError(401, { error: 'unauthorized' });
       };
       const hostMatches = (campaign: any) => (req.headers.host ?? '').toLowerCase() === (campaign.domain || new URL(options.publicBaseUrl).host).toLowerCase();
+      if (path === '/api/platform/v1' || path.startsWith('/api/platform/v1/')) {
+        const key = req.headers['x-api-key'];
+        if (typeof key !== 'string' || !options.apiKeys.filter(Boolean).some(k => secureEqual(k, key))) throw new HttpError(401, { error: 'unauthorized' });
+        const route = path.slice('/api/platform/v1'.length);
+        const respond = (value: unknown, status = 200) => json(res, value, status, 2 * 1024 * 1024);
+        if (route === '/campaigns' && method === 'GET') return respond(store.platformCampaigns());
+        if (route === '/webhooks') {
+          if (method === 'GET') return respond(store.platformWebhooks());
+          if (method === 'POST') {
+            const input = await body(req); delete input.id;
+            return respond(store.platformWebhookPut(input));
+          }
+          if (method === 'DELETE') {
+            const id = url.searchParams.get('id');
+            if (!id) throw new HttpError(400, { error: 'id_required' });
+            return respond(store.platformWebhookDelete(id), 204);
+          }
+        }
+        const match = route.match(/^\/campaigns\/([A-Za-z0-9_-]+)(?:\/(videos|stats|import)(?:\/([A-Za-z0-9_-]+)(?:\/(preview-ticket|retry))?)?)?$/);
+        if (match) {
+          const [, campaignId, action, videoId, operation] = match;
+          if (!action && method === 'GET') return respond(store.platformCampaign(campaignId));
+          if (action === 'videos') {
+            if (!videoId && method === 'GET') return respond(store.platformVideos(campaignId, {
+              limit: Number(url.searchParams.get('limit') ?? 100), offset: Number(url.searchParams.get('offset') ?? 0),
+              status: url.searchParams.get('status') ?? undefined, q: url.searchParams.get('q') ?? undefined,
+            }));
+            if (videoId && !operation && method === 'GET') return respond(store.platformVideo(campaignId, videoId));
+            if (videoId && method === 'POST') {
+              if (operation === 'retry') return respond(store.retryVideo(campaignId, videoId));
+              if (operation === 'preview-ticket') {
+                store.platformVideo(campaignId, videoId);
+                const video = store.video(videoId);
+                const { ticket, expiresAt } = issuePreviewTicket(video.id, options.previewSecret, now());
+                return respond({ url: `${videoBaseUrl(store.campaign(campaignId), options.publicBaseUrl)}/video/${video.shortId}?preview=${encodeURIComponent(ticket)}`, expiresAt });
+              }
+            }
+          }
+          if (!videoId && action === 'stats' && method === 'GET') return respond(store.platformStats(campaignId, {
+            from: url.searchParams.get('from') ?? undefined, to: url.searchParams.get('to') ?? undefined,
+          }));
+          if (!videoId && action === 'import' && method === 'POST') return respond(store.platformImport(campaignId, await body(req)));
+        }
+        throw new HttpError(404, { error: 'not_found' });
+      }
       if (path.startsWith('/api/public/v1')) {
         const key = String(req.headers['x-api-key'] ?? url.searchParams.get('apiKey') ?? '');
         if (!options.apiKeys.filter(Boolean).some(k => secureEqual(k, key))) throw new HttpError(401, { error: 'unauthorized' });
@@ -122,7 +171,7 @@ export function createApp(options: AppOptions) {
         return json(res, job[2] === 'complete' ? store.complete(job[1], input) : store.fail(job[1], input.reason, input.leaseToken));
       }
       const pageMatch = path.match(/^\/video\/([A-Za-z0-9]{12})$/);
-      const thumbnailMatch = path.match(/^\/thumbnail\/([A-Za-z0-9]{12})\.(gif|jpg)$/);
+      const thumbnailMatch = path.match(/^\/thumbnail\/([A-Za-z0-9]{12})\.(gif|jpg|png)$/);
       if ((pageMatch || thumbnailMatch) && method === 'GET') {
         const shortId = (pageMatch || thumbnailMatch)![1];
         const video = store.getVideo(shortId);
@@ -132,25 +181,30 @@ export function createApp(options: AppOptions) {
         const campaign = store.campaign(video.campaignId);
         if (thumbnailMatch) {
           if (!video.playbackId) throw new HttpError(404, { error: 'video_not_ready' });
-          const image = thumbnailMatch[2] === 'gif' ? 'animated.gif?start=0&end=4&width=600&fps=12' : 'thumbnail.jpg?time=0&width=600';
+          const image = thumbnailMatch[2] === 'gif' ? 'animated.gif?start=0&end=4&width=600&fps=12' : `thumbnail.${thumbnailMatch[2]}?time=0&width=600`;
           res.writeHead(302, { Location: `https://image.mux.com/${encodeURIComponent(video.playbackId)}/${image}`, 'Cache-Control': 'public, max-age=31536000, immutable' }); return res.end();
         }
-        if (options.internalViewToken && url.searchParams.has('internal') && secureEqual(url.searchParams.get('internal')!, options.internalViewToken)) {
+        const preview = url.searchParams.has('preview');
+        if (preview && !validPreviewTicket(url.searchParams.get('preview')!, video.id, options.previewSecret, now())) {
+          res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          return res.end(statusPage('Vorschau ungültig oder abgelaufen'));
+        }
+        if (!preview && options.internalViewToken && url.searchParams.has('internal') && secureEqual(url.searchParams.get('internal')!, options.internalViewToken)) {
           res.writeHead(302, { Location: `/video/${shortId}`, 'Set-Cookie': `ac_internal=${internalValue}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000${new URL(options.publicBaseUrl).protocol === 'https:' ? '; Secure' : ''}`, 'Cache-Control': 'no-store' }); return res.end();
         }
-        if (!video.playbackId) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(statusPage(video.status === 'failed' ? 'Video konnte noch nicht erstellt werden' : 'Video wird erstellt')); }
+        if (!video.playbackId) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(statusPage(preview ? 'Vorschau · Tracking deaktiviert' : video.status === 'failed' ? 'Video konnte noch nicht erstellt werden' : 'Video wird erstellt')); }
         let session = jar.ac_session || '';
         const [id, signature] = session.split('.');
-        if (!id || !/^[A-Za-z0-9_-]{21}$/.test(id) || !signature || !secureEqual(signature, sign(id, beaconSecret))) {
+        if (!preview && !internal && (!id || !/^[A-Za-z0-9_-]{21}$/.test(id) || !signature || !secureEqual(signature, sign(id, beaconSecret)))) {
           const fresh = randomId(); session = `${fresh}.${sign(fresh, beaconSecret)}`;
           res.setHeader('Set-Cookie', `ac_session=${session}; HttpOnly; SameSite=Lax; Path=/; Max-Age=1800${new URL(options.publicBaseUrl).protocol === 'https:' ? '; Secure' : ''}`);
         }
         const expires = String(now() + 30 * 60_000);
-        const token = `${expires}.${sign(`${shortId}:${session}:${expires}`, beaconSecret)}`;
+        const token = preview || internal ? '' : `${expires}.${sign(`${shortId}:${session}:${expires}`, beaconSecret)}`;
         const nonce = randomBytes(18).toString('base64');
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
           'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; img-src https: data:; media-src https://stream.mux.com https://image.mux.com blob:; connect-src 'self' https://*.mux.com https://*.litix.io; frame-src https://calendly.com https://*.calendly.com; font-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` });
-        return res.end(landingPage(campaign, video, token, internal).replaceAll('BEACON_NONCE', nonce));
+        return res.end(landingPage(campaign, video, token, internal, preview).replaceAll('BEACON_NONCE', nonce));
       }
       if (path === '/e' && method === 'POST') {
         if (internal || isBot(req.headers['user-agent'] ?? '')) return json(res, { accepted: false }, 202);
@@ -177,9 +231,9 @@ export function createApp(options: AppOptions) {
   return { server, store, close: async () => { clearInterval(cleanupTimer); if (timer) clearInterval(timer); await new Promise<void>((done, reject) => server.close(e => e ? reject(e) : done())); store.db.close(); } };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const { DATA_DIR, PUBLIC_BASE_URL, API_KEYS, WORKER_TOKEN, INTERNAL_VIEW_TOKEN } = process.env;
-  if (!PUBLIC_BASE_URL || !API_KEYS || !WORKER_TOKEN || !INTERNAL_VIEW_TOKEN) throw Error('PUBLIC_BASE_URL, API_KEYS, WORKER_TOKEN and INTERNAL_VIEW_TOKEN are required');
-  const app = createApp({ dataDir: DATA_DIR, publicBaseUrl: PUBLIC_BASE_URL, apiKeys: API_KEYS.split(',').map(k => k.trim()), workerToken: WORKER_TOKEN, internalViewToken: INTERNAL_VIEW_TOKEN });
+  const { DATA_DIR, PUBLIC_BASE_URL, API_KEYS, WORKER_TOKEN, INTERNAL_VIEW_TOKEN, PREVIEW_SECRET } = process.env;
+  if (!PUBLIC_BASE_URL || !API_KEYS || !WORKER_TOKEN || !INTERNAL_VIEW_TOKEN || !PREVIEW_SECRET) throw Error('PUBLIC_BASE_URL, API_KEYS, WORKER_TOKEN, INTERNAL_VIEW_TOKEN and PREVIEW_SECRET are required');
+  const app = createApp({ dataDir: DATA_DIR, publicBaseUrl: PUBLIC_BASE_URL, apiKeys: API_KEYS.split(',').map(k => k.trim()), workerToken: WORKER_TOKEN, internalViewToken: INTERNAL_VIEW_TOKEN, previewSecret: PREVIEW_SECRET });
   app.server.listen(Number(process.env.PORT ?? 3000), process.env.HOST ?? '127.0.0.1', () => console.log('ac-video server listening'));
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { void app.close().then(() => process.exit(0)); });
 }

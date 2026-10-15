@@ -236,7 +236,7 @@ test('real server claimed campaign metadata remains compatible with local assets
   const campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
   await writeFile(path.join(campaignDir, 'campaign.json'), JSON.stringify(campaign));
   await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'h264_videotoolbox', '-c:a', 'aac', path.join(campaignDir, 'base.mp4')]);
-  const app = createApp({ dataDir: path.join(dataDir, 'server'), publicBaseUrl: 'http://127.0.0.1', apiKeys: ['fake'], workerToken: 'fake-worker', internalViewToken: 'fake-internal', dispatch: false });
+  const app = createApp({ dataDir: path.join(dataDir, 'server'), publicBaseUrl: 'http://127.0.0.1', apiKeys: ['fake'], workerToken: 'fake-worker', internalViewToken: 'fake-internal', previewSecret: 'fake-preview', dispatch: false });
   app.store.campaignPut(campaign, 1);
   const video = app.store.upsertVideo(campaign.id, { variables: { website_0: 'http://example.invalid' } });
   await new Promise<void>(resolve => app.server.listen(0, '127.0.0.1', resolve));

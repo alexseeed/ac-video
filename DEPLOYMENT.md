@@ -136,3 +136,23 @@ node --import tsx scripts/migrate-webhooks.ts /pfad/im/datenroot/webhooks.json -
 ```
 
 Der Standardlauf ist ein Dry-Run mit authentifiziertem GET zur Bestandsprüfung. `--apply` legt globale Hooks unter `/webhooks`, gebundene unter `/campaigns/:id/webhooks` an. Kampagnen vorher pushen. Teilfehler sind durch erneuten Lauf fortsetzbar; das Skript entfernt oder verändert keine bestehenden Hooks. Neue produktive Ziele dürfen erst nach gesonderter Controllerfreigabe aktiviert werden, weil anschließend echte Events zugestellt würden. Im Rahmen dieser Umsetzung wurden ausschließlich lokale Fake-API-Tests verwendet.
+
+## VPS: Wächter für den Worker
+
+`deploy/ac-video-waechter.py` (nur Python-Standardbibliothek) läuft auf dem VPS, weil ein Wächter auf dem Air mit dem Air ausfiele. Er liest den ersten Wert von `API_KEYS` aus `/opt/ac-video/.env`, fragt `GET /api/platform/v1/ops` ab und meldet per `/usr/local/sbin/ops-alert`. Der Schlüssel erscheint nie in Ausgabe oder Logs. Einrichtung im autorisierten Controllerlauf:
+
+```sh
+install -m 755 deploy/ac-video-waechter.py /usr/local/sbin/ops-ac-video-waechter
+install -m 644 deploy/ac-video-waechter.service deploy/ac-video-waechter.timer deploy/ac-video-waechter-alarm.service /etc/systemd/system/
+mkdir -p /var/lib/ac-video-waechter
+systemctl daemon-reload
+systemctl enable --now ac-video-waechter.timer
+```
+
+Der Timer läuft alle 5 Minuten. Die drei Meldungen und ihre Bedeutung:
+
+- `ac-video steht: <n> Videos warten, seit <m> Minuten keine Bewegung. Bitte den Worker auf dem Air prüfen.` — Es warten Videos, aber seit mindestens 15 Minuten gab es weder Claim noch Abschluss (`AC_VIDEO_WAECHTER_MINUTEN` überschreibt die Schwelle). Den Worker auf dem Air prüfen und neu starten.
+- `ac-video antwortet nicht. Videos können gerade nicht erstellt werden. Bitte den Server prüfen.` — Zwei Abrufe in Folge scheiterten oder lieferten kein gültiges JSON; ein einzelner Fehlschlag (z. B. kurzer Deploy) meldet nichts. Den Server und Deploy-Status prüfen.
+- `ac-video läuft wieder.` — Einmalige Entwarnung, sobald nach einer Meldung wieder Bewegung stattfindet oder der Server wieder antwortet.
+
+Solange ein Zustand anhält, wiederholt sich die Meldung nach 60 Minuten. Wartet nichts, meldet der Wächter nie, egal wie alt die Zeitstempel sind. Schlägt ein Lauf selbst fehl (z. B. fehlende `.env` oder fehlgeschlagener Versand), meldet `ac-video-waechter-alarm.service` per `OnFailure`, dass der Wächter gerade nicht läuft. Pfade und Basis-URL sind per `AC_VIDEO_ENV_FILE`, `AC_VIDEO_URL`, `AC_VIDEO_WAECHTER_STATE` und `OPS_ALERT_BIN` überschreibbar.

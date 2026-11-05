@@ -1,0 +1,6 @@
+[Unit]
+Description=ac-video watchdog failure alarm
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ops-alert "Der ac-video-Wächter läuft gerade nicht. Bitte Claude drauf schauen lassen."

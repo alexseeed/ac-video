@@ -1,0 +1,9 @@
+[Unit]
+Description=ac-video worker watchdog
+Wants=network-online.target
+After=network-online.target
+OnFailure=ac-video-waechter-alarm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ops-ac-video-waechter

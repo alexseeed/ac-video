@@ -4,7 +4,7 @@ import path from 'node:path';
 
 export interface Campaign {
   id: string; name: string; domain?: string | null; baseVideo: string;
-  output: { width: number; height: number; fps: number };
+  output: { width: number; height: number; fps: number; videoBitrateKbps?: number };
   bubble: { corner: 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right'; diameterPct: number; marginPct: number; shadowBlurPx?: number; shadowOpacity?: number };
   // Movements use page-local seconds and signed pixels; an empty list keeps the page static.
   pages: ({ start: number; end: number; scroll?: [number, number, number][] } & (
@@ -65,6 +65,7 @@ export function validateCampaign(value: unknown, durationSec: number): asserts v
   require(!c.domain || (typeof c.domain === 'string' && /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(c.domain) && !c.domain.includes('..')), 'invalid domain');
   require(c.output && [c.output.width, c.output.height].every(n => Number.isInteger(n) && n >= 2 && n <= 4096 && n % 2 === 0), 'even output dimensions required');
   require(Number.isInteger(c.output.fps) && c.output.fps > 0 && c.output.fps <= 60, 'invalid fps');
+  require(c.output.videoBitrateKbps === undefined || (Number.isInteger(c.output.videoBitrateKbps) && c.output.videoBitrateKbps >= 500 && c.output.videoBitrateKbps <= 8000), 'invalid video bitrate');
   require(c.bubble && ['bottom-left', 'bottom-right', 'top-left', 'top-right'].includes(c.bubble.corner), 'invalid bubble corner');
   require(Number.isFinite(c.bubble.diameterPct) && c.bubble.diameterPct > 0 && c.bubble.diameterPct <= 80 && Number.isFinite(c.bubble.marginPct) && c.bubble.marginPct >= 0 && c.bubble.marginPct <= 20 && c.bubble.diameterPct + 2 * c.bubble.marginPct <= 100, 'invalid bubble dimensions');
   require(c.bubble.shadowBlurPx === undefined || (Number.isFinite(c.bubble.shadowBlurPx) && c.bubble.shadowBlurPx >= 0 && c.bubble.shadowBlurPx <= 30), 'invalid bubble shadow blur');

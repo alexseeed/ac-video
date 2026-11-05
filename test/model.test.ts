@@ -21,6 +21,14 @@ test('campaign schema matches research fixture exactly; invalid timeline, asset,
     (v: any) => v.landing.creatorName = 42, (v: any) => v.bubble.shadowOpacity = 2,
   ]) { const bad = structuredClone(c); mutate(bad); assert.throws(() => validateCampaign(bad, 12)); }
 });
+test('campaign video bitrate is optional and bounded to whole kilobits between 500 and 8000', () => {
+  const base = campaignFixture(); validateCampaign(base, 12);
+  for (const videoBitrateKbps of [500, 4500, 8000]) validateCampaign(campaignFixture({ output: { width: 1920, height: 1080, fps: 30, videoBitrateKbps } }), 12);
+  for (const videoBitrateKbps of [0, 499, 8001, 4500.5, NaN, '4500', null]) {
+    const bad = structuredClone(base); (bad.output as any).videoBitrateKbps = videoBitrateKbps;
+    assert.throws(() => validateCampaign(bad, 12));
+  }
+});
 test('IDs are cryptographic alphabet-safe; HTTP validation and escaping preserve boundaries', () => {
   const ids = new Set(Array.from({ length: 500 }, () => randomId())); assert.equal(ids.size, 500);
   for (const id of ids) assert.match(id, /^[A-Za-z0-9_-]{21}$/);

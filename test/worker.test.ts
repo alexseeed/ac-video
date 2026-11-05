@@ -49,6 +49,17 @@ test('encoder and frame boundaries are identical for cached and personalized seg
   assert.match(personal[personal.indexOf('-filter_complex') + 1], /alphamerge/);
 });
 
+test('segment bitrate defaults to 4500k and follows the campaign output field', () => {
+  const campaign = campaignFixture();
+  const fallback = segmentArguments(campaign, 0, 'website.png', 'base.mp4', 'mask.png', 'a.mp4');
+  assert.equal(fallback[fallback.indexOf('-b:v') + 1], '4500k');
+  campaign.output.videoBitrateKbps = 500;
+  for (const page of [0, 1]) {
+    const args = segmentArguments(campaign, page, 'bg.png', 'base.mp4', 'mask.png', 'out.mp4');
+    assert.equal(args[args.indexOf('-b:v') + 1], '500k');
+  }
+});
+
 test('semaphore bounds concurrency and one failed task leaves other tasks runnable', async () => {
   const semaphore = new Semaphore(2); let active = 0, peak = 0;
   const results = await Promise.allSettled(Array.from({ length: 9 }, (_, index) => semaphore.run(async () => { active++; peak = Math.max(active, peak); try { await new Promise(resolve => setTimeout(resolve, 3)); if (index === 2) throw new Error('expected'); return index; } finally { active--; } })));
@@ -341,7 +352,7 @@ test('real server claimed campaign metadata remains compatible with local assets
   const video = app.store.upsertVideo(campaign.id, { variables: { website_0: 'http://example.invalid' } });
   await new Promise<void>(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const output = path.join(dataDir, 'output.mp4'); let renders = 0, uploads = 0;
-  const worker = new Worker({ dataDir, campaignsDir, serverUrl: `http://127.0.0.1:${(app.server.address() as { port: number }).port}`, workerToken: 'fake-worker', mux: { async resume() { return undefined; }, async upload(id) { uploads++; assert.equal(id, video.id); return { muxAssetId: 'fake-asset', playbackId: 'fake-playback', durationSec: 1, videoFileUrl: mp4('fake-playback') }; } }, renderer: { async render() { renders++; await writeFile(output, 'fake-render'); return { path: output, durationSec: 1, elapsedSec: 0, cacheKey: 'fake', backgroundRecordedAt: recordedAt }; } } });
+  const worker = new Worker({ dataDir, campaignsDir, serverUrl: `http://127.0.0.1:${(app.server.address() as { port: number }).port}`, workerToken: 'fake-worker', mux: { async resume() { return undefined; }, async upload(id) { uploads++; assert.equal(id, video.id); return { muxAssetId: 'fake-asset', playbackId: 'fake-playback', durationSec: 1, videoFileUrl: mp4('fake-playback') }; } }, renderer: { async render() { renders++; await writeFile(output, 'fake-render'); return { path: output, durationSec: 1, elapsedSec: 0, captureSec: 0, encodeSec: 0, cacheKey: 'fake', backgroundRecordedAt: recordedAt }; } } });
   try { assert.equal(await worker.once(), 1); assert.equal(renders, 1); assert.equal(uploads, 1); assert.equal(app.store.getVideo(video.shortId)?.status, 'rendered'); assert.equal(app.store.getVideo(video.shortId)?.backgroundRecordedAt, recordedAt); assert.equal(app.store.getVideo(video.shortId)?.videoFileUrl, mp4('fake-playback')); await assert.rejects(readFile(output), { code: 'ENOENT' }); }
   finally { await worker.close(); await app.close(); }
 });
@@ -404,7 +415,7 @@ test('worker refills six jobs while Fake-Mux processing is blocked without holdi
       try { return await operation(); } finally { slotById.delete(id); activeSlots--; }
     })) },
     renderer: { async render({ outputPath }) {
-      await writeFile(outputPath!, 'fake-video'); return { path: outputPath!, durationSec: 1, elapsedSec: 0, cacheKey: 'fake', backgroundRecordedAt: recordedAt };
+      await writeFile(outputPath!, 'fake-video'); return { path: outputPath!, durationSec: 1, elapsedSec: 0, captureSec: 0, encodeSec: 0, cacheKey: 'fake', backgroundRecordedAt: recordedAt };
     } }
   });
   const watchdog = setTimeout(() => { abort.abort(); firstPuts.release(); for (const pending of ready.values()) pending.release(); }, 120_000);
@@ -416,4 +427,67 @@ test('worker refills six jobs while Fake-Mux processing is blocked without holdi
     await writeFile(path.join(dataDir, 'throughput.json'), JSON.stringify(metrics, null, 2) + '\n');
     t.diagnostic(JSON.stringify({ ...metrics, metricsPath: path.join(dataDir, 'throughput.json') }));
   } finally { clearTimeout(watchdog); await worker.close(); await server.close(); await muxServer.close(); }
+});
+
+test('worker logs one JSON timing line per video with null stages on resume', async () => {
+  const dataDir = testDir('worker-timing'), campaignsDir = path.join(dataDir, 'campaigns');
+  const campaign = campaignFixture({ pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
+  const campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
+  await writeFile(path.join(campaignDir, 'campaign.json'), JSON.stringify(campaign));
+  await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'h264_videotoolbox', '-c:a', 'aac', path.join(campaignDir, 'base.mp4')]);
+  const variables = { website_0: 'http://person.invalid/acme' };
+  let jobs: any[] = [];
+  const server = await localServer(async (request, response) => {
+    await body(request); response.setHeader('content-type', 'application/json');
+    response.end(request.url === '/worker/claim' ? JSON.stringify({ jobs }) : '{}');
+  });
+  const muxResult = { muxAssetId: 'asset', playbackId: 'playback', durationSec: 1, videoFileUrl: mp4('playback') };
+  try {
+    // Fresh render: stage times and file size are reported, URLs stay out of the log.
+    jobs = [{ id: 'fresh-1', campaignId: campaign.id, variables, campaign, leaseToken: 'fresh-1-lease' }];
+    const freshLogs: string[] = [];
+    const fresh = new Worker({ serverUrl: server.url, workerToken: 'fake-worker', campaignsDir, dataDir,
+      log: message => freshLogs.push(message),
+      mux: { async resume() { return undefined; }, async upload(_id, _file, _slot, timing) { if (timing) Object.assign(timing, { uploadSec: 5.6, muxSec: 7.8 }); return muxResult; } },
+      renderer: { async render({ outputPath }) { await writeFile(outputPath!, '0123456789'); return { path: outputPath!, durationSec: 1, elapsedSec: 0, captureSec: 1.2, encodeSec: 3.4, cacheKey: 'fake', backgroundRecordedAt: recordedAt }; } } });
+    try {
+      assert.equal(await fresh.once(), 1);
+      assert.equal(freshLogs.length, 1);
+      const line = JSON.parse(freshLogs[0]);
+      assert.deepEqual({ ...line, totalSec: typeof line.totalSec }, { event: 'video_completed', id: 'fresh-1', campaignId: campaign.id, captureSec: 1.2, encodeSec: 3.4, uploadSec: 5.6, muxSec: 7.8, totalSec: 'number', fileBytes: 10 });
+      assert.ok(line.totalSec >= 0);
+      assert.doesNotMatch(freshLogs[0], /person\.invalid|acme/);
+    } finally { await fresh.close(); }
+    // Resume: no local work happened, so every stage value is null.
+    jobs = [{ id: 'resumed-1', campaignId: campaign.id, variables, campaign, leaseToken: 'resumed-1-lease' }];
+    await mkdir(path.join(dataDir, 'worker-output'), { recursive: true });
+    await writeFile(path.join(dataDir, 'worker-output', 'resumed-1.mp4.capture.json'), JSON.stringify({ backgroundRecordedAt: recordedAt }));
+    const resumedLogs: string[] = [];
+    const resumed = new Worker({ serverUrl: server.url, workerToken: 'fake-worker', campaignsDir, dataDir,
+      log: message => resumedLogs.push(message),
+      mux: { async resume() { return muxResult; }, async upload() { throw new Error('must not upload'); } },
+      renderer: { async render() { throw new Error('must not render'); } } });
+    try {
+      assert.equal(await resumed.once(), 1);
+      assert.equal(resumedLogs.length, 1);
+      const line = JSON.parse(resumedLogs[0]);
+      assert.deepEqual({ ...line, totalSec: typeof line.totalSec }, { event: 'video_completed', id: 'resumed-1', campaignId: campaign.id, captureSec: null, encodeSec: null, uploadSec: null, muxSec: null, totalSec: 'number', fileBytes: null });
+      assert.ok(line.totalSec >= 0);
+    } finally { await resumed.close(); }
+    // Failure: reason and total time without URLs or personal data.
+    jobs = [{ id: 'failed-1', campaignId: campaign.id, variables, campaign, leaseToken: 'failed-1-lease' }];
+    const failedLogs: string[] = [];
+    const failing = new Worker({ serverUrl: server.url, workerToken: 'fake-worker', campaignsDir, dataDir,
+      log: message => failedLogs.push(message),
+      mux: { async resume() { return undefined; }, async upload() { throw new Error('must not upload'); } },
+      renderer: { async render() { throw new RenderError('render_failed'); } } });
+    try {
+      assert.equal(await failing.once(), 1);
+      assert.equal(failedLogs.length, 1);
+      const line = JSON.parse(failedLogs[0]);
+      assert.deepEqual({ ...line, totalSec: typeof line.totalSec }, { event: 'video_failed', id: 'failed-1', campaignId: campaign.id, reason: 'render_failed', totalSec: 'number' });
+      assert.ok(line.totalSec >= 0);
+      assert.doesNotMatch(failedLogs[0], /person\.invalid|acme/);
+    } finally { await failing.close(); }
+  } finally { await server.close(); }
 });

@@ -1,5 +1,5 @@
 import { createReadStream } from 'node:fs';
-import { readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { type Campaign, ensureDataDirectory, randomId } from './model.js';
@@ -10,6 +10,7 @@ interface MuxAsset { id: string; status: string; duration?: number; passthrough?
 interface MuxUpload { id: string; url?: string; status?: string; asset_id?: string; new_asset_settings?: { passthrough?: string } }
 interface UploadState { creating?: boolean; uploadId?: string; assetId?: string; staticRequested?: boolean; result?: MuxResult }
 export interface MuxResult { muxAssetId: string; playbackId: string; durationSec: number; videoFileUrl: string }
+export interface MuxUploadTiming { uploadSec: number; muxSec: number }
 export type UploadSlot = <T>(operation: () => Promise<T>) => Promise<T>;
 
 export class MuxClient {
@@ -127,7 +128,9 @@ export class MuxClient {
       await (this.options.sleep || pause)(this.options.pollMs ?? 2000);
     }
   }
-  async upload(videoId: string, file: string, withUploadSlot: UploadSlot = operation => operation()): Promise<MuxResult> {
+  async upload(videoId: string, file: string, withUploadSlot: UploadSlot = operation => operation(), timing?: MuxUploadTiming): Promise<MuxResult> {
+    const wallStart = performance.now();
+    let putMs = 0, putEnd = 0;
     let state = await this.load(videoId);
     if (state?.creating && !state.uploadId && !state.assetId) {
       // shortcut: unmatched ambiguous Mux creates are held for manual reconciliation; replace only with documented provider idempotency support.
@@ -150,7 +153,14 @@ export class MuxClient {
     let sent = false;
     for (;;) {
       const result = await this.ready(state, videoId);
-      if (result) return result;
+      if (result) {
+        if (timing) {
+          const now = performance.now();
+          timing.uploadSec = putMs / 1000;
+          timing.muxSec = (now - (putEnd || wallStart)) / 1000;
+        }
+        return result;
+      }
       if (!state.assetId) {
         const upload: MuxUpload = (await this.request(`/uploads/${encodeURIComponent(state.uploadId!)}`)).data;
         if (upload.asset_id) { state.assetId = upload.asset_id; await this.save(videoId, state); continue; }
@@ -159,8 +169,10 @@ export class MuxClient {
           const url = new URL(upload.url);
           if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('mux_invalid_upload_url');
           await withUploadSlot(async () => {
+            const putStart = performance.now();
             const response = await fetch(url, { method: 'PUT', body: createReadStream(file) as unknown as BodyInit, duplex: 'half', redirect: 'manual', signal: AbortSignal.timeout(20 * 60_000) } as RequestInit);
             await response.body?.cancel();
+            putMs += performance.now() - putStart; putEnd = performance.now();
             if (!response.ok) throw new Error(`mux_upload_http_${response.status}`);
           });
           sent = true;
@@ -193,8 +205,10 @@ export class Worker {
   }
   private async process(job: WorkerJob): Promise<void> {
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(job.id)) { this.options.log?.('invalid job id'); return; }
+    const started = performance.now();
     let output = path.join(this.options.dataDir, 'worker-output', `${job.id}.mp4`);
     const captureFile = output + '.capture.json';
+    let captureSec: number | null = null, encodeSec: number | null = null, uploadSec: number | null = null, muxSec: number | null = null, fileBytes: number | null = null;
     try {
       try {
         ensureDataDirectory(this.options.dataDir); ensureDataDirectory(path.dirname(output));
@@ -217,9 +231,13 @@ export class Worker {
         const rendered = await this.renderer.render({ campaignDir, variables: job.variables, outputPath: output });
         output = rendered.path;
         backgroundRecordedAt = rendered.backgroundRecordedAt;
+        captureSec = rendered.captureSec; encodeSec = rendered.encodeSec;
+        fileBytes = (await stat(rendered.path)).size;
         await writeFile(captureFile + '.tmp', JSON.stringify({ backgroundRecordedAt }), { mode: 0o600 });
         await rename(captureFile + '.tmp', captureFile);
-        result = await this.options.mux.upload(job.id, rendered.path, operation => this.uploads.run(operation));
+        const timing: MuxUploadTiming = { uploadSec: 0, muxSec: 0 };
+        result = await this.options.mux.upload(job.id, rendered.path, operation => this.uploads.run(operation), timing);
+        uploadSec = timing.uploadSec; muxSec = timing.muxSec;
       } else {
         // shortcut: uploads predating capture metadata need manual reconciliation; never invent their recording time.
         try { ({ backgroundRecordedAt } = JSON.parse(await readFile(captureFile, 'utf8'))); }
@@ -229,7 +247,7 @@ export class Worker {
       await this.server(`/worker/${encodeURIComponent(job.id)}/complete`, { ...result, backgroundRecordedAt, leaseToken: job.leaseToken });
       await rm(captureFile, { force: true });
       if (output && !this.options.keepOutput) await rm(output, { force: true });
-      this.options.log?.(`completed ${job.id}`);
+      this.options.log?.(JSON.stringify({ event: 'video_completed', id: job.id, campaignId: job.campaignId, captureSec, encodeSec, uploadSec, muxSec, totalSec: (performance.now() - started) / 1000, fileBytes }));
     } catch (error) {
       if (error instanceof WorkerEnvironmentError) {
         this.claimsPausedUntil = Date.now() + 60_000;
@@ -241,7 +259,7 @@ export class Worker {
       const reason = error instanceof RenderError ? error.reason : error instanceof Error && /^[a-z_]+(?:_[0-9]+)?$/.test(error.message) ? error.message : 'worker_error';
       try { await this.server(`/worker/${encodeURIComponent(job.id)}/fail`, { reason, leaseToken: job.leaseToken }); }
       catch { this.options.log?.(`lease completion deferred ${job.id}`); }
-      this.options.log?.(`failed ${job.id}: ${reason}`);
+      this.options.log?.(JSON.stringify({ event: 'video_failed', id: job.id, campaignId: job.campaignId, reason, totalSec: (performance.now() - started) / 1000 }));
       if (!this.options.keepOutput) await rm(output, { force: true });
     }
   }

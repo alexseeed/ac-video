@@ -121,7 +121,7 @@ export class Screenshotter {
     ensureDataDirectory(path.dirname(path.resolve(output)));
     return await this.queue.run(async () => {
       const browser = await this.getBrowser();
-      const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, serviceWorkers: 'block' });
+      const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, serviceWorkers: 'block', locale: 'de-DE' });
       const deadline = Date.now() + this.timeoutMs;
       const remaining = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new RenderError('render_failed'); return ms; };
       let timer: ReturnType<typeof setTimeout>;
@@ -281,7 +281,7 @@ export function segmentArguments(campaign: Campaign, pageIndex: number, backgrou
   const padding = Math.ceil((campaign.bubble.shadowBlurPx || 0) * 3), shadowSize = diameter + padding * 2;
   const shadowGraph = shadow ? `[2:v]split[alpha][rawshadow];[rawshadow]pad=${shadowSize}:${shadowSize}:${padding}:${padding}:color=black,gblur=sigma=${campaign.bubble.shadowBlurPx}[shadowalpha];color=black:size=${shadowSize}x${shadowSize}:r=${fps},format=rgba[black];[black][shadowalpha]alphamerge,colorchannelmixer=aa=${campaign.bubble.shadowOpacity ?? .25}[shadow];[bg][shadow]overlay=x=${left ? margin - padding : `W-w-${margin - padding}`}:y=${top ? margin - padding : `H-h-${margin - padding}`}[canvas]` : '[2:v]null[alpha];[bg]null[canvas]';
   const graph = `[0:v]scale=${width}:-2,pad=${width}:max(ih\\,${height}):0:0:color=white,format=yuv420p,loop=loop=-1:size=1:start=0,setpts=N/(${fps}*TB),crop=${width}:${height}:0:'${scrollExpression(page, duration)}'[background];${fixed};[1:v]setpts=PTS-STARTPTS,scale=${diameter}:${diameter}:force_original_aspect_ratio=increase,crop=${diameter}:${diameter}[small];${shadowGraph};[small][alpha]alphamerge,format=yuva420p[cam];[canvas][cam]overlay=x=${left ? margin : `W-w-${margin}`}:y=${top ? margin : `H-h-${margin}`}:format=yuv420:shortest=1[v]`;
-  return [...FFMPEG, '-threads', '2', '-framerate', String(fps), '-i', background, '-ss', String(page.start), '-threads', '2', '-i', base, '-i', mask, ...(header?.headerPath ? ['-i', header.headerPath] : []), '-filter_complex_threads', '2', '-filter_complex', graph, '-map', '[v]', '-an', '-frames:v', String(frames), '-r', String(fps), '-fps_mode', 'cfr', '-c:v', 'h264_videotoolbox', '-allow_sw', '0', '-b:v', '4500k', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level:v', '4.1', '-g', String(fps * 2), '-bf', '0', '-force_key_frames', '0', '-video_track_timescale', '90000', '-movflags', '+faststart', output];
+  return [...FFMPEG, '-threads', '2', '-framerate', String(fps), '-i', background, '-ss', String(page.start), '-threads', '2', '-i', base, '-i', mask, ...(header?.headerPath ? ['-i', header.headerPath] : []), '-filter_complex_threads', '2', '-filter_complex', graph, '-map', '[v]', '-an', '-frames:v', String(frames), '-r', String(fps), '-fps_mode', 'cfr', '-c:v', 'h264_videotoolbox', '-allow_sw', '0', '-b:v', `${campaign.output.videoBitrateKbps ?? 4500}k`, '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level:v', '4.1', '-g', String(fps * 2), '-bf', '0', '-force_key_frames', '0', '-video_track_timescale', '90000', '-movflags', '+faststart', output];
 }
 
 export async function validateRender(file: string, campaign: Campaign, durationSec: number): Promise<any> {
@@ -300,7 +300,7 @@ export async function validateRender(file: string, campaign: Campaign, durationS
   return info;
 }
 
-export interface RenderResult { path: string; durationSec: number; elapsedSec: number; cacheKey: string; backgroundRecordedAt: string }
+export interface RenderResult { path: string; durationSec: number; elapsedSec: number; captureSec: number; encodeSec: number; cacheKey: string; backgroundRecordedAt: string }
 export class LocalRenderer {
   readonly screenshots: Screenshotter;
   private encoders: Semaphore;
@@ -351,6 +351,8 @@ export class LocalRenderer {
     if (!output.startsWith(this.dataDir + path.sep)) throw new Error('Render output must be inside DATA_DIR');
     ensureDataDirectory(path.dirname(output));
     let completed = false;
+    // Per-video sums; fixed segments reused from the render cache keep their earlier build cost.
+    let captureMs = 0, encodeMs = 0;
     try {
     const captures = new Map<string, Promise<ScreenshotCapture>>(), segments: string[] = [];
     await settle(campaign.pages.map(async (page, index) => {
@@ -358,6 +360,8 @@ export class LocalRenderer {
       const url = options.variables[page.variable];
       if (typeof url !== 'string' || !safeHttpUrl(url)) throw new RenderError('website_unreachable');
       if (!captures.has(url)) captures.set(url, (async () => {
+        const captureStart = performance.now();
+        try {
         const frozen = options.screenshots?.[url];
         if (frozen) {
           const file = await realpath(frozen);
@@ -379,22 +383,27 @@ export class LocalRenderer {
           return capture;
         }
         const screenshot = path.join(runDir, `website-${index}.png`); return await this.screenshots.capture(url, screenshot);
+        } finally { captureMs += performance.now() - captureStart; }
       })());
       const capture = await captures.get(url)!, background = capture.path;
       recordedTimes.push(capture.recordedAt!);
       segments[index] = path.join(runDir, `segment-${index}.mp4`);
       const base = await localAsset(dir, campaign.baseVideo);
+      const encodeStart = performance.now();
       await this.encoders.run(() => mediaCommand(segmentArguments(campaign, index, background, base, path.join(cache, 'mask.png'), segments[index], capture)));
+      encodeMs += performance.now() - encodeStart;
     }));
     const list = path.join(runDir, 'concat.txt');
     await writeFile(list, segments.map(segment => `file '${segment.replaceAll("'", "'\\''")}'`).join('\n'));
     const partial = output + '.partial.mp4';
+    const assemblyStart = performance.now();
     await mediaCommand([...FFMPEG, '-f', 'concat', '-safe', '0', '-i', list, '-i', path.join(cache, 'audio.m4a'), '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-t', String(durationSec), '-movflags', '+faststart', partial]);
     await validateRender(partial, campaign, durationSec);
+    encodeMs += performance.now() - assemblyStart;
     await rename(partial, output);
     completed = true;
     // Image-only campaigns have no website recording; preserve the saved background's time.
-    return { path: output, durationSec, elapsedSec: (performance.now() - started) / 1000, cacheKey: key, backgroundRecordedAt: recordedTimes.sort().at(-1) ?? cacheMetadata.imageSavedAt };
+    return { path: output, durationSec, elapsedSec: (performance.now() - started) / 1000, captureSec: captureMs / 1000, encodeSec: encodeMs / 1000, cacheKey: key, backgroundRecordedAt: recordedTimes.sort().at(-1) ?? cacheMetadata.imageSavedAt };
     } finally {
       // Retain only the final bounded upload buffer; screenshots and intermediate segments are transient.
       await rm(output + '.partial.mp4', { force: true });

@@ -137,6 +137,13 @@ export class Screenshotter {
         if (!response || response.status() >= 400) throw new RenderError('website_unreachable');
         await page.addStyleTag({ content: CMP_CSS });
         await page.evaluate(timeout => Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, timeout))]), Math.min(1500, remaining()));
+        // Blank pages answer HTTP 200 with an empty body; fail them instead of rendering a white video.
+        const blank = () => document.body.innerText.trim() === '' && document.body.querySelector('img,svg,canvas,video,picture,iframe') === null;
+        if (await page.evaluate(blank)) {
+          // Late-loading SPAs get one grace period before the page counts as blank.
+          await page.waitForTimeout(Math.min(1500, remaining()));
+          if (await page.evaluate(blank)) throw new RenderError('website_blank');
+        }
         // Trigger JS and native lazy images without spending the screenshot's reserved deadline.
         for (let y = 800; y < 8000 && remaining() > 2000; y += 800) {
           const bottom = await page.evaluate(y => { window.scrollTo({ left: 0, top: y, behavior: 'instant' }); return Math.min(8000, Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)) - innerHeight; }, y);

@@ -121,7 +121,8 @@ export class Screenshotter {
     ensureDataDirectory(path.dirname(path.resolve(output)));
     return await this.queue.run(async () => {
       const browser = await this.getBrowser();
-      const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, serviceWorkers: 'block', locale: 'de-DE' });
+      // Some sites answer the default HeadlessChrome user agent with an empty body.
+      const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, serviceWorkers: 'block', locale: 'de-DE', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36' });
       const deadline = Date.now() + this.timeoutMs;
       const remaining = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new RenderError('render_failed'); return ms; };
       let timer: ReturnType<typeof setTimeout>;

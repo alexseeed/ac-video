@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { createServer, type ServerResponse } from 'node:http';
 import { copyFile, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { LocalRenderer, RenderError, Screenshotter, bubbleMaskFilter, campaignCacheKey, mediaCommand, probe, scrollExpression, segmentArguments } from '../src/render.js';
@@ -239,6 +239,28 @@ test('blank websites fail while image-only and late-loading pages capture', asyn
     assert.ok((await screenshotter.capture(`${url}/image-only`, path.join(dir, 'image.png'))).recordedAt);
     assert.ok((await screenshotter.capture(`${url}/late-text`, path.join(dir, 'late.png'))).recordedAt);
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('slow assets are captured while 404 and unfinished HTML still fail', async () => {
+  const dir = testDir('slow-page');
+  const hanging: ServerResponse[] = [];
+  const server = createServer((request, response) => {
+    if (request.url === '/hang') { response.writeHead(200, { 'content-type': 'image/png' }); hanging.push(response); return; }
+    if (request.url === '/unfinished') { response.writeHead(200, { 'content-type': 'text/html' }); response.write('<!doctype html><div>Partial'); hanging.push(response); return; }
+    response.setHeader('content-type', 'text/html');
+    if (request.url === '/missing') { response.statusCode = 404; response.end('<!doctype html><h1>Not found</h1>'); return; }
+    response.end('<!doctype html><style>body{margin:0;background:#fff;color:#000}</style><h1>Slow page</h1><div style="width:100px;height:100px;background:#000"></div><img src="/hang" width="100" height="100">');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const screenshotter = new Screenshotter(dir, 1, 8000);
+  try {
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    assert.ok((await screenshotter.capture(url, path.join(dir, 'slow.png'))).recordedAt);
+    await assert.rejects(screenshotter.capture(`${url}/missing`, path.join(dir, 'missing.png')),
+      (error: unknown) => error instanceof RenderError && error.reason === 'website_unreachable');
+    await assert.rejects(screenshotter.capture(`${url}/unfinished`, path.join(dir, 'unfinished.png')),
+      (error: unknown) => error instanceof RenderError && error.reason === 'render_failed');
+  } finally { await screenshotter.close(); for (const response of hanging) response.destroy(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
 test('a single-color first screen fails while a normal page with text and image captures', async () => {

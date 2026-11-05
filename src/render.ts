@@ -132,12 +132,15 @@ export class Screenshotter {
       try {
         return await Promise.race([(async () => {
         const page = await context.newPage();
-        const response = await page.goto(url, { waitUntil: 'load', timeout: remaining() }).catch((error: Error) => {
+        const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: remaining() }).catch((error: Error) => {
           // Navigation timeouts can be slow assets or CPU contention on an otherwise reachable page.
           if (/net::ERR_(NAME_NOT_RESOLVED|CONNECTION_\w+|ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|INTERNET_DISCONNECTED|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|EMPTY_RESPONSE|INVALID_RESPONSE|SSL_\w+|CERT_\w+)\b/.test(error.message)) throw new RenderError('website_unreachable');
           throw new RenderError('render_failed');
         });
         if (!response || response.status() >= 400) throw new RenderError('website_unreachable');
+        // Hanging trackers or huge images delay the load event for tens of seconds; capture anyway after a short grace period.
+        // shortcut: images still loading after this wait are missing from the capture; adjust the limit when samples show it.
+        try { await page.waitForLoadState('load', { timeout: Math.min(15_000, this.timeoutMs * 0.4, remaining()) }); } catch { remaining(); }
         await page.addStyleTag({ content: CMP_CSS });
         await page.evaluate(timeout => Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, timeout))]), Math.min(1500, remaining()));
         // Blank pages answer HTTP 200 with an empty body; fail them instead of rendering a white video.

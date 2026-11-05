@@ -17,7 +17,7 @@ test('campaign schema matches research fixture exactly; invalid timeline, asset,
     (v: any) => v.landing.brandColor = 'red;display:none', (v: any) => v.output.width = 1919,
     (v: any) => v.bubble.diameterPct = Infinity, (v: any) => v.titleTemplate = 42, (v: any) => v.pages[0].label = 42,
     (v: any) => v.pages[0].scroll = [[0, 2, 9000]], (v: any) => v.pages[0].scroll = [[1, 3, 200], [2, 4, 200]],
-    (v: any) => v.pages[0].scroll = [[0, 5, 200]], (v: any) => v.landing.ctaColor = 'red',
+    (v: any) => v.pages[0].scroll = [[0, 5, 200]], (v: any) => v.pages[1].header = '../evil.png', (v: any) => v.landing.ctaColor = 'red',
     (v: any) => v.landing.creatorName = 42, (v: any) => v.bubble.shadowOpacity = 2,
   ]) { const bad = structuredClone(c); mutate(bad); assert.throws(() => validateCampaign(bad, 12)); }
 });

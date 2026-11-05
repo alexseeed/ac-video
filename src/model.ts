@@ -9,7 +9,7 @@ export interface Campaign {
   // Movements use page-local seconds and signed pixels; an empty list keeps the page static.
   pages: ({ start: number; end: number; scroll?: [number, number, number][] } & (
     { type: 'website'; variable: string; label?: string } |
-    { type: 'image'; src: string } | { type: 'url'; url: string }
+    { type: 'image'; src: string; header?: string } | { type: 'url'; url: string }
   ))[];
   leadSchemaMapping?: Record<string, string | null>;
   landing: { title: string; text: string; ctaLabel: string; ctaUrl: string;
@@ -86,7 +86,7 @@ export function validateCampaign(value: unknown, durationSec: number): asserts v
       }
     }
     if (page.type === 'website') { require(page.label === undefined || typeof page.label === 'string', 'website label must be a string'); require(typeof page.variable === 'string' && page.variable.length > 0 && !['__proto__', 'constructor', 'prototype'].includes(page.variable), 'website variable required'); }
-    else if (page.type === 'image') require(asset(page.src), 'relative image src required');
+    else if (page.type === 'image') { require(asset(page.src), 'relative image src required'); require(page.header === undefined || asset(page.header), 'relative image header required'); }
     else if (page.type === 'url') require(safeHttpUrl(page.url), 'valid page URL required');
     else throw new Error('Invalid campaign: unknown page type');
     end = page.end;

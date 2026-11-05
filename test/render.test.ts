@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { copyFile, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { LocalRenderer, Screenshotter, bubbleMaskFilter, mediaCommand, probe, scrollExpression, segmentArguments } from '../src/render.js';
+import { LocalRenderer, Screenshotter, bubbleMaskFilter, campaignCacheKey, mediaCommand, probe, scrollExpression, segmentArguments } from '../src/render.js';
 import { campaignFixture, testDir } from './helpers.js';
 
 async function samplePixels(file: string, points: [number, number][], output: string, prep: string, channels: number): Promise<number[]> {
@@ -240,6 +240,27 @@ test('bubble alpha has intermediate coverage within a two-pixel circumference', 
     assert.equal(pixels.length, 10000); assert.equal(pixels[50 * 100 + 50], 255); assert.equal(pixels[0], 0);
     assert.ok(pixels.some(value => value > 0 && value < 255));
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('image pages keep a fixed header above the scrolling image; header edits change the cache key', async () => {
+  const dir = testDir('image-header');
+  const campaign = campaignFixture({ output: { width: 64, height: 64, fps: 30 }, pages: [{ type: 'image', start: 0, end: 1, src: 'still.png', header: 'header.png' }] });
+  await writeFile(path.join(dir, 'campaign.json'), JSON.stringify(campaign));
+  await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'h264_videotoolbox', '-c:a', 'aac', path.join(dir, 'base.mp4')]);
+  await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=red:size=64x128', '-frames:v', '1', '-update', '1', path.join(dir, 'still.png')]);
+  await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=blue:size=64x16', '-frames:v', '1', '-update', '1', path.join(dir, 'header.png')]);
+  const renderer = new LocalRenderer(dir);
+  try {
+    const before = await campaignCacheKey(campaign, dir);
+    const result = await renderer.render({ campaignDir: dir, variables: {} });
+    await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-i', result.path, '-frames:v', '1', '-update', '1', path.join(dir, 'frame.png')]);
+    const rgb = await captureRGB(path.join(dir, 'frame.png'), [[8, 8], [8, 40]], path.join(dir, 'frame.ppm'));
+    const [hr, hg, hb] = rgb.slice(0, 3), [br, bg, bb] = rgb.slice(3, 6);
+    assert.ok(hb > 200 && hr < 80 && hg < 80, 'the fixed header paints the top of the frame');
+    assert.ok(br > 200 && bg < 80 && bb < 80, 'the scrolling image paints below the header');
+    await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=green:size=64x16', '-frames:v', '1', '-update', '1', path.join(dir, 'header.png')]);
+    assert.notEqual(await campaignCacheKey(campaign, dir), before, 'header content changes the cache key');
+  } finally { await renderer.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test('a cached website background preserves its capture completion time after renderer restart', async t => {

@@ -65,7 +65,7 @@ export async function loadCampaign(dir: string): Promise<{ campaign: Campaign; d
   const durationSec = Number(info.format.duration);
   if (!Number.isFinite(durationSec) || durationSec <= 0 || info.streams.filter((s: any) => s.codec_type === 'video').length !== 1 || info.streams.filter((s: any) => s.codec_type === 'audio').length !== 1) throw new Error('Base video needs one video and one audio stream');
   validateCampaign(candidate, durationSec);
-  for (const page of candidate.pages) if (page.type === 'image') await localAsset(actual, page.src);
+  for (const page of candidate.pages) if (page.type === 'image') { await localAsset(actual, page.src); if (page.header !== undefined) await localAsset(actual, page.header); }
   return { campaign: candidate, durationSec, dir: actual };
 }
 
@@ -77,7 +77,7 @@ async function fileHash(file: string): Promise<string> {
 
 export async function campaignCacheKey(campaign: Campaign, dir: string): Promise<string> {
   const digest = createHash('sha256').update('ac-video-render-v6-frosted-header\n').update(JSON.stringify(campaign));
-  for (const relative of [campaign.baseVideo, ...campaign.pages.flatMap(page => page.type === 'image' ? [page.src] : [])]) digest.update(relative).update(await fileHash(await localAsset(dir, relative)));
+  for (const relative of [campaign.baseVideo, ...campaign.pages.flatMap(page => page.type === 'image' ? [page.src, ...(page.header ? [page.header] : [])] : [])]) digest.update(relative).update(await fileHash(await localAsset(dir, relative)));
   return digest.digest('hex');
 }
 
@@ -338,7 +338,7 @@ export class LocalRenderer {
       await settle(campaign.pages.map(async (page, index) => {
         if (page.type === 'website') return;
         let background: string, capture: ScreenshotCapture | undefined;
-        if (page.type === 'image') { background = await localAsset(dir, page.src); imageTimes.push((await stat(background)).mtime.toISOString()); }
+        if (page.type === 'image') { background = await localAsset(dir, page.src); imageTimes.push((await stat(background)).mtime.toISOString()); if (page.header !== undefined) capture = { path: background, headerPath: await localAsset(dir, page.header) }; }
         else {
           if (!captures.has(page.url)) captures.set(page.url, (async () => {
             const screenshot = path.join(cache, `fixed-${index}.png`); return await this.screenshots.capture(page.url, screenshot);

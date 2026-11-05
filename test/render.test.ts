@@ -6,14 +6,27 @@ import path from 'node:path';
 import { LocalRenderer, Screenshotter, bubbleMaskFilter, mediaCommand, probe, scrollExpression, segmentArguments } from '../src/render.js';
 import { campaignFixture, testDir } from './helpers.js';
 
-async function captureSamples(file: string, points: [number, number][], output: string): Promise<number[]> {
-  const graph = [`[0:v]format=gray,split=${points.length}${points.map((_point, index) => `[p${index}]`).join('')}`,
-    ...points.map(([x, y], index) => `[p${index}]crop=1:1:${x}:${y}[s${index}]`),
+async function samplePixels(file: string, points: [number, number][], output: string, prep: string, channels: number): Promise<number[]> {
+  const [[x, y]] = points;
+  const graph = points.length === 1 ? `[0:v]${prep},crop=1:1:${x}:${y}[pixels]` : [`[0:v]${prep},split=${points.length}${points.map((_point, index) => `[p${index}]`).join('')}`,
+    ...points.map(([px, py], index) => `[p${index}]crop=1:1:${px}:${py}[s${index}]`),
     `${points.map((_point, index) => `[s${index}]`).join('')}hstack=inputs=${points.length}[pixels]`].join(';');
   await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-i', file, '-filter_complex', graph, '-map', '[pixels]', '-frames:v', '1', '-update', '1', output]);
   const bytes = await readFile(output), pixels = bytes.subarray(bytes.indexOf(Buffer.from('\n255\n')) + 5);
-  assert.equal(pixels.length, points.length);
+  assert.equal(pixels.length, points.length * channels);
   return [...pixels];
+}
+
+async function captureSamples(file: string, points: [number, number][], output: string): Promise<number[]> {
+  return samplePixels(file, points, output, 'format=gray', 1);
+}
+
+async function captureAlpha(file: string, points: [number, number][], output: string): Promise<number[]> {
+  return samplePixels(file, points, output, 'format=rgba,alphaextract', 1);
+}
+
+async function captureRGB(file: string, points: [number, number][], output: string): Promise<number[]> {
+  return samplePixels(file, points, output, 'format=rgb24', 3);
 }
 
 test('lazy images are activated by scrolling, and fixed headers have a reusable separate capture', async () => {
@@ -46,6 +59,8 @@ test('lazy images are activated by scrolling, and fixed headers have a reusable 
     assert.ok(pixels[0] > 220, 'full-page background has no blue fixed header');
     assert.ok(pixels[1] >= 60 && pixels[1] < 110, 'lazy red image is painted in the saved full-page capture');
     assert.ok(pixels[2] < 60, 'separate header capture contains the blue header');
+    const headerAlpha = await captureAlpha(capture.headerPath!, [[50, 20]], path.join(dir, 'header-alpha.pgm'));
+    assert.ok(headerAlpha[0] > 250, 'a header with its own opaque background stays opaque');
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -132,14 +147,50 @@ test('transparent backdrop headers are isolated from the page while preserving t
     for (const background of ['dark', 'light']) {
       const capture = await screenshotter.capture(`${url}/${background}`, path.join(dir, `${background}.png`));
       assert.equal(capture.headerHeight, 80); assert.ok(capture.headerPath);
-      const headerPixels = await captureSamples(capture.headerPath!, [[50, 40], [1830, 40]], path.join(dir, `${background}-header-pixels.pgm`));
-      assert.ok(headerPixels[0] > 245, 'the transparent header has the body background instead of underlying page pixels');
-      assert.ok(headerPixels[1] < 10, 'the header keeps its visible mark');
+      const headerPixels = await captureSamples(capture.headerPath!, [[1830, 40]], path.join(dir, `${background}-header-pixels.pgm`));
+      assert.ok(headerPixels[0] < 10, 'the header keeps its visible mark');
+      const headerAlpha = await captureAlpha(capture.headerPath!, [[50, 40], [1830, 40]], path.join(dir, `${background}-header-alpha.pgm`));
+      assert.ok(headerAlpha[0] > 0 && headerAlpha[0] < 255, 'the translucent header keeps alpha so the page shows through in the video');
+      assert.ok(headerAlpha[1] > 250, 'the header mark stays opaque');
       const pagePixels = await captureSamples(capture.path, [[50, 40], [50, 150]], path.join(dir, `${background}-page-pixels.pgm`));
       assert.ok(pagePixels.every(pixel => background === 'dark' ? pixel < 10 : pixel > 245), 'the full-page capture retains the original page background');
-      captures.push(headerPixels);
+      captures.push(headerAlpha);
     }
     assert.deepEqual(captures[0], captures[1], 'different page content cannot bleed into the reusable header');
+  } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a pill header composites transparently over the scrolling page', async () => {
+  const dir = testDir('pill-header');
+  const server = createServer((_request, response) => {
+    response.setHeader('content-type', 'text/html');
+    response.end(`<!doctype html><style>
+      body{margin:0;height:3000px;background:#fff}
+      .banner{position:absolute;top:0;left:0;width:100%;height:1080px;background:#ff0000}
+      header{position:fixed;top:0;left:0;width:100%;height:80px;background:transparent}
+      .pill{margin:10px auto;width:600px;height:60px;border-radius:30px;background:#0000ff}
+    </style><div class="banner"></div><header><div class="pill"></div></header>`);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const screenshotter = new Screenshotter(dir, 1, 120_000);
+  try {
+    const capture = await screenshotter.capture(`http://127.0.0.1:${(server.address() as { port: number }).port}`, path.join(dir, 'page.png'));
+    assert.equal(capture.headerHeight, 80); assert.ok(capture.headerPath);
+    const headerAlpha = await captureAlpha(capture.headerPath!, [[100, 40], [960, 40]], path.join(dir, 'header-alpha.pgm'));
+    assert.ok(headerAlpha[0] < 10, 'beside the pill the header capture is transparent');
+    assert.ok(headerAlpha[1] > 245, 'the pill itself stays opaque');
+    const campaign = campaignFixture({ pages: [{ type: 'website', start: 0, end: 1, variable: 'website_0' }] });
+    const diameter = Math.max(2, 2 * Math.round(campaign.output.width * campaign.bubble.diameterPct / 200));
+    await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', bubbleMaskFilter(diameter), '-frames:v', '1', '-update', '1', path.join(dir, 'mask.png')]);
+    await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=30', '-t', '2', '-c:v', 'h264_videotoolbox', path.join(dir, 'base.mp4')]);
+    const segment = path.join(dir, 'segment-0.mp4');
+    await mediaCommand(segmentArguments(campaign, 0, capture.path, path.join(dir, 'base.mp4'), path.join(dir, 'mask.png'), segment, capture));
+    await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-i', segment, '-frames:v', '1', '-update', '1', path.join(dir, 'frame.png')]);
+    const rgb = await captureRGB(path.join(dir, 'frame.png'), [[960, 40], [100, 40], [100, 200]], path.join(dir, 'frame.ppm'));
+    const [pr, pg, pb] = rgb.slice(0, 3), [sr, sg, sb] = rgb.slice(3, 6), [br, bg, bb] = rgb.slice(6, 9);
+    assert.ok(pb > 200 && pr < 80 && pg < 80, 'the pill paints its own color');
+    assert.ok(sr > 200 && sg < 80 && sb < 80, 'page content shows through beside the pill');
+    assert.ok(br > 200 && bg < 80 && bb < 80, 'page content shows below the header');
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -154,6 +205,7 @@ test('explicit scroll preserves pauses and signed eased moves; omitted scroll re
   assert.deepEqual([0, .5, 1, 1.5, 2, 2.5, 3, 4].map(t => evaluate(t, 4000, 1080)), [0,400,800,800,800,700,600,600]);
   const args = segmentArguments(campaign, 0, 'bg.png', 'base.webm', 'mask.png', 'out.mp4', {path:'bg.png',headerPath:'header.png',headerHeight:80});
   assert.ok(args.includes('header.png')); assert.match(args[args.indexOf('-filter_complex') + 1], /\[background\]\[header\]overlay=0:0/);
+  assert.match(args[args.indexOf('-filter_complex') + 1], /\[3:v\]scale=1920:-1,format=rgba\[header\]/);
 });
 
 test('bubble alpha has intermediate coverage within a two-pixel circumference', async () => {

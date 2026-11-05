@@ -76,7 +76,7 @@ async function fileHash(file: string): Promise<string> {
 }
 
 export async function campaignCacheKey(campaign: Campaign, dir: string): Promise<string> {
-  const digest = createHash('sha256').update('ac-video-render-v4-capture-times\n').update(JSON.stringify(campaign));
+  const digest = createHash('sha256').update('ac-video-render-v5-transparent-header\n').update(JSON.stringify(campaign));
   for (const relative of [campaign.baseVideo, ...campaign.pages.flatMap(page => page.type === 'image' ? [page.src] : [])]) digest.update(relative).update(await fileHash(await localAsset(dir, relative)));
   return digest.digest('hex');
 }
@@ -168,11 +168,6 @@ export class Screenshotter {
         if (headerHeight > 0) {
           capture.headerPath = output + '.header.png'; capture.headerHeight = headerHeight;
           await page.evaluate(() => {
-            let background = 'white';
-            for (const el of [document.body, document.documentElement]) {
-              const color = getComputedStyle(el).backgroundColor;
-              if (color !== 'rgba(0, 0, 0, 0)' && color !== 'transparent') { background = color; break; }
-            }
             for (const el of document.querySelectorAll<HTMLElement>('html,body,body *')) {
               if (el.closest('[data-ac-video-header]')) continue;
               el.setAttribute('data-ac-video-header-original-style', el.getAttribute('style') ?? '');
@@ -187,11 +182,11 @@ export class Screenshotter {
                 el.style.setProperty('opacity', '0', 'important');
               }
             }
-            for (const el of [document.body, document.documentElement]) el.style.setProperty('background', background, 'important');
+            for (const el of [document.body, document.documentElement]) el.style.setProperty('background', 'transparent', 'important');
           });
           // Keep layout and the header's own hidden menus, but remove every backdrop pixel from page content.
           const isolation = await page.addStyleTag({ content: '[data-ac-video-header-ancestor]::before,[data-ac-video-header-ancestor]::after{visibility:hidden!important}' });
-          try { await page.screenshot({ path: capture.headerPath, clip: { x: 0, y: 0, width: 1920, height: headerHeight }, timeout: remaining() }); }
+          try { await page.screenshot({ path: capture.headerPath, clip: { x: 0, y: 0, width: 1920, height: headerHeight }, timeout: remaining(), omitBackground: true }); }
           finally { await isolation.evaluate(style => {
             style.parentNode?.removeChild(style);
             for (const el of document.querySelectorAll('[data-ac-video-header-original-style]')) {
@@ -276,7 +271,7 @@ export function segmentArguments(campaign: Campaign, pageIndex: number, backgrou
   const diameter = Math.max(2, 2 * Math.round(width * campaign.bubble.diameterPct / 200));
   const margin = Math.round(width * campaign.bubble.marginPct / 100);
   const left = campaign.bubble.corner.endsWith('left'), top = campaign.bubble.corner.startsWith('top');
-  const fixed = header?.headerPath ? `[3:v]scale=${width}:-1[header];[background][header]overlay=0:0[bg]` : '[background]null[bg]';
+  const fixed = header?.headerPath ? `[3:v]scale=${width}:-1,format=rgba[header];[background][header]overlay=0:0[bg]` : '[background]null[bg]';
   const shadow = (campaign.bubble.shadowBlurPx || 0) > 0 && (campaign.bubble.shadowOpacity ?? .25) > 0;
   const padding = Math.ceil((campaign.bubble.shadowBlurPx || 0) * 3), shadowSize = diameter + padding * 2;
   const shadowGraph = shadow ? `[2:v]split[alpha][rawshadow];[rawshadow]pad=${shadowSize}:${shadowSize}:${padding}:${padding}:color=black,gblur=sigma=${campaign.bubble.shadowBlurPx}[shadowalpha];color=black:size=${shadowSize}x${shadowSize}:r=${fps},format=rgba[black];[black][shadowalpha]alphamerge,colorchannelmixer=aa=${campaign.bubble.shadowOpacity ?? .25}[shadow];[bg][shadow]overlay=x=${left ? margin - padding : `W-w-${margin - padding}`}:y=${top ? margin - padding : `H-h-${margin - padding}`}[canvas]` : '[2:v]null[alpha];[bg]null[canvas]';

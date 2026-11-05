@@ -429,6 +429,80 @@ test('worker refills six jobs while Fake-Mux processing is blocked without holdi
   } finally { clearTimeout(watchdog); await worker.close(); await server.close(); await muxServer.close(); }
 });
 
+test('worker uploads the mail GIF before completing and sends none on resume', async () => {
+  const dataDir = testDir('worker-gif'), campaignsDir = path.join(dataDir, 'campaigns');
+  const campaign = campaignFixture({ pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
+  const campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
+  await writeFile(path.join(campaignDir, 'campaign.json'), JSON.stringify(campaign));
+  await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'h264_videotoolbox', '-c:a', 'aac', path.join(campaignDir, 'base.mp4')]);
+  const jobs = [
+    { id: 'fresh-gif', campaignId: campaign.id, variables: {}, campaign, leaseToken: 'fresh-gif-lease' },
+    { id: 'resumed-gif', campaignId: campaign.id, variables: {}, campaign, leaseToken: 'resumed-gif-lease' },
+  ];
+  const calls: string[] = []; let gifBody: any;
+  const server = await localServer(async (request, response) => {
+    const value = await body(request); response.setHeader('content-type', 'application/json');
+    if (request.url === '/worker/claim') response.end(JSON.stringify({ jobs }));
+    else { calls.push(request.url!); if (request.url!.endsWith('/gif')) gifBody = value; response.end('{}'); }
+  });
+  await mkdir(path.join(dataDir, 'worker-output'), { recursive: true });
+  await writeFile(path.join(dataDir, 'worker-output', 'resumed-gif.mp4.capture.json'), JSON.stringify({ backgroundRecordedAt: recordedAt }));
+  const muxResult = { muxAssetId: 'asset', playbackId: 'playback', durationSec: 1, videoFileUrl: mp4('playback') };
+  const worker = new Worker({ serverUrl: server.url, workerToken: 'fake-worker', campaignsDir, dataDir,
+    mux: { async resume(id) { return id === 'resumed-gif' ? muxResult : undefined; }, async upload() { return muxResult; } },
+    renderer: { async render({ outputPath }) {
+      await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-t', '1', '-c:v', 'h264_videotoolbox', outputPath!]);
+      return { path: outputPath!, durationSec: 1, elapsedSec: 0, captureSec: 0, encodeSec: 0, cacheKey: 'fake', backgroundRecordedAt: recordedAt };
+    } } });
+  try {
+    assert.equal(await worker.once(), 2);
+    assert.ok(calls.includes('/worker/fresh-gif/complete') && calls.includes('/worker/resumed-gif/complete'));
+    assert.equal(calls.filter(call => call.endsWith('/gif')).length, 1);
+    assert.ok(calls.indexOf('/worker/fresh-gif/gif') < calls.indexOf('/worker/fresh-gif/complete'));
+    assert.equal(gifBody.leaseToken, 'fresh-gif-lease');
+    assert.match(Buffer.from(gifBody.gif, 'base64').subarray(0, 6).toString('ascii'), /^GIF8[79]a$/);
+    await assert.rejects(readFile(path.join(dataDir, 'worker-output', 'fresh-gif.mp4.gif')), { code: 'ENOENT' });
+  } finally { await worker.close(); await server.close(); }
+});
+
+test('mail GIF failures never fail the video', async () => {
+  const dataDir = testDir('worker-gif-failure'), campaignsDir = path.join(dataDir, 'campaigns');
+  const campaign = campaignFixture({ pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
+  const campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
+  await writeFile(path.join(campaignDir, 'campaign.json'), JSON.stringify(campaign));
+  await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'h264_videotoolbox', '-c:a', 'aac', path.join(campaignDir, 'base.mp4')]);
+  const jobs = [
+    { id: 'ffmpeg-fails', campaignId: campaign.id, variables: {}, campaign, leaseToken: 'ffmpeg-fails-lease' },
+    { id: 'upload-fails', campaignId: campaign.id, variables: {}, campaign, leaseToken: 'upload-fails-lease' },
+  ];
+  const calls: string[] = [];
+  const server = await localServer(async (request, response) => {
+    const value = await body(request); response.setHeader('content-type', 'application/json');
+    if (request.url === '/worker/claim') { response.end(JSON.stringify({ jobs })); return; }
+    calls.push(request.url!);
+    if (request.url === '/worker/upload-fails/gif') { response.statusCode = 500; response.end('{}'); return; }
+    response.end('{}');
+  });
+  const logs: string[] = [];
+  const muxResult = { muxAssetId: 'asset', playbackId: 'playback', durationSec: 1, videoFileUrl: mp4('playback') };
+  const worker = new Worker({ serverUrl: server.url, workerToken: 'fake-worker', campaignsDir, dataDir, log: message => logs.push(message),
+    mux: { async resume() { return undefined; }, async upload() { return muxResult; } },
+    renderer: { async render({ outputPath }) {
+      // A text file is no renderable video, so the GIF build fails before any upload.
+      if (outputPath!.includes('ffmpeg-fails')) await writeFile(outputPath!, 'not-a-video');
+      else await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-t', '1', '-c:v', 'h264_videotoolbox', outputPath!]);
+      return { path: outputPath!, durationSec: 1, elapsedSec: 0, captureSec: 0, encodeSec: 0, cacheKey: 'fake', backgroundRecordedAt: recordedAt };
+    } } });
+  try {
+    assert.equal(await worker.once(), 2);
+    assert.ok(calls.includes('/worker/ffmpeg-fails/complete') && calls.includes('/worker/upload-fails/complete'));
+    assert.equal(calls.includes('/worker/ffmpeg-fails/gif'), false);
+    assert.deepEqual(logs.filter(line => line.includes('gif_failed')).map(line => JSON.parse(line)).sort((a, b) => a.id < b.id ? -1 : 1),
+      [{ event: 'gif_failed', id: 'ffmpeg-fails' }, { event: 'gif_failed', id: 'upload-fails' }]);
+    for (const id of ['ffmpeg-fails', 'upload-fails']) await assert.rejects(readFile(path.join(dataDir, 'worker-output', `${id}.mp4.gif`)), { code: 'ENOENT' });
+  } finally { await worker.close(); await server.close(); }
+});
+
 test('worker logs one JSON timing line per video with null stages on resume', async () => {
   const dataDir = testDir('worker-timing'), campaignsDir = path.join(dataDir, 'campaigns');
   const campaign = campaignFixture({ pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
@@ -452,8 +526,9 @@ test('worker logs one JSON timing line per video with null stages on resume', as
       renderer: { async render({ outputPath }) { await writeFile(outputPath!, '0123456789'); return { path: outputPath!, durationSec: 1, elapsedSec: 0, captureSec: 1.2, encodeSec: 3.4, cacheKey: 'fake', backgroundRecordedAt: recordedAt }; } } });
     try {
       assert.equal(await fresh.once(), 1);
-      assert.equal(freshLogs.length, 1);
-      const line = JSON.parse(freshLogs[0]);
+      assert.equal(freshLogs.length, 2);
+      assert.deepEqual(JSON.parse(freshLogs[0]), { event: 'gif_failed', id: 'fresh-1' });
+      const line = JSON.parse(freshLogs[1]);
       assert.deepEqual({ ...line, totalSec: typeof line.totalSec }, { event: 'video_completed', id: 'fresh-1', campaignId: campaign.id, captureSec: 1.2, encodeSec: 3.4, uploadSec: 5.6, muxSec: 7.8, totalSec: 'number', fileBytes: 10 });
       assert.ok(line.totalSec >= 0);
       assert.doesNotMatch(freshLogs[0], /person\.invalid|acme/);

@@ -29,7 +29,7 @@ test('public video list restores rendered media including PNG without changing p
     videoUrl: `http://localhost/video/${ready.shortId}`,
     videoFileUrl: 'https://stream.mux.com/fixture-playback/highest.mp4',
     thumbnailUrl: `http://localhost/thumbnail/${ready.shortId}.gif`,
-    thumbnailStorageUrl: 'https://image.mux.com/fixture-playback/animated.gif?start=0&end=4&width=600&fps=12',
+    thumbnailStorageUrl: 'https://image.mux.com/fixture-playback/animated.gif?start=0&end=5&width=448&fps=2',
     thumbnailUrlPNG: `http://localhost/thumbnail/${ready.shortId}.png`,
     thumbnailStorageUrlPNG: 'https://image.mux.com/fixture-playback/thumbnail.png?time=0&width=600',
   };

@@ -4,6 +4,7 @@ import { createReadStream } from 'node:fs';
 import { readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium, type Browser } from 'playwright';
 import { type Campaign, ensureDataDirectory, safeHttpUrl, validateCampaign } from './model.js';
 
@@ -48,6 +49,13 @@ export async function mediaCommand(args: string[], binary = 'ffmpeg'): Promise<s
 
 export async function probe(file: string): Promise<any> {
   return JSON.parse(await mediaCommand(['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file], 'ffprobe'));
+}
+
+export async function renderMailGif(video: string, output: string): Promise<void> {
+  const overlay = fileURLToPath(new URL('./gif-play.png', import.meta.url));
+  await mediaCommand([...FFMPEG, '-t', '10', '-i', video, '-i', overlay, '-filter_complex',
+    '[0:v]fps=1,scale=448:252:flags=lanczos,setpts=N/2/TB[v];[v][1:v]overlay=0:0:format=auto,split[a][b];[a]palettegen=max_colors=128:stats_mode=full[p];[b][p]paletteuse=dither=bayer:bayer_scale=4',
+    '-r', '2', '-frames:v', '10', '-loop', '0', output]);
 }
 
 export async function localAsset(dir: string, relative: string): Promise<string> {

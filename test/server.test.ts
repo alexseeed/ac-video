@@ -100,8 +100,44 @@ test('Landing HTML escapes variables, enforces host, redirects fixed thumbnails;
   assert.equal((await app.request(`/video/${video.shortId}`, { headers: { host: 'wrong.invalid' } })).status, 404);
   assert.equal((await app.request('/video/UnknownVideo')).status, 404);
   const gif = await app.request(`/thumbnail/${video.shortId}.gif?width=1&fps=30`);
-  assert.equal(gif.status, 302); assert.equal(gif.headers.get('location'), 'https://image.mux.com/playback-local/animated.gif?start=0&end=4&width=600&fps=12');
-  assert.match(gif.headers.get('cache-control')!, /max-age=31536000/);
+  assert.equal(gif.status, 302); assert.equal(gif.headers.get('location'), 'https://image.mux.com/playback-local/animated.gif?start=0&end=5&width=448&fps=2');
+  assert.equal(gif.headers.get('cache-control'), 'public, max-age=3600');
+  const gifHead = await app.request(`/thumbnail/${video.shortId}.gif`, { method: 'HEAD' });
+  assert.equal(gifHead.status, 302); assert.equal(gifHead.headers.get('location'), gif.headers.get('location'));
+  const pngHead = await app.request(`/thumbnail/${video.shortId}.png`, { method: 'HEAD' });
+  assert.equal(pngHead.status, 302); assert.equal(pngHead.headers.get('location'), 'https://image.mux.com/playback-local/thumbnail.png?time=0&width=600');
+  const jpgHead = await app.request(`/thumbnail/${video.shortId}.jpg`, { method: 'HEAD' });
+  assert.equal(jpgHead.status, 302); assert.equal(jpgHead.headers.get('location'), 'https://image.mux.com/playback-local/thumbnail.jpg?time=0&width=600');
+  assert.equal((await app.request(`/video/${video.shortId}`, { method: 'HEAD' })).status, 404);
+});
+
+test('worker GIF upload validates lease and content; stored GIF is served for GET and HEAD', async t => {
+  const app = await setup(t); const id = campaignFixture().id;
+  const video = app.store.upsertVideo(id, { variables: { website_0: 'http://localhost', website_4: 'http://localhost' } });
+  const job = app.store.claim(1)[0];
+  const gif = Buffer.from('R0lGODlhAQABAIAAAP///////yH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==', 'base64');
+  const route = `/worker/${job.id}/gif`;
+  const auth = { authorization: `Bearer ${workerToken}`, 'content-type': 'application/json' };
+  const send = (payload: any, headers: any = auth) => app.request(route, { method: 'POST', headers, body: JSON.stringify(payload) });
+  assert.equal((await app.request(route, { method: 'POST', body: JSON.stringify({ gif: gif.toString('base64'), leaseToken: job.leaseToken }) })).status, 401);
+  assert.equal((await send({ gif: gif.toString('base64'), leaseToken: 'wrong-lease' })).status, 409);
+  assert.equal((await send({ leaseToken: job.leaseToken })).status, 400);
+  assert.equal((await send({ gif: Buffer.from('not-a-gif').toString('base64'), leaseToken: job.leaseToken })).status, 400);
+  const oversized = Buffer.concat([Buffer.from('GIF89a'), Buffer.alloc(1_000_000)]);
+  assert.equal((await send({ gif: oversized.toString('base64'), leaseToken: job.leaseToken })).status, 400);
+  assert.equal((await send({ gif: gif.toString('base64'), leaseToken: job.leaseToken })).status, 200);
+  app.store.complete(job.id, { muxAssetId: 'asset-local', playbackId: 'playback-local', videoFileUrl: 'https://stream.mux.com/playback-local/highest.mp4', backgroundRecordedAt: '2026-10-15T00:00:00.000Z', durationSec: 12, leaseToken: job.leaseToken });
+  const get = await app.request(`/thumbnail/${video.shortId}.gif`);
+  assert.equal(get.status, 200);
+  assert.equal(get.headers.get('content-type'), 'image/gif');
+  assert.equal(get.headers.get('content-length'), String(gif.length));
+  assert.equal(get.headers.get('cache-control'), 'public, max-age=2592000');
+  assert.deepEqual(Buffer.from(await get.arrayBuffer()), gif);
+  const head = await app.request(`/thumbnail/${video.shortId}.gif`, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-type'), 'image/gif');
+  assert.equal(head.headers.get('content-length'), String(gif.length));
+  assert.equal(await head.text(), '');
 });
 
 test('Landing applies campaign colors and escapes creator, with title below player and adjacent calendar', async t => {

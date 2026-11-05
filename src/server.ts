@@ -1,8 +1,9 @@
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Store, HttpError, maskUrl, dispatchEnabled } from './store.js';
+import { Store, HttpError, MUX_GIF_PARAMS, maskUrl, dispatchEnabled } from './store.js';
 export { maskUrl };
 import { ensureDataDirectory, randomId, safeHttpUrl, validateCampaign, videoBaseUrl } from './model.js';
 import { cookies, isBot, landingPage, secureEqual, sign, statusPage } from './landing.js';
@@ -171,17 +172,18 @@ export function createApp(options: AppOptions) {
       }
       if (path === '/worker/claim' && method === 'POST') { authorizeWorker(); return json(res, store.claim((await body(req)).limit ?? 2)); }
       if (path === '/worker/missing-mp4' && method === 'GET') { authorizeWorker(); return json(res, store.missingMp4(Number(url.searchParams.get('limit') ?? 100))); }
-      const job = path.match(/^\/worker\/([A-Za-z0-9_-]+)\/(complete|fail|release|mp4)$/);
+      const job = path.match(/^\/worker\/([A-Za-z0-9_-]+)\/(complete|fail|release|mp4|gif)$/);
       if (job && method === 'POST') {
         authorizeWorker(); const input = await body(req);
         if (job[2] === 'complete') return json(res, store.complete(job[1], input));
         if (job[2] === 'release') return json(res, store.release(job[1], input));
         if (job[2] === 'mp4') return json(res, store.backfillMp4(job[1], input));
+        if (job[2] === 'gif') return json(res, await store.saveGif(job[1], input));
         return json(res, store.fail(job[1], input.reason, input.leaseToken));
       }
       const pageMatch = path.match(/^\/video\/([A-Za-z0-9]{12})$/);
       const thumbnailMatch = path.match(/^\/thumbnail\/([A-Za-z0-9]{12})\.(gif|jpg|png)$/);
-      if ((pageMatch || thumbnailMatch) && method === 'GET') {
+      if ((pageMatch && method === 'GET') || (thumbnailMatch && (method === 'GET' || method === 'HEAD'))) {
         const shortId = (pageMatch || thumbnailMatch)![1];
         const video = store.getVideo(shortId);
         if (!video || !hostMatches(store.campaign(video.campaignId))) {
@@ -190,7 +192,15 @@ export function createApp(options: AppOptions) {
         const campaign = store.campaign(video.campaignId);
         if (thumbnailMatch) {
           if (!video.playbackId) throw new HttpError(404, { error: 'video_not_ready' });
-          const image = thumbnailMatch[2] === 'gif' ? 'animated.gif?start=0&end=4&width=600&fps=12' : `thumbnail.${thumbnailMatch[2]}?time=0&width=600`;
+          if (thumbnailMatch[2] === 'gif') {
+            try {
+              const gif = await readFile(store.gifPath(video.shortId));
+              res.writeHead(200, { 'Content-Type': 'image/gif', 'Content-Length': gif.length, 'Cache-Control': 'public, max-age=2592000' });
+              return res.end(method === 'HEAD' ? undefined : gif);
+            } catch (error: any) { if (error?.code !== 'ENOENT') throw error; }
+            res.writeHead(302, { Location: `https://image.mux.com/${encodeURIComponent(video.playbackId)}/${MUX_GIF_PARAMS}`, 'Cache-Control': 'public, max-age=3600' }); return res.end();
+          }
+          const image = `thumbnail.${thumbnailMatch[2]}?time=0&width=600`;
           res.writeHead(302, { Location: `https://image.mux.com/${encodeURIComponent(video.playbackId)}/${image}`, 'Cache-Control': 'public, max-age=31536000, immutable' }); return res.end();
         }
         const preview = url.searchParams.has('preview');

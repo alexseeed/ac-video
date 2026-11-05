@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Campaign, deriveSchema, ensureDataDirectory, escapeHtml, interpolate, randomId, safeHttpUrl, validateCampaign, videoBaseUrl } from './model.js';
 
@@ -23,12 +24,16 @@ export function maskUrl(value: string): string {
   catch { return '[invalid URL]'; }
 }
 
+export const MUX_GIF_PARAMS = 'animated.gif?start=0&end=5&width=448&fps=2';
+
 export class Store {
   public db: Database.Database;
   private now: () => number;
+  private dataDir: string;
   private publicBaseUrl: string;
   constructor({ dataDir, publicBaseUrl, now = Date.now }: { dataDir: string; publicBaseUrl: string; now?: () => number }) {
     dataDir = ensureDataDirectory(dataDir);
+    this.dataDir = dataDir;
     this.db = new Database(join(dataDir, 'ac-video.sqlite'));
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
@@ -452,7 +457,7 @@ export class Store {
     const base = videoBaseUrl(campaign, this.publicBaseUrl);
     const videoUrl = ready ? `${base}/video/${video.shortId}` : null;
     const thumbnailUrl = ready ? `${base}/thumbnail/${video.shortId}.gif` : null;
-    const thumbnailStorageUrl = ready ? `https://image.mux.com/${video.playbackId}/animated.gif?start=0&end=4&width=600&fps=12` : null;
+    const thumbnailStorageUrl = ready ? `https://image.mux.com/${video.playbackId}/${MUX_GIF_PARAMS}` : null;
     const thumbnailUrlPNG = ready ? `${base}/thumbnail/${video.shortId}.png` : null;
     const thumbnailStorageUrlPNG = ready ? `https://image.mux.com/${video.playbackId}/thumbnail.png?time=0&width=600` : null;
     const embed = (url: string | null) => videoUrl && url ? `<div><a target="_blank" href="${escapeHtml(videoUrl)}"><img style="margin:0px;box-sizing:border-box;padding:0px;width:100%;max-width:300px;height:auto" src="${escapeHtml(url)}" alt="${escapeHtml(video.title)}"></a><br /></div>` : null;
@@ -556,6 +561,26 @@ export class Store {
       }
       return { success: true };
     })();
+  }
+  gifPath(shortId: string): string {
+    if (!/^[A-Za-z0-9]{12}$/.test(shortId)) throw new HttpError(404, { error: 'not_found' });
+    return join(this.dataDir, 'gifs', `${shortId}.gif`);
+  }
+  // shortcut: GIFs bleiben dauerhaft auf der Platte, rund 200 KB je Video; aufräumen, wenn der Platz knapp wird.
+  async saveGif(id: string, body: any) {
+    const gif = object(body) && typeof body.gif === 'string' ? Buffer.from(body.gif, 'base64') : Buffer.alloc(0);
+    const magic = gif.subarray(0, 6).toString('ascii');
+    if (gif.length > 1_000_000 || (magic !== 'GIF87a' && magic !== 'GIF89a')) throw new HttpError(400, { errors: ['Invalid GIF'] });
+    const shortId = this.db.transaction(() => {
+      const video = this.rowVideo(this.leased(id, body.leaseToken))!;
+      if (!/^[A-Za-z0-9]{12}$/.test(video.shortId)) throw new HttpError(400, { errors: ['Invalid video'] });
+      return video.shortId;
+    })();
+    ensureDataDirectory(join(this.dataDir, 'gifs'));
+    const file = this.gifPath(shortId), temporary = file + '.tmp';
+    await writeFile(temporary, gif, { mode: 0o644 });
+    await rename(temporary, file);
+    return { success: true };
   }
   complete(id: string, body: any) {
     if (!object(body) || ![body.muxAssetId, body.playbackId].every(value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(value)) || typeof body.durationSec !== 'number' || !Number.isFinite(body.durationSec) || body.durationSec <= 0

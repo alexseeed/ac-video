@@ -3,7 +3,7 @@ import { readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { type Campaign, ensureDataDirectory, randomId } from './model.js';
-import { dataDirectory, loadCampaign, LocalRenderer, RenderError, Semaphore, type RenderResult } from './render.js';
+import { dataDirectory, loadCampaign, LocalRenderer, RenderError, renderMailGif, Semaphore, type RenderResult } from './render.js';
 
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 interface MuxAsset { id: string; status: string; duration?: number; passthrough?: string; playback_ids?: { id: string; policy: string }[]; static_renditions?: { files?: { name?: string; ext?: string; resolution?: string; status?: string }[] } }
@@ -235,6 +235,15 @@ export class Worker {
         fileBytes = (await stat(rendered.path)).size;
         await writeFile(captureFile + '.tmp', JSON.stringify({ backgroundRecordedAt }), { mode: 0o600 });
         await rename(captureFile + '.tmp', captureFile);
+        const gifPath = rendered.path + '.gif';
+        try {
+          await renderMailGif(rendered.path, gifPath);
+          await this.server(`/worker/${encodeURIComponent(job.id)}/gif`, { gif: (await readFile(gifPath)).toString('base64'), leaseToken: job.leaseToken });
+        } catch {
+          this.options.log?.(JSON.stringify({ event: 'gif_failed', id: job.id }));
+        } finally {
+          await rm(gifPath, { force: true });
+        }
         const timing: MuxUploadTiming = { uploadSec: 0, muxSec: 0 };
         result = await this.options.mux.upload(job.id, rendered.path, operation => this.uploads.run(operation), timing);
         uploadSec = timing.uploadSec; muxSec = timing.muxSec;

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer, type ServerResponse } from 'node:http';
 import { copyFile, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { LocalRenderer, RenderError, Screenshotter, bubbleMaskFilter, campaignCacheKey, mediaCommand, probe, scrollExpression, segmentArguments } from '../src/render.js';
+import { LocalRenderer, RenderError, Screenshotter, bubbleMaskFilter, campaignCacheKey, mediaCommand, probe, renderMailGif, scrollExpression, segmentArguments } from '../src/render.js';
 import { campaignFixture, testDir } from './helpers.js';
 
 async function samplePixels(file: string, points: [number, number][], output: string, prep: string, channels: number): Promise<number[]> {
@@ -335,6 +335,20 @@ test('explicit scroll preserves pauses and signed eased moves; omitted scroll re
   const args = segmentArguments(campaign, 0, 'bg.png', 'base.webm', 'mask.png', 'out.mp4', {path:'bg.png',headerPath:'header.png',headerHeight:80});
   assert.ok(args.includes('header.png')); assert.match(args[args.indexOf('-filter_complex') + 1], /\[background\]\[header\]overlay=0:0/);
   assert.match(args[args.indexOf('-filter_complex') + 1], /\[3:v\]scale=1920:-1,format=rgba\[header\]/);
+});
+
+test('mail GIF is a 448x252 timelapse with 10 frames over 5 seconds', async () => {
+  const dir = testDir('mail-gif');
+  try {
+    const video = path.join(dir, 'video.mp4'), gif = path.join(dir, 'mail.gif');
+    await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-t', '10', '-c:v', 'h264_videotoolbox', video]);
+    await renderMailGif(video, gif);
+    const info = await probe(gif);
+    assert.equal(info.streams[0].width, 448);
+    assert.equal(info.streams[0].height, 252);
+    assert.equal(Number(info.streams[0].nb_frames), 10);
+    assert.ok(Math.abs(Number(info.format.duration) - 5) < 0.1, `GIF duration is 5 seconds, got ${info.format.duration}`);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test('bubble alpha has intermediate coverage within a two-pixel circumference', async () => {

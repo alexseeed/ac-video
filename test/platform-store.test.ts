@@ -64,6 +64,8 @@ test('platform video lists filter and paginate lead variables without leaking ra
   assert.equal(row.firstName, 'Änne'); assert.equal(row.companyName, '100% GmbH'); assert.equal(row.website, 'https://example.invalid/');
   assert.equal(row.failureReason, null); assert.equal(row.videoUrl, `https://videos.example.invalid/video/${ready.shortId}`); assert.match(row.thumbnailEmbed!, /<img/);
   assert.deepEqual(row.stats, { views: 1, starts: 1, finishes: 0, firstViewedAt: '2026-10-15T10:00:00.000Z', lastViewedAt: '2026-10-15T10:00:00.000Z' });
+  raw.failureReason = 'render_failed'; state.store.db.prepare('UPDATE videos SET data=? WHERE id=?').run(JSON.stringify(raw), ready.id);
+  assert.equal(state.store.platformVideo(state.id, ready.id).failureReason, null, 'a later success hides the old failure reason');
   assert.doesNotMatch(JSON.stringify(all), /rawOnly|not-for-platform|originalRow|muxAssetId|playbackId|leaseToken|token=secret/);
   assert.equal(state.store.platformVideos(state.id, { q: 'änNE' }).videos[0].id, ready.id);
   assert.equal(state.store.platformVideos(state.id, { q: 'MÜLLER' }).count, 1);

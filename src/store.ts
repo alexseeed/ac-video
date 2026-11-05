@@ -171,7 +171,7 @@ export class Store {
       max(CASE WHEN trigger='VIDEO_VIEWED' THEN event_at END) lastViewedAt FROM events WHERE video_id=?`).get(video.id);
     const text = (...keys: string[]) => { for (const key of keys) if (typeof video.variables[key] === 'string') return video.variables[key]; return null; };
     return { id: video.id, shortId: video.shortId, title: video.title, status: video.status, renderingStatus: document.renderingStatus, attempts: video.attempts,
-      failureReason: ['website_unreachable', 'render_failed'].includes(video.failureReason) ? video.failureReason : null,
+      failureReason: video.status !== 'rendered' && ['website_unreachable', 'render_failed'].includes(video.failureReason) ? video.failureReason : null,
       createdAt: video.createdAt, queuedAt: video.queuedAt ?? null, renderedAt: video.renderedAt ?? null,
       email: text('email'), firstName: text('first_name', 'firstName'), companyName: text('company_name', 'companyName'), website: text('website'),
       videoUrl: document.videoUrl, thumbnailUrl: document.thumbnailUrl, thumbnailEmbed: document.thumbnailEmbed,

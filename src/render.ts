@@ -262,6 +262,10 @@ export class Screenshotter {
         });
         const height = await page.evaluate(() => Math.max(1080, Math.min(8000, Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))));
         await page.screenshot({ path: output, fullPage: true, clip: { x: 0, y: 0, width: 1920, height }, timeout: remaining() });
+        // A single-color first screen must never become a finished video; unreadable probe values count as OK.
+        const stats = await mediaCommand([...FFMPEG, '-i', output, '-vf', 'crop=1920:1080:0:0,scale=256:-1,signalstats,metadata=print:file=-', '-f', 'null', '-']).catch(() => '');
+        const ymin = Number(/YMIN=([0-9.]+)/.exec(stats)?.[1]), ymax = Number(/YMAX=([0-9.]+)/.exec(stats)?.[1]);
+        if (Number.isFinite(ymin) && Number.isFinite(ymax) && ymax - ymin <= 12) throw new RenderError('website_blank');
         capture.recordedAt = new Date().toISOString();
         await writeFile(output + '.capture.json', JSON.stringify({ ...(capture.headerHeight ? { headerHeight: capture.headerHeight } : {}), recordedAt: capture.recordedAt }));
         return capture;

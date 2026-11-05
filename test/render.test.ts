@@ -38,7 +38,7 @@ test('lazy images are activated by scrolling, and fixed headers have a reusable 
       return;
     }
     response.setHeader('content-type', 'text/html');
-    response.end('<!doctype html><style>html{scroll-behavior:smooth}body{margin:0;height:4000px}header{position:fixed;top:0;width:100%;height:80px;background:blue}img{position:absolute;top:2300px}</style><header>Fixed</header><img id="lazy" width="100" height="100"><script>new IntersectionObserver(([entry],observer)=>{if(entry.isIntersecting){entry.target.src="/lazy.svg";observer.disconnect()}}).observe(document.querySelector("#lazy"))</script>');
+    response.end('<!doctype html><style>html{scroll-behavior:smooth}body{margin:0;height:4000px}header{position:fixed;top:0;width:100%;height:80px;background:blue}img{position:absolute;top:2300px}</style><header>Fixed</header><div style="position:absolute;left:500px;top:500px;width:100px;height:100px;background:#000"></div><img id="lazy" width="100" height="100"><script>new IntersectionObserver(([entry],observer)=>{if(entry.isIntersecting){entry.target.src="/lazy.svg";observer.disconnect()}}).observe(document.querySelector("#lazy"))</script>');
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const screenshotter = new Screenshotter(dir, 1, 120_000);
@@ -137,7 +137,7 @@ test('transparent backdrop headers are isolated from the page while preserving t
       main{position:absolute;inset:0;height:3000px}
       header{position:fixed;top:0;width:100%;height:80px;background:rgba(255,255,255,.4);backdrop-filter:blur(12px)}
       .mark{position:absolute;left:1800px;top:20px;width:60px;height:40px;background:#000}
-    </style><main style="visibility:visible!important;background:${request.url === '/dark' ? '#000' : '#fff'}!important"></main><header><svg width="0" height="0" aria-hidden="true"></svg><span class="mark"></span></header>`);
+    </style><main style="visibility:visible!important;background:${request.url === '/dark' ? '#000' : '#fff'}!important"></main><div style="position:absolute;left:500px;top:500px;width:100px;height:100px;background:${request.url === '/dark' ? '#fff' : '#000'}"></div><header><svg width="0" height="0" aria-hidden="true"></svg><span class="mark"></span></header>`);
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const screenshotter = new Screenshotter(dir, 1, 120_000);
@@ -169,7 +169,7 @@ test('a pill header composites transparently over the scrolling page', async () 
       .banner{position:absolute;top:0;left:0;width:100%;height:1080px;background:#ff0000}
       header{position:fixed;top:0;left:0;width:100%;height:80px;background:transparent}
       .pill{margin:10px auto;width:600px;height:60px;border-radius:30px;background:#0000ff}
-    </style><div class="banner"></div><header><svg width="0" height="0" aria-hidden="true"></svg><div class="pill"></div></header>`);
+    </style><div class="banner"></div><div style="position:absolute;left:500px;top:500px;width:100px;height:100px;background:#fff"></div><header><svg width="0" height="0" aria-hidden="true"></svg><div class="pill"></div></header>`);
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const screenshotter = new Screenshotter(dir, 1, 120_000);
@@ -201,7 +201,7 @@ test('frosted headers turn almost opaque while plain translucent headers stay se
     const headerBackground = request.url === '/frosted' ? 'background:rgba(255,255,255,.4);backdrop-filter:blur(12px)'
       : request.url === '/pseudo' ? 'background:transparent' : 'background:rgba(255,255,255,.4)';
     const pseudo = request.url === '/pseudo' ? 'header::before{content:"";position:absolute;inset:0;background:rgba(255,255,255,.4);backdrop-filter:blur(12px)}' : '';
-    response.end(`<!doctype html><style>body{margin:0;height:3000px;background:#fff}header{position:fixed;top:0;width:100%;height:80px;${headerBackground}}${pseudo}</style><header><svg width="0" height="0" aria-hidden="true"></svg></header>`);
+    response.end(`<!doctype html><style>body{margin:0;height:3000px;background:#fff}header{position:fixed;top:0;width:100%;height:80px;${headerBackground}}${pseudo}</style><div style="position:absolute;left:500px;top:500px;width:100px;height:100px;background:#000"></div><header><svg width="0" height="0" aria-hidden="true"></svg></header>`);
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const screenshotter = new Screenshotter(dir, 1, 120_000);
@@ -238,6 +238,31 @@ test('blank websites fail while image-only and late-loading pages capture', asyn
       (error: unknown) => error instanceof RenderError && error.reason === 'website_blank');
     assert.ok((await screenshotter.capture(`${url}/image-only`, path.join(dir, 'image.png'))).recordedAt);
     assert.ok((await screenshotter.capture(`${url}/late-text`, path.join(dir, 'late.png'))).recordedAt);
+  } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a single-color first screen fails while a normal page with text and image captures', async () => {
+  const dir = testDir('blank-first-screen');
+  const server = createServer((request, response) => {
+    if (request.url === '/dot.svg') {
+      response.setHeader('content-type', 'image/svg+xml');
+      response.end('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="red"/></svg>');
+      return;
+    }
+    response.setHeader('content-type', 'text/html');
+    if (request.url === '/below-fold') { response.end('<!doctype html><style>body{margin:0;height:2000px;background:#fff}</style><div style="position:absolute;top:1200px">Content below the first screen</div>'); return; }
+    if (request.url === '/dark') { response.end('<!doctype html><style>body{margin:0;height:2000px;background:#111;color:#111}</style><div>Dark single-color content</div>'); return; }
+    response.end('<!doctype html><style>body{margin:0}</style><h1>Hello</h1><img src="/dot.svg" width="100" height="100">');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const screenshotter = new Screenshotter(dir, 1, 120_000);
+  try {
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    await assert.rejects(screenshotter.capture(`${url}/below-fold`, path.join(dir, 'below.png')),
+      (error: unknown) => error instanceof RenderError && error.reason === 'website_blank');
+    await assert.rejects(screenshotter.capture(`${url}/dark`, path.join(dir, 'dark.png')),
+      (error: unknown) => error instanceof RenderError && error.reason === 'website_blank');
+    assert.ok((await screenshotter.capture(url, path.join(dir, 'normal.png'))).recordedAt);
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 

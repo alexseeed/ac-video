@@ -29,6 +29,21 @@ test('campaign video bitrate is optional and bounded to whole kilobits between 5
     assert.throws(() => validateCampaign(bad, 12));
   }
 });
+test('campaign head HTML and priority are optional and bounded', () => {
+  const base = campaignFixture(); validateCampaign(base, 12);
+  validateCampaign(campaignFixture({ priority: 0 }), 12);
+  validateCampaign(campaignFixture({ priority: 10 }), 12);
+  const headed = campaignFixture(); headed.landing.headHtml = '<script>fbq()</script><noscript></noscript>';
+  validateCampaign(headed, 12);
+  const maxed = campaignFixture(); maxed.landing.headHtml = 'x'.repeat(20000);
+  validateCampaign(maxed, 12);
+  for (const mutate of [
+    (v: any) => v.priority = -1, (v: any) => v.priority = 11, (v: any) => v.priority = 1.5,
+    (v: any) => v.priority = '1', (v: any) => v.priority = NaN, (v: any) => v.priority = null,
+    (v: any) => v.landing.headHtml = 'x'.repeat(20001),
+    (v: any) => v.landing.headHtml = 42, (v: any) => v.landing.headHtml = null, (v: any) => v.landing.headHtml = {},
+  ]) { const bad = structuredClone(base); mutate(bad); assert.throws(() => validateCampaign(bad, 12)); }
+});
 test('IDs are cryptographic alphabet-safe; HTTP validation and escaping preserve boundaries', () => {
   const ids = new Set(Array.from({ length: 500 }, () => randomId())); assert.equal(ids.size, 500);
   for (const id of ids) assert.match(id, /^[A-Za-z0-9_-]{21}$/);

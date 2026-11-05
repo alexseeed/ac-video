@@ -80,6 +80,17 @@ test('queue flags are explicit and queueAllVideosForRender has priority over ren
   assert.equal(all.testVideoQueued, false); assert.equal(store.claim(10).length, 2);
 });
 
+test('claim prefers higher campaign priority and keeps age order within equal priority', t => {
+  const state = setup(t); const { id } = state;
+  const prioritized = template('priority-campaign'); prioritized.priority = 1; state.store.campaignPut(prioritized, 110);
+  state.store.importVideos(id, { videos: [{ ...lead, originalUid: 'old-plain' }], importId: 'old', queueAllVideosForRender: true });
+  state.advance(1);
+  state.store.importVideos(prioritized.id, { videos: [{ ...lead, originalUid: 'new-priority' }], importId: 'new', queueAllVideosForRender: true });
+  state.advance(1);
+  state.store.importVideos(prioritized.id, { videos: [{ ...lead, originalUid: 'newer-priority' }], importId: 'newer', queueAllVideosForRender: true });
+  assert.deepEqual(state.store.claim(3).map(job => job.originalUid), ['new-priority', 'newer-priority', 'old-plain']);
+});
+
 test('leases expire after 30 minutes, reject stale workers and stop after three attempts', t => {
   const state = setup(t); const first = imported(state.store, state.id);
   assert.equal(first.attempts, 1); assert.equal(state.store.claim(1).length, 0);

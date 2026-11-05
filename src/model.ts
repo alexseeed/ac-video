@@ -14,8 +14,8 @@ export interface Campaign {
   leadSchemaMapping?: Record<string, string | null>;
   landing: { title: string; text: string; ctaLabel: string; ctaUrl: string;
     calendlyEmbedUrl?: string | null; logoUrl?: string | null; brandColor: string; imprintUrl: string; privacyUrl: string;
-    backgroundColor?: string; textColor?: string; ctaColor?: string; ctaTextColor?: string; creatorNameColor?: string; creatorName?: string };
-  createdAt?: string; archived?: boolean; titleTemplate?: string;
+    backgroundColor?: string; textColor?: string; ctaColor?: string; ctaTextColor?: string; creatorNameColor?: string; creatorName?: string; headHtml?: string };
+  createdAt?: string; archived?: boolean; titleTemplate?: string; priority?: number;
 }
 export const DEFAULT_DATA_DIR = path.resolve(process.env.DATA_ROOT_DIR || '/Volumes/Untitled/Codex/pitchlane-clone-20261015/data');
 export function ensureDataDirectory(value = DEFAULT_DATA_DIR): string {
@@ -60,6 +60,7 @@ export function validateCampaign(value: unknown, durationSec: number): asserts v
   require(typeof c.name === 'string' && c.name.trim(), 'name required');
   require(c.titleTemplate === undefined || typeof c.titleTemplate === 'string', 'titleTemplate must be a string');
   require(c.archived === undefined || typeof c.archived === 'boolean', 'archived must be boolean');
+  require(c.priority === undefined || (Number.isInteger(c.priority) && c.priority >= 0 && c.priority <= 10), 'priority must be an integer between 0 and 10');
   const asset = (p: unknown) => typeof p === 'string' && p.length > 0 && !p.startsWith('/') && !p.split(/[\\/]/).some(s => s === '..' || s === '.') && !p.includes('\0');
   require(asset(c.baseVideo), 'relative baseVideo required');
   require(!c.domain || (typeof c.domain === 'string' && /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(c.domain) && !c.domain.includes('..')), 'invalid domain');
@@ -97,6 +98,7 @@ export function validateCampaign(value: unknown, durationSec: number): asserts v
   require(/^#[a-f0-9]{6}$/i.test(c.landing.brandColor), 'brandColor must be hex');
   for (const key of ['backgroundColor', 'textColor', 'ctaColor', 'ctaTextColor', 'creatorNameColor'] as const) require(c.landing[key] === undefined || /^#[a-f0-9]{6}$/i.test(c.landing[key]!), `${key} must be hex`);
   require(c.landing.creatorName === undefined || typeof c.landing.creatorName === 'string', 'creatorName must be a string');
+  require(c.landing.headHtml === undefined || (typeof c.landing.headHtml === 'string' && c.landing.headHtml.length <= 20000), 'headHtml must be a string up to 20000 characters');
   for (const key of ['ctaUrl', 'imprintUrl', 'privacyUrl', 'logoUrl', 'calendlyEmbedUrl'] as const) {
     const url = c.landing[key]; require(!url || safeHttpUrl(url), `invalid landing ${key}`);
   }

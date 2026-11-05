@@ -510,7 +510,7 @@ export class Store {
     return this.db.transaction(() => {
       const now = this.now();
       this.db.prepare("UPDATE videos SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,lease_until=NULL,lease_token=NULL WHERE status='rendering' AND lease_until<=?").run(now);
-      const rows = this.db.prepare("SELECT * FROM videos WHERE status='queued' AND attempts<3 ORDER BY created_ms,id LIMIT ?").all(limit) as any[];
+      const rows = this.db.prepare("SELECT v.* FROM videos v JOIN campaigns c ON c.id=v.campaign_id WHERE v.status='queued' AND v.attempts<3 ORDER BY coalesce(json_extract(c.data,'$.priority'),0) DESC,v.created_ms,v.id LIMIT ?").all(limit) as any[];
       if (rows.length) this.db.prepare('UPDATE worker_activity SET last_claim_at=? WHERE id=1').run(new Date(now).toISOString());
       return rows.map(row => {
         const video = this.rowVideo(row)!; const token = randomId(32); const at = new Date(now).toISOString();

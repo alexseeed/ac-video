@@ -120,6 +120,34 @@ test('Landing applies campaign colors and escapes creator, with title below play
   assert.ok(response.headers.get('content-security-policy')?.includes('frame-src https://calendly.com'));
 });
 
+test('Landing head HTML runs only on the public page with matching nonce and Facebook CSP', async t => {
+  const app = await setup(t); const id = campaignFixture().id;
+  const video = app.ready();
+  const expected = (nonce: string, facebook: boolean) => `default-src 'none'; script-src 'nonce-${nonce}' https://cdn.jsdelivr.net${facebook ? ' https://connect.facebook.net' : ''}; style-src 'unsafe-inline'; img-src https: data:; media-src https://stream.mux.com https://image.mux.com blob:; connect-src 'self' https://*.mux.com https://*.litix.io${facebook ? ' https://www.facebook.com https://connect.facebook.net' : ''}; frame-src https://calendly.com https://*.calendly.com; font-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+  const nonceOf = (csp: string) => csp.match(/script-src 'nonce-([^']+)'/)![1];
+  const plain = await app.request(`/video/${video.shortId}`);
+  assert.equal(plain.headers.get('content-security-policy'), expected(nonceOf(plain.headers.get('content-security-policy')!), false));
+  const campaign = campaignFixture();
+  campaign.landing.headHtml = '<script>window.__fbqInit=true</script><noscript><img src="https://www.facebook.com/tr"></noscript>';
+  app.store.campaignPut(campaign, 12);
+  const page = await app.request(`/video/${video.shortId}`);
+  const html = await page.text(); const csp = page.headers.get('content-security-policy')!;
+  const nonce = nonceOf(csp);
+  assert.ok(html.includes(`</title><script nonce="${nonce}">window.__fbqInit=true</script>`));
+  assert.ok(html.includes('<noscript><img src="https://www.facebook.com/tr"></noscript>'));
+  assert.equal(csp, expected(nonce, true));
+  const issued = await (await app.request(`/api/platform/v1/campaigns/${id}/videos/${video.id}/preview-ticket`, { method: 'POST', headers: { 'X-Api-Key': apiKey } })).json();
+  const previewUrl = new URL(issued.url);
+  const preview = await app.request(previewUrl.pathname + previewUrl.search);
+  assert.doesNotMatch(await preview.text(), /__fbqInit|facebook\.com\/tr/);
+  assert.equal(preview.headers.get('content-security-policy'), expected(nonceOf(preview.headers.get('content-security-policy')!), false));
+  const redirect = await app.request(`/video/${video.shortId}?internal=offline-internal`);
+  const internalCookie = redirect.headers.get('set-cookie')!.split(';')[0];
+  const internal = await app.request(`/video/${video.shortId}`, { headers: { cookie: internalCookie } });
+  assert.doesNotMatch(await internal.text(), /__fbqInit|facebook\.com\/tr/);
+  assert.equal(internal.headers.get('content-security-policy'), expected(nonceOf(internal.headers.get('content-security-policy')!), false));
+});
+
 test('Only valid human beacons track, FIRST once; dedupe 30m and internal cookie', async t => {
   const app = await setup(t); const video = app.ready(); const path = `/video/${video.shortId}`;
   const page = await app.request(path); const cookie = page.headers.get('set-cookie')!.split(';')[0]; const data = beacon(await page.text());

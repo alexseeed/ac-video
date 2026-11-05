@@ -32,7 +32,7 @@ webhooks list
 # worker once  oder  worker run
 ```
 
-`campaign.json` entspricht [SPEC-phase1.md](../SPEC-phase1.md). Assets liegen relativ dazu auf dem Air. Die Verzeichnisnamen unter `CAMPAIGNS_DIR` müssen den Kampagnen-IDs entsprechen. `campaign push` prüft vorhandene Assets, relative Pfade, Basisvideo mit Video-/Audiostream, lückenlose Seiten, framegenaue Grenzen und Landing-URLs und überträgt nur Vorlage und gemessene Dauer an `PUT /admin/campaigns/:id` (Bearer `WORKER_TOKEN`). Weder Video noch Bilder werden auf den API-Server geladen. Bei Änderungen Vorlage erneut pushen; der Worker verweigert abweichende lokale Vorlagen.
+`campaign.json` entspricht [SPEC-phase1.md](../SPEC-phase1.md). Es kann `priority` (ganze Zahl 0–10, höher wird zuerst gerendert) und `landing.headHtml` (rohes Kopf-HTML wie ein Facebook-Pixel, nur auf der öffentlichen Seite aktiv) enthalten. Assets liegen relativ dazu auf dem Air. Die Verzeichnisnamen unter `CAMPAIGNS_DIR` müssen den Kampagnen-IDs entsprechen. `campaign push` prüft vorhandene Assets, relative Pfade, Basisvideo mit Video-/Audiostream, lückenlose Seiten, framegenaue Grenzen und Landing-URLs und überträgt nur Vorlage und gemessene Dauer an `PUT /admin/campaigns/:id` (Bearer `WORKER_TOKEN`). Weder Video noch Bilder werden auf den API-Server geladen. Bei Änderungen Vorlage erneut pushen; der Worker verweigert abweichende lokale Vorlagen.
 
 ## Konfiguration
 

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { copyFile, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { LocalRenderer, RenderError, Screenshotter, bubbleMaskFilter, campaignCacheKey, mediaCommand, probe, scrollExpression, segmentArguments } from '../src/render.js';
 import { campaignFixture, testDir } from './helpers.js';
@@ -46,7 +46,7 @@ test('lazy images are activated by scrolling, and fixed headers have a reusable 
     const capture = await screenshotter.capture(`http://127.0.0.1:${(server.address() as {port:number}).port}`, path.join(dir, 'page.png'));
     assert.ok(imageFinishedAt > 0 && imageFinishedAt <= Date.now(), 'IntersectionObserver image finished before screenshot');
     assert.equal(capture.headerHeight, 80); assert.ok(capture.headerPath);
-    assert.equal((await probe(capture.path)).streams[0].height, 4000);
+    assert.equal((await probe(capture.path)).streams[0].height, 2480);
     assert.equal((await probe(capture.headerPath!)).streams[0].height, 80);
     assert.deepEqual(JSON.parse(await readFile(capture.path + '.capture.json', 'utf8')), { headerHeight: 80, recordedAt: capture.recordedAt });
     assert.ok(Date.parse(capture.recordedAt!) >= imageFinishedAt);
@@ -263,6 +263,41 @@ test('a single-color first screen fails while a normal page with text and image 
     await assert.rejects(screenshotter.capture(`${url}/dark`, path.join(dir, 'dark.png')),
       (error: unknown) => error instanceof RenderError && error.reason === 'website_blank');
     assert.ok((await screenshotter.capture(url, path.join(dir, 'normal.png'))).recordedAt);
+  } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('height:100% pages paint content far below the fold', async () => {
+  const dir = testDir('full-height-page');
+  const server = createServer((_request, response) => {
+    response.setHeader('content-type', 'text/html');
+    response.end('<!doctype html><style>html,body{height:100%;margin:0;background:#fff;color:#000}h1{position:absolute;left:8px;top:8px;margin:0}.gap{height:2400px}.band{width:100px;height:100px;background:#000;margin-left:100px}</style><h1>Full height content</h1><div class="gap"></div><div class="band"></div>');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const screenshotter = new Screenshotter(dir, 1, 120_000);
+  try {
+    const capture = await screenshotter.capture(`http://127.0.0.1:${(server.address() as { port: number }).port}`, path.join(dir, 'page.png'));
+    assert.equal((await probe(capture.path)).streams[0].height, 2500);
+    const pixels = await captureSamples(capture.path, [[150, 2450]], path.join(dir, 'pixels.pgm'));
+    assert.ok(pixels[0] < 10, 'content well below 1080 px is painted');
+  } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('captures end at content plus 80 px, within 1080 px and full height', async () => {
+  const dir = testDir('trimmed-footer');
+  const server = createServer((request, response) => {
+    response.setHeader('content-type', 'text/html');
+    if (request.url === '/short') { response.end('<!doctype html><style>body{margin:0;background:#fff;color:#000}</style><h1>Short page</h1><div style="width:100px;height:100px;background:#000"></div>'); return; }
+    if (request.url === '/full-bleed') { response.end('<!doctype html><style>body{margin:0;height:3000px;background:#fff;color:#000}.band{position:absolute;left:100px;top:2900px;width:100px;height:100px;background:#000}h1{margin:0}</style><h1>Full bleed content</h1><div class="band"></div>'); return; }
+    response.end('<!doctype html><style>body{margin:0;height:3000px;background:#fff;color:#000}.block{position:absolute;left:100px;top:200px;width:300px;height:1300px;background:#000}h1{position:absolute;left:500px;top:300px;margin:0}</style><h1>Top content</h1><div class="block"></div>');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const screenshotter = new Screenshotter(dir, 1, 120_000);
+  try {
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    assert.equal((await probe((await screenshotter.capture(url, path.join(dir, 'trailing.png'))).path)).streams[0].height, 1580);
+    assert.equal((await probe((await screenshotter.capture(`${url}/short`, path.join(dir, 'short.png'))).path)).streams[0].height, 1080);
+    assert.equal((await probe((await screenshotter.capture(`${url}/full-bleed`, path.join(dir, 'bleed.png'))).path)).streams[0].height, 3000);
+    assert.deepEqual((await readdir(dir)).filter(file => file.endsWith('.rows.bin') || file.endsWith('.trim.png')), [], 'trim temp files are removed');
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 

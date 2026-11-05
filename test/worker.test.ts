@@ -147,7 +147,7 @@ test('screenshot timeout defaults to 45 seconds and accepts only positive intege
 
 test('website capture includes full body scroll height and caps the image at 8000 pixels', { timeout: 180_000 }, async () => {
   const dataDir = testDir('capture-full-height'), output = path.join(dataDir, 'full.png');
-  const server = await localServer((_request, response) => { response.setHeader('content-type', 'text/html'); response.end('<!doctype html><style>body{margin:0}main{height:9500px;background:linear-gradient(white,blue)}</style><main>Long local website</main>'); });
+  const server = await localServer((_request, response) => { response.setHeader('content-type', 'text/html'); response.end('<!doctype html><style>body{margin:0}main{height:9500px;background:linear-gradient(white,blue)}.band{position:absolute;left:100px;top:7900px;width:200px;height:1600px;background:#000}</style><main>Long local website</main><div class="band"></div>'); });
   const screenshots = new Screenshotter(dataDir, 1, 120_000);
   try { await screenshots.capture(server.url, output); const image = (await probe(output)).streams[0]; assert.equal(image.width, 1920); assert.equal(image.height, 8000); }
   finally { await screenshots.close(); await server.close(); }

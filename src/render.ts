@@ -82,7 +82,9 @@ export async function campaignCacheKey(campaign: Campaign, dir: string): Promise
 }
 
 // These selectors only hide known consent layers; no consent is granted and no button is clicked.
-export const CMP_CSS = `#usercentrics-root,#usercentrics-cmp-ui,#CybotCookiebotDialog,#CybotCookiebotDialogBodyUnderlay,#BorlabsCookieBox,.borlabs-cookie,#onetrust-consent-sdk,#onetrust-banner-sdk,.onetrust-pc-dark-filter,.cmplz-cookiebanner,.cmplz-popup-overlay,.rcb-banner,.rcb-consent,.cky-consent-container,.cky-overlay,#cookie-law-info-bar,.cli-modal-backdrop,[data-cookiebanner],#CookiebotWidget{display:none!important;visibility:hidden!important}html,body{overflow:auto!important;scroll-behavior:auto!important}`;
+// Visible body overflow keeps height:100% pages painting below the fold instead of trapping them in a viewport-high scroll box.
+// shortcut: pages with their own inner scroll area under body overflow:hidden stay a still frame; revisit when samples show it.
+export const CMP_CSS = `#usercentrics-root,#usercentrics-cmp-ui,#CybotCookiebotDialog,#CybotCookiebotDialogBodyUnderlay,#BorlabsCookieBox,.borlabs-cookie,#onetrust-consent-sdk,#onetrust-banner-sdk,.onetrust-pc-dark-filter,.cmplz-cookiebanner,.cmplz-popup-overlay,.rcb-banner,.rcb-consent,.cky-consent-container,.cky-overlay,#cookie-law-info-bar,.cli-modal-backdrop,[data-cookiebanner],#CookiebotWidget{display:none!important;visibility:hidden!important}html{overflow:auto!important;scroll-behavior:auto!important}body{overflow:visible!important;scroll-behavior:auto!important}`;
 
 export async function chromiumExecutable(): Promise<string | undefined> {
   if (process.env.CHROMIUM_EXECUTABLE) return process.env.CHROMIUM_EXECUTABLE;
@@ -266,6 +268,27 @@ export class Screenshotter {
         const stats = await mediaCommand([...FFMPEG, '-i', output, '-vf', 'crop=1920:1080:0:0,scale=256:-1,signalstats,metadata=print:file=-', '-f', 'null', '-']).catch(() => '');
         const ymin = Number(/YMIN=([0-9.]+)/.exec(stats)?.[1]), ymax = Number(/YMAX=([0-9.]+)/.exec(stats)?.[1]);
         if (Number.isFinite(ymin) && Number.isFinite(ymax) && ymax - ymin <= 12) throw new RenderError('website_blank');
+        // A solid footer would scroll into emptiness; end the capture at the last content row plus a margin.
+        await (async () => {
+          const rowsFile = output + '.rows.bin', cropped = output + '.trim.png';
+          try {
+            await mediaCommand([...FFMPEG, '-i', output, '-vf', 'scale=64:ih:flags=area,format=gray', '-f', 'rawvideo', rowsFile]);
+            const rows = await readFile(rowsFile), width = 64, full = Math.floor(rows.length / width);
+            let last = -1;
+            for (let y = 0; y < full; y++) {
+              let min = 255, max = 0;
+              for (let x = 0; x < width; x++) { const value = rows[y * width + x]; if (value < min) min = value; if (value > max) max = value; }
+              if (max - min > 4) last = y;
+            }
+            const trimmed = Math.max(1080, Math.min(full, last + 81 + ((last + 81) & 1)));
+            if (trimmed < full) {
+              await mediaCommand([...FFMPEG, '-i', output, '-vf', `crop=iw:${trimmed}:0:0`, cropped]);
+              await rename(cropped, output);
+            }
+          } finally {
+            await rm(rowsFile, { force: true }); await rm(cropped, { force: true });
+          }
+        })().catch(() => {});
         capture.recordedAt = new Date().toISOString();
         await writeFile(output + '.capture.json', JSON.stringify({ ...(capture.headerHeight ? { headerHeight: capture.headerHeight } : {}), recordedAt: capture.recordedAt }));
         return capture;

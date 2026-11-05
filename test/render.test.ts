@@ -194,6 +194,29 @@ test('a pill header composites transparently over the scrolling page', async () 
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
+test('frosted headers turn almost opaque while plain translucent headers stay see-through', async () => {
+  const dir = testDir('frosted-header');
+  const server = createServer((request, response) => {
+    response.setHeader('content-type', 'text/html');
+    const headerBackground = request.url === '/frosted' ? 'background:rgba(255,255,255,.4);backdrop-filter:blur(12px)'
+      : request.url === '/pseudo' ? 'background:transparent' : 'background:rgba(255,255,255,.4)';
+    const pseudo = request.url === '/pseudo' ? 'header::before{content:"";position:absolute;inset:0;background:rgba(255,255,255,.4);backdrop-filter:blur(12px)}' : '';
+    response.end(`<!doctype html><style>body{margin:0;height:3000px;background:#fff}header{position:fixed;top:0;width:100%;height:80px;${headerBackground}}${pseudo}</style><header></header>`);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const screenshotter = new Screenshotter(dir, 1, 120_000);
+  try {
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    for (const [route, opaque] of [['/frosted', true], ['/pseudo', true], ['/plain', false]] as const) {
+      const capture = await screenshotter.capture(`${url}${route}`, path.join(dir, `${route.slice(1)}.png`));
+      assert.equal(capture.headerHeight, 80); assert.ok(capture.headerPath);
+      const alpha = await captureAlpha(capture.headerPath!, [[960, 40]], path.join(dir, `${route.slice(1)}-alpha.pgm`));
+      if (opaque) assert.ok(alpha[0] >= 229, `${route} header is almost opaque without its blur (alpha ${alpha[0]})`);
+      else assert.ok(alpha[0] > 0 && alpha[0] < 200, `plain header stays translucent (alpha ${alpha[0]})`);
+    }
+  } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
 test('explicit scroll preserves pauses and signed eased moves; omitted scroll retains phase1 behavior', () => {
   const campaign = campaignFixture(), page = campaign.pages[0];
   assert.equal(scrollExpression(page, 4), '(ih-oh)*min(t/4,1)');

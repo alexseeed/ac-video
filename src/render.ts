@@ -76,7 +76,7 @@ async function fileHash(file: string): Promise<string> {
 }
 
 export async function campaignCacheKey(campaign: Campaign, dir: string): Promise<string> {
-  const digest = createHash('sha256').update('ac-video-render-v5-transparent-header\n').update(JSON.stringify(campaign));
+  const digest = createHash('sha256').update('ac-video-render-v6-frosted-header\n').update(JSON.stringify(campaign));
   for (const relative of [campaign.baseVideo, ...campaign.pages.flatMap(page => page.type === 'image' ? [page.src] : [])]) digest.update(relative).update(await fileHash(await localAsset(dir, relative)));
   return digest.digest('hex');
 }
@@ -183,16 +183,35 @@ export class Screenshotter {
               }
             }
             for (const el of [document.body, document.documentElement]) el.style.setProperty('background', 'transparent', 'important');
+            // Frosted glass loses its blur in isolation, so give blurred header parts an almost opaque background.
+            // No function definitions here: the transpiler would wrap them in a helper the browser cannot see.
+            for (const el of document.querySelectorAll<HTMLElement>('[data-ac-video-header],[data-ac-video-header] *')) {
+              for (let kind = 0; kind < 3; kind++) {
+                const style = kind === 0 ? getComputedStyle(el) : getComputedStyle(el, kind === 1 ? '::before' : '::after');
+                const plain = style.getPropertyValue('backdrop-filter'), webkit = style.getPropertyValue('-webkit-backdrop-filter');
+                if ((plain === '' || plain === 'none') && (webkit === '' || webkit === 'none')) continue;
+                const match = style.backgroundColor.match(/rgba?\(([^)]+)\)/);
+                const parts = match ? match[1].split(',').map(part => parseFloat(part)) : null;
+                const opaque = !parts || parts.length < 3 || (parts[3] ?? 1) === 0 ? 'rgba(255,255,255,0.92)' : `rgba(${parts[0]},${parts[1]},${parts[2]},0.92)`;
+                if (!el.hasAttribute('data-ac-video-header-original-style')) {
+                  el.setAttribute('data-ac-video-header-original-style', el.getAttribute('style') ?? '');
+                  if (!el.hasAttribute('style')) el.setAttribute('data-ac-video-header-no-style', '');
+                }
+                if (kind === 0) el.style.setProperty('background-color', opaque, 'important');
+                else if (kind === 1) { el.style.setProperty('--ac-video-frosted-before', opaque, 'important'); el.setAttribute('data-ac-video-frosted-before', ''); }
+                else { el.style.setProperty('--ac-video-frosted-after', opaque, 'important'); el.setAttribute('data-ac-video-frosted-after', ''); }
+              }
+            }
           });
           // Keep layout and the header's own hidden menus, but remove every backdrop pixel from page content.
-          const isolation = await page.addStyleTag({ content: '[data-ac-video-header-ancestor]::before,[data-ac-video-header-ancestor]::after{visibility:hidden!important}' });
+          const isolation = await page.addStyleTag({ content: '[data-ac-video-header-ancestor]::before,[data-ac-video-header-ancestor]::after{visibility:hidden!important}[data-ac-video-frosted-before]::before{background-color:var(--ac-video-frosted-before)!important}[data-ac-video-frosted-after]::after{background-color:var(--ac-video-frosted-after)!important}' });
           try { await page.screenshot({ path: capture.headerPath, clip: { x: 0, y: 0, width: 1920, height: headerHeight }, timeout: remaining(), omitBackground: true }); }
           finally { await isolation.evaluate(style => {
             style.parentNode?.removeChild(style);
             for (const el of document.querySelectorAll('[data-ac-video-header-original-style]')) {
               if (el.hasAttribute('data-ac-video-header-no-style')) el.removeAttribute('style');
               else el.setAttribute('style', el.getAttribute('data-ac-video-header-original-style')!);
-              el.removeAttribute('data-ac-video-header-original-style'); el.removeAttribute('data-ac-video-header-no-style'); el.removeAttribute('data-ac-video-header-ancestor');
+              el.removeAttribute('data-ac-video-header-original-style'); el.removeAttribute('data-ac-video-header-no-style'); el.removeAttribute('data-ac-video-header-ancestor'); el.removeAttribute('data-ac-video-frosted-before'); el.removeAttribute('data-ac-video-frosted-after');
             }
           }); }
         }

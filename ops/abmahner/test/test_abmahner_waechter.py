@@ -49,6 +49,7 @@ class FakeClients:
         self.head_default = 404
         self.crm_blocked = []  # (lead_id, status_id)
         self.crm_fail = None
+        self.pl_fail = None
 
     def crm_activities(self, skip, limit=100, since=None):
         del since
@@ -94,6 +95,8 @@ class FakeClients:
         return list(self.campaigns)
 
     def pitchlane_search(self, campaign_id, query, offset=0, limit=100):
+        if self.pl_fail:
+            raise w.StepError("pitchlane_search", self.pl_fail)
         data = self.pl_videos.get((campaign_id, query), {"count": 0, "videos": []})
         videos = data["videos"][offset:offset + limit]
         return {"count": data["count"], "videos": videos}
@@ -1578,9 +1581,9 @@ class A1eNetz(Base):
             _Resp(200, {"data": [activity], "has_more": False}),
             TimeoutError("timed out"),
             _Resp(200, envelope),
+            _Resp(200, {}),
+            _Resp(200, {}),
             _Resp(200, []),
-            _Resp(200, {}),
-            _Resp(200, {}),
         ]
         sleeps = self._ohne_schlaf()
         with _patch("abmahner_waechter.urllib.request.urlopen", side_effect=antworten) as fake:
@@ -2176,6 +2179,25 @@ class A1iFristen(Base):
             w._http_json("GET", url)
         self.assertEqual(handler.hits, 3)
         self.assertEqual(sleeps, [2, 6])
+
+
+class A1jSperrenZuerst(Base):
+    def test_pitchlane_ausfall_verhindert_sperre_nicht(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.clients.campaigns = [{"id": "camp1"}]
+        self.clients.pl_fail = "Pitchlane down"
+        with redirect_stderr(io.StringIO()):
+            w.run(self.cfg, self.clients)
+        self.assertEqual(sorted(self.clients.blocked), ["firma-a.example", "x@firma-a.example"])
+        self.assertEqual(sorted((k, v) for k, v, _ in self.clients.psql),
+                         [("domain", "firma-a.example"), ("email", "x@firma-a.example")])
 
 
 if __name__ == "__main__":

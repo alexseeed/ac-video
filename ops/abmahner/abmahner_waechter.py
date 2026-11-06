@@ -1027,6 +1027,8 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     proven = [r for r in records if r["mails"] or r["domains"]]
     if len(records) == 1 and len(proven) == 1:
         record = proven[0]
+        if not dry_run:
+            _sperren(cfg, clients, activity, record)
         ac_hits = find_ac_hits(cfg, record["mails"], record["domains"])
         pl_hits = find_pitchlane_hits(cfg, clients, record["mails"], record["domains"])
         finding = {**base, "status": "eindeutig", "partei": _party(record),
@@ -1036,7 +1038,6 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
         findings.append(finding)
         if dry_run:
             return "eindeutig"
-        _sperren(cfg, clients, activity, record)
         for hit in ac_hits:
             _protokoll_append(cfg["STATE_DIR"], {"zeit": _iso(_now()), "partei": _party(record),
                                                  "grund": hit["reason"], "wert": hit["value"], "system": "ac-video",

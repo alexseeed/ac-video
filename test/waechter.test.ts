@@ -46,7 +46,8 @@ async function setup(t: any) {
   const envFile = path.join(dir, 'test.env');
   await writeFile(envFile, `OTHER=1\nAPI_KEYS=${key},second-fixture-key\n`);
   const alertBin = path.join(dir, 'ops-alert');
-  await writeFile(alertBin, '#!/bin/sh\nprintf \'%s\\n\' "$1" >> "$WAECHTER_ALERT_LOG"\n');
+  // Alle Argumente loggen: ein --handlung-Flag wuerde jeden exakten Textvergleich unten brechen.
+  await writeFile(alertBin, '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$WAECHTER_ALERT_LOG"\n');
   await chmod(alertBin, 0o755);
   const failingBin = path.join(dir, 'ops-alert-fail');
   await writeFile(failingBin, '#!/bin/sh\nexit 3\n');

@@ -6,7 +6,7 @@
   <key>ProgramArguments</key>
   <array>
     <string>/usr/bin/python3</string>
-    <string>/Users/alexanderheeg/ac-video-worker/deploy/ac-video-retry-release.py</string>
+    <string>/Users/alexanderheeg/ac-video-worker/app/deploy/ac-video-retry-release.py</string>
     <string>--campaign</string>
     <string>geo-fallback-20261105</string>
   </array>

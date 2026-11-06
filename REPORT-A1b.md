@@ -339,3 +339,54 @@ grün), ein Commit je Punkt (`c7f1f39`…`072309a` auf
   bestätigter Sperre sind nur Journal + Pending (kein Totmann);
   `failed`-Videos brauchen Handlöschung; Anwaltskanzleien in eigener
   Sache bleiben ausgenommen.
+
+## Nachtrag A1k: Fehlgriffe aus dem Live-Trockenlauf (06.11.)
+
+Quelle: Trockenlauf über 231 Kanzlei-Aktivitäten seit 01.09.
+(`SPEC-A1k-trockenlauf.md`). Umsetzung vertikal je Punkt (TDD: erst
+rot, dann grün), ein Commit auf `muse/abmahner-waechter`.
+
+- P1 Zwei-Schlüssel-Regel: Automatisch gesperrt/gelöscht wird nur,
+  wenn Gemini die Partei als `abmahner` in
+  `abmahnung|unterlassung_werbung|schadensersatz_spam` einstuft
+  **und** Betreff/Text/Anhangnamen ein Stichwort enthalten
+  (`ZWEI_SCHLUESSEL_RE` auf gefaltetem Text: `abmahn|unterlass|`
+  `unzulässig… (E-Mail-)Werbung|Werbe-E-Mail|spam|Zustellung einer`
+  `Nachricht|rechtsanwaltliche Vertretung|zedent|Entschädigung`
+  `wegen|Sperrliste|Werbewiderspruch`). Fehlt das Stichwort, wird
+  die belegte Partei wie unklar gefragt (gleicher Handlungstext,
+  täglich wiederholt); Status `unklar`. Das Rückfallnetz
+  (`RUECKFALL_RE`) bleibt unverändert.
+- P2 Behörden und Rechtsportale nie als Abmahner-Domain: neue
+  Listen `BEHOERDEN_ENDUNGEN` (`gv.at`, `gov`, `bund.de`,
+  `admin.ch`, `europa.eu`, `bundesnetzagentur.de`, `bsi.bund.de`),
+  Label-Prüfung `gov`/`justiz` (deckt auch `gov.uk`-Formen ab) und
+  feste Liste `RECHTSPORTALE` (8 Domains, u. a. `jurawelt.com`,
+  `lto.de`) — eine Stelle: `_excluded_domain`, gilt damit für
+  Mails, Domains, Kandidaten und Nachtrag-Sperren.
+- P3 `www.` wird in `_norm_domain` entfernt (eine Stelle);
+  Mail-Domains laufen dort ebenfalls durch (`prove_person`,
+  CRM-/Instantly-Kandidaten, CRM-Exakt-Treffer); Duplikate fallen
+  über die bestehenden Mengen/`seen`-Prüfungen weg.
+- P4 Konsistenz je Partei: folgt aus P1 + vorhandenem
+  Partei-Schlüssel — dieselbe normalisierte Partei wird je Lauf
+  höchstens einmal gefragt (`unklar_fragen`, 24-h-Drossel), auch
+  wenn sie in einer Nachricht Beleg hat und in einer anderen
+  nicht.
+- README (Ablauf, Ausschlussliste) an den neuen Vertrag
+  angepasst; ein alter Test (`thread-1`) bekam ein Stichwort im
+  Fixture-Text (Zweck: Cursor-Überlappung, unverändert).
+- Tests: 5 neue (`A1kTrockenlauf`, echte Trockenlauf-Fälle,
+  Personen anonymisiert): Pilotprojekt fragt statt sperrt,
+  `fb.gv.at` nie gesperrt (trotz Impressum-Beleg), `jurawelt.com`
+  nicht mitgesperrt, `www.` entdoppelt, gleiche Partei fragt
+  einmal.
+  `python3 -m unittest discover -s ops/abmahner/test` 157/157,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 13/13.
+- Controller: Skript deployen, keine Env-/Unit-Änderung.
+  Ungeprüft: echter Trockenlauf über die 231 Aktivitäten (erwartet:
+  Pilotprojekt/Behörde/Portal-Fälle werden Fragen statt Sperren),
+  echte Schreibweisen der Stichwörter (z. B. „Sperr-Liste“,
+  „Werbe-Widerspruch“ mit Bindestrich treffen nicht). Restrisiko:
+  echte Abmahnung ohne Stichwort im Text (nur im PDF) wird nur
+  gefragt statt gesperrt — gewollt (lieber eine Frage zu viel).

@@ -42,6 +42,11 @@ EXCLUDED_DOMAINS = {"cyfire.de", "palebridge.com", "clpr.eu", "anwalt-kg.de",
                     "copecart.com", "qonto.com", "instagram.com", "google.com",
                     "kp-recht.de"}
 EXCLUDED_RE = re.compile(r"(^|[.-])(rechtsanwalt|anwalt|anwaelte|kanzlei|inkasso|justiz|gericht)([.-]|$)")
+RECHTSPORTALE = frozenset({"jurawelt.com", "anwalt.de", "juraforum.de", "frag-einen-anwalt.de",
+                           "kanzleien.de", "rechtsanwalt.com", "haufe.de", "lto.de"})
+BEHOERDEN_ENDUNGEN = frozenset({"gv.at", "gov", "bund.de", "admin.ch", "europa.eu",
+                               "bundesnetzagentur.de", "bsi.bund.de"})
+BEHOERDEN_LABELS = frozenset({"gov", "justiz"})
 ERKENNUNG_SCHRITTE = {"crm", "gemini", "instantly_search"}
 FREEMAIL = {"gmail.com", "googlemail.com", "gmx.de", "gmx.net", "gmx.at", "gmx.ch",
             "web.de", "t-online.de", "hotmail.de", "hotmail.com", "outlook.de",
@@ -601,6 +606,8 @@ def _norm_domain(value):
     else:
         domain = domain.split("/")[0].split("?")[0].split(":")[0]
     domain = domain.strip().lower().rstrip(".")
+    if domain.startswith("www."):
+        domain = domain[4:]
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}", domain):
         return ""
     return domain
@@ -616,7 +623,10 @@ def _excluded_domain(domain):
         return True
     if EXCLUDED_RE.search(domain):
         return True
-    return any(domain == d or domain.endswith("." + d) for d in EXCLUDED_DOMAINS)
+    if BEHOERDEN_LABELS & set(domain.split(".")):
+        return True
+    return any(domain == d or domain.endswith("." + d)
+               for d in EXCLUDED_DOMAINS | RECHTSPORTALE | BEHOERDEN_ENDUNGEN)
 
 
 def _domain_usable(domain):
@@ -727,7 +737,7 @@ def _crm_candidates(clients, name, firma):
                 if _domain_usable(domain):
                     found.append((domain, "CRM-Lead"))
             for mail in _clean_mails(lead.get("emails") or lead.get("contact_emails") or []):
-                domain = mail.rsplit("@", 1)[1]
+                domain = _norm_domain(mail.rsplit("@", 1)[1])
                 if _domain_usable(domain):
                     found.append((domain, "CRM-Lead"))
     return found
@@ -801,7 +811,7 @@ def _instantly_candidates(clients, name, firma):
                 continue
             mail = str(lead.get("email") or "").strip().lower()
             if MAIL_RE.match(mail):
-                domain = mail.rsplit("@", 1)[1]
+                domain = _norm_domain(mail.rsplit("@", 1)[1])
                 if _domain_usable(domain):
                     found.append((domain, "Instantly"))
             host = _norm_domain(lead.get("website") or "")
@@ -814,7 +824,11 @@ def prove_person(cfg, clients, person):
     """Belegte Mails/Domains einer Gemini-Person plus Kandidaten-Nachweis."""
     name, firma = person.get("name") or "", person.get("firma") or ""
     mails = _clean_mails(person.get("mails"))
-    domains = {m.rsplit("@", 1)[1] for m in mails if _domain_usable(m.rsplit("@", 1)[1])}
+    domains = set()
+    for mail in mails:
+        dom = _norm_domain(mail.rsplit("@", 1)[1])
+        if _domain_usable(dom):
+            domains.add(dom)
     if any(m.rsplit("@", 1)[1] in FREEMAIL for m in mails):
         return {"name": name, "firma": firma, "mails": mails,
                 "domains": sorted(domains), "candidates": []}
@@ -1092,7 +1106,7 @@ def _crm_treffer_exakt(lead, mails, domains):
     kontakt = _crm_kontakt_mails(lead)
     if any(m in mails for m in kontakt):
         return True
-    if any(m.rsplit("@", 1)[1] in domains for m in kontakt if "@" in m):
+    if any(_norm_domain(m.rsplit("@", 1)[1]) in domains for m in kontakt if "@" in m):
         return True
     for key in ("url", "website"):
         host = _host_of(lead.get(key) or "")
@@ -1343,6 +1357,15 @@ def _gift_text(cfg, activity):
 
 RUECKFALL_RE = re.compile(r"abmahn|unterlassung|unzulassige e.?mail.?werbung|spam|"
                           r"zustellung einer nachricht|rechtsanwaltliche vertretung")
+ZWEI_SCHLUESSEL_RE = re.compile(
+    r"abmahn|unterlass|unzulassig\w* (e-mail-)?werbung|werbe-?e-?mail|spam|"
+    r"zustellung einer nachricht|rechtsanwaltliche vertretung|zedent|"
+    r"entschadigung wegen|sperrliste|werbewiderspruch")
+
+
+def _zwei_schluessel(text):
+    """Zweiter Schlüssel: Stichwort im (gefalteten) Aktivitätstext."""
+    return ZWEI_SCHLUESSEL_RE.search(_falte(text)) is not None
 
 
 def _rueckfall_anlass(activity):
@@ -1522,6 +1545,9 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     records = [prove_person(cfg, clients, p) for p in persons]
     proven = [r for r in records if r["mails"] or r["domains"]]
     offen = [r for r in records if not (r["mails"] or r["domains"])]
+    if proven and not _zwei_schluessel(text):
+        offen = proven + offen  # nur Gemini, kein Stichwort: höchstens fragen
+        proven = []
     if proven:
         beleg = str(activity.get("date_created") or "")
         act_id = str(activity.get("id") or "")

@@ -2438,7 +2438,7 @@ class A1jCursorUeberlappung(Base):
     def test_spaete_mail_unter_cursor_wird_trotzdem_verarbeitet(self):
         self.set_cursor("2026-11-02T10:00:00+01:00")
         self.make_ac_db([])
-        thread = act("thread-1", "2026-11-02T10:00:00.001+01:00", "Thread", "Thread")
+        thread = act("thread-1", "2026-11-02T10:00:00.001+01:00", "Thread", "Thread mit Abmahnung")
         self.clients.activities = [thread]
         self.clients.gemini = {"thread-1": gemini_fall(
             "abmahnung", person("abmahner", firma="Firma T GmbH", mails=["t@firma-t.example"]))}
@@ -3115,6 +3115,111 @@ class A1jAirLoginFehlt(Base):
         self.assertEqual(self.clients.alerts, [
             "Pitchlane ist auf dem MacBook Air abgemeldet. Bitte öffne dort Chrome "
             "und melde dich an: https://app.pitchlane.com"])
+        self.assertEqual(self.clients.handlungen, [True])
+
+
+class A1kTrockenlauf(Base):
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def test_pilotprojekt_ohne_stichwort_fragt_statt_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("k1", "2026-11-02T10:00:00+01:00",
+                "Fwd: Pilotprojekt (erfolgsbasiert)",
+                "Anbei die Unterlagen zum gemeinsamen Pilotprojekt.")]
+        self.clients.gemini = {"k1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Pilotpartner GmbH",
+                                mails=["kontakt@pilotpartner.example"]))}
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [
+            "Neue Abmahnung von Pilotpartner GmbH: Ich finde keine eindeutige Website. "
+            f"Bitte nenne mir die Website von Pilotpartner GmbH: {self.LINK}"])
+        self.assertEqual(self.clients.handlungen, [True])
+
+    def test_behoerde_fb_gv_at_wird_nie_gesperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("k2", "2026-11-02T10:00:00+01:00",
+                "Re: AW: 26/04570, Heeg Consulting GmbH ./. Fernmeldebehörde",
+                "Anbei die Abmahnung der Behörde zur Kenntnis.")]
+        self.clients.gemini = {"k2": gemini_fall(
+            "abmahnung", person("abmahner", firma="Fernmeldebehörde",
+                                mails=["post@fb.gv.at"], domains=["fb.gv.at"]))}
+        self.clients.pages = {
+            "https://fb.gv.at/impressum":
+                "<html><body><h1>Impressum</h1><p>Fernmeldebehörde Republik Österreich</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Fernmeldebehörde", self.clients.alerts[0])
+
+    def test_rechtsportal_jurawelt_wird_nicht_mitgesperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("k3", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Musterbau GmbH", "Musterbau mahnt ab.")]
+        self.clients.gemini = {"k3": gemini_fall(
+            "abmahnung", person("abmahner", firma="Musterbau GmbH",
+                                domains=["musterbau.example", "jurawelt.com"]))}
+        seite = "<html><body><h1>Impressum</h1><p>Musterbau GmbH, Berlin</p></body></html>"
+        self.clients.pages = {
+            "https://musterbau.example/impressum": seite,
+            "https://jurawelt.com/impressum": seite,
+        }
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, ["musterbau.example"])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_www_wird_entfernt_und_entdoppelt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("k4", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Musterwerk GmbH", "Musterwerk mahnt ab.")]
+        self.clients.gemini = {"k4": gemini_fall(
+            "abmahnung", person("abmahner", firma="Musterwerk GmbH",
+                                domains=["www.musterwerk.example", "musterwerk.example"]))}
+        seite = "<html><body><h1>Impressum</h1><p>Musterwerk GmbH, Berlin</p></body></html>"
+        self.clients.pages = {
+            "https://musterwerk.example/impressum": seite,
+            "https://www.musterwerk.example/impressum": seite,
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(finding["domains"], ["musterwerk.example"])
+
+    def test_gleiche_partei_eindeutig_und_unklar_fragt_einmal(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("k5a", "2026-11-02T10:00:00+01:00",
+                "26/03744, Heeg Consulting GmbH ./. Muster Werbemittel e.K. Schadensersatz",
+                "Schadensersatzforderung liegt bei."),
+            act("k5b", "2026-11-02T11:00:00+01:00",
+                "Rückfrage Muster Werbemittel", "Bitte um Stellungnahme."),
+        ]
+        self.clients.gemini = {
+            "k5a": gemini_fall("schadensersatz_spam", person(
+                "abmahner", firma="Muster Werbemittel e.K.",
+                mails=["info@muster-werbemittel.example"])),
+            "k5b": gemini_fall("abmahnung", person(
+                "abmahner", firma="Muster Werbemittel e.K.")),
+        }
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Muster Werbemittel", self.clients.alerts[0])
         self.assertEqual(self.clients.handlungen, [True])
 
 

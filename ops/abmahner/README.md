@@ -87,7 +87,9 @@ nie Werten.
 2. Aktivitäten ab Cursor − 24 h lesen (Cursor nie über jetzt),
    verarbeitete IDs überspringen. Je Aktivität: Gemini-Einordnung
    (Schema mit `enum`, Antwort normalisiert), Beleg je Partei, jede
-   belegte Partei sofort sperren (mit Read-back), dann Video-Suche.
+   belegte Partei mit Stichwort im Text sofort sperren (mit
+   Read-back), dann Video-Suche. Ohne Stichwort (Zwei-Schlüssel-Regel)
+   höchstens fragen, nie sperren.
 3. Erkennungsfehler (CRM-Lesen, Gemini, Instantly-Suche) zählen je
    Aktivität: beim 3. Fehlschlag einmal fragen und überspringen.
    Sperr-/Löschfehler werden nie übersprungen (Pending-Tabellen).
@@ -134,7 +136,10 @@ Notfall-Unit ohne Python. Gleicher Text geht max. 1× je 24 h raus
 - Ausgeschlossen (nie Sperre, nie Beleg): `EXCLUDED_DOMAINS` (exakt und als
   Subdomain) plus Domain-Labels `rechtsanwalt|anwalt|anwaelte|kanzlei|
   inkasso|justiz|gericht` — Teilstrings wie `albrecht-media.de` bleiben
-  gültig.
+  gültig. Dazu Behörden-Endungen (`gv.at`, `gov`, `bund.de`, `admin.ch`,
+  `europa.eu`, `bundesnetzagentur.de`, `bsi.bund.de`, Label `gov`/`justiz`)
+  und Rechtsportale (`RECHTSPORTALE`: u. a. `jurawelt.com`, `lto.de`).
+  `www.` wird überall entfernt.
 - `tick` läuft im Timer: `verify` läuft auch, wenn `run` scheitert.
 - Pitchlane-404 beim Löschen gilt als erledigt (danach `verify` per Suche);
   nach 5 Fehlern Status `failed` mit Handlungsmeldung, kein weiterer

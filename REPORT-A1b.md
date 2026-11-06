@@ -227,3 +227,41 @@
   (nur Fakes). Restrisiken: Domain-Suche ohne URL-Filter kann
   fachfremde Leads treffen (vor dem Einschalten prüfen); bei
   kaputtem `ops-alert` selbst hilft nur externes Monitoring.
+
+## Nachtrag A1i: Harte Fristen, damit kein Abruf den Wächter festhält (06.11.)
+
+- Befund: Trockenlauf hing ~3 h in `http_get` (Impressum-Abruf) an
+  einer einzigen tröpfelnden Verbindung; `urlopen(timeout=20)`
+  begrenzt nur einzelne Socket-Operationen, kein langsames
+  Weitertröpfeln.
+- `http_get`/`http_head`: Gesamtfrist je Abruf (Standard 25 s,
+  `HTTP_FETCH_BUDGET`, in Tests klein einstellbar); Lesen in kleinen
+  Blöcken mit Zeitprüfung, Abbruch → „kein Beleg“ (`""` bzw.
+  `None`) wie bisher. Höchstens 800 KB (`HTTP_FETCH_MAX_BYTES`),
+  Rest wird abgeschnitten. Nur `text/html`/`text/plain`/fehlender
+  Content-Type werden gelesen, alles andere (z. B. PDF) sofort
+  „kein Beleg“.
+- `_http_json`: Gesamtfrist je Versuch (Standard `timeout + 10 s`,
+  `HTTP_JSON_BUDGET_EXTRA`, per `budget=` einstellbar), Größenlimit
+  20 MB (`HTTP_JSON_MAX_BYTES`, Content-Length-Vorprüfung plus
+  Zählung beim Lesen); Überschreitung zählt wie Zeitüberschreitung
+  (`TimeoutError`, Retry bis 3 Versuche bleibt). Fehlerbodys
+  werden begrenzt mitgelesen.
+- systemd-Backstop: `TimeoutStartSec=50min` (Haupt-Unit) bzw.
+  `5min` (Totmann-Unit); Abbruch → Fehler → `OnFailure`-Kette.
+  Hinweis: nicht `RuntimeMaxSec` (aus dem Auftragstext) — das
+  greift bei `Type=oneshot` nicht für die Startphase, nur
+  `TimeoutStartSec` begrenzt dort den Lauf.
+- Fake `_Resp` in den Tests ehrt jetzt den Datei-Vertrag
+  (größenbeachtendes `read`, `getheader`); keine Testaussage
+  geändert.
+- Tests: 6 neu (erst rot, dann grün, lokale 127.0.0.1-Server):
+  `python3 -m unittest discover -s ops/abmahner/test` 108/108,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
+- Controller: Skript + beide Units deployen (`systemctl daemon-reload`
+  nicht vergessen). Ungeprüft: echte `TimeoutStartSec`-Kette,
+  Verhalten an echten tröpfelnden Servern (nur lokale Fakes).
+  Restrisiko: ein Server, der schon die Antwortköpfe ewig
+  tröpfelt, hält noch `urlopen` selbst fest — fängt nur der
+  systemd-Backstop (50 min); Leseschleife und Größenlimits
+  decken alles ab Antwortbeginn ab.

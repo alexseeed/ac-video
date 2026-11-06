@@ -6,5 +6,6 @@ OnFailure=abmahner-waechter-totmann.service
 
 [Service]
 Type=oneshot
+TimeoutStartSec=50min
 EnvironmentFile=/etc/abmahner-waechter.env
 ExecStart=/opt/abmahner-waechter/abmahner_waechter.py tick

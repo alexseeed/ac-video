@@ -87,6 +87,15 @@ class FakeClients:
     def agency_legal_values(self):
         return json.loads(json.dumps(getattr(self, "legal_values", {"emails": [], "domains": []})))
 
+    def instantly_search_leads(self, query):
+        if getattr(self, "instantly_search_fail", None):
+            raise w.StepError("instantly_search", self.instantly_search_fail)
+        out = []
+        for key, leads in getattr(self, "instantly_leads", {}).items():
+            if key in query:
+                out.extend(json.loads(json.dumps(leads)))
+        return out
+
     def gemini_classify(self, text):
         for act_id, answer in self.gemini.items():
             if act_id in text:
@@ -2855,6 +2864,118 @@ class A1jGeminiRueckfall(Base):
         self.clients.gemini = {"s1": {"faelle": []}}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(self.clients.alerts, [])
+
+
+class A1jAusschlussKandidaten(Base):
+    def test_ausschluss_nur_wortgrenzen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("x1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"x1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Media GmbH", mails=[
+                "info@albrecht-media.de", "info@zielgerichtet-marketing.de",
+                "info@kanzlei-meier.de"]))}
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(sorted(finding["mails"]),
+                         ["info@albrecht-media.de", "info@zielgerichtet-marketing.de"])
+        self.assertEqual(sorted(finding["domains"]),
+                         ["albrecht-media.de", "zielgerichtet-marketing.de"])
+
+    def test_feeder_kurzname_ganzes_wort_und_deckel(self):
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for i in range(250):
+            con.execute("INSERT INTO candidates VALUES(?,?,?)", (
+                f"lin-{i}.example",
+                json.dumps({"company_name": f"Lin Wei GmbH {i}"}),
+                json.dumps({"email_final": f"info@lin-{i}.example"})))
+        for i in range(50):
+            con.execute("INSERT INTO candidates VALUES(?,?,?)", (
+                f"n{i}.example",
+                json.dumps({"company_name": "Berlin Online GmbH"}),
+                json.dumps({"email_final": f"info@n{i}.example"})))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("k1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Lin mahnt ab")]
+        self.clients.gemini = {"k1": gemini_fall(
+            "abmahnung", person("abmahner", name="Lin"))}
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        kandidaten = [c["domain"] for c in finding["candidates"]]
+        self.assertLessEqual(len(kandidaten), 10)
+        self.assertGreater(len(kandidaten), 0)
+        self.assertTrue(all(d.startswith("lin-") for d in kandidaten), kandidaten)
+
+    def test_instantly_kandidatenquelle_wird_belegt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("i1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"i1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Instant Beispiel AG"))}
+        self.clients.instantly_leads = {"Instant Beispiel AG": [
+            {"email": "info@instant-beispiel.example",
+             "website": "https://instant-beispiel.example"}]}
+        self.clients.pages = {
+            "https://instant-beispiel.example": "<html><body>Start</body></html>",
+            "https://instant-beispiel.example/impressum":
+                "<html><body><p>Instant Beispiel AG, Berlin</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(finding["domains"], ["instant-beispiel.example"])
+
+    def test_instantly_suche_fehler_ist_erkennung(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("i9", "2026-11-02T10:00:00+01:00", "Abmahnung: Suche", "Text")]
+        self.clients.gemini = {"i9": gemini_fall(
+            "abmahnung", person("abmahner", firma="Suchopfer AG"))}
+        self.clients.instantly_search_fail = "Instantly-Suche down"
+        codes = []
+        for _ in range(3):
+            with redirect_stderr(io.StringIO()):
+                codes.append(w.run(self.cfg, self.clients))
+        self.assertEqual(codes[:2], [1, 1])
+        self.assertEqual(codes[2], 0)
+        self.assertTrue(any("konnte ich nicht auswerten" in a for a in self.clients.alerts))
+
+    def test_instantly_suche_http_vertrag(self):
+        gesehen = {}
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen.update(method=method, url=url, body=body)
+            return 200, {"data": [{"email": "a@b.example"}]}
+
+        with patch("abmahner_waechter._http_json", fake):
+            leads = w.Clients(self.cfg).instantly_search_leads("Firma X")
+        self.assertEqual(leads, [{"email": "a@b.example"}])
+        self.assertEqual(gesehen["method"], "POST")
+        self.assertTrue(gesehen["url"].endswith("/api/v2/leads/list"))
+        self.assertEqual(gesehen["body"], {"search": "Firma X", "limit": 50})
+
+        def kaputt(method, url, headers=None, body=None, timeout=30):
+            return 500, {}
+
+        with patch("abmahner_waechter._http_json", kaputt):
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(self.cfg).instantly_search_leads("Firma X")
+        self.assertEqual(ctx.exception.step, "instantly_search")
 
 
 if __name__ == "__main__":

@@ -39,7 +39,8 @@ EXCLUDED_DOMAINS = {"cyfire.de", "palebridge.com", "clpr.eu", "anwalt-kg.de",
                     "meinanwalt.nrw", "inkasso.media", "debtist.de", "mediafinanz.de",
                     "copecart.com", "qonto.com", "instagram.com", "google.com",
                     "kp-recht.de"}
-EXCLUDED_RE = re.compile(r"anwalt|recht|kanzlei|inkasso|justiz|gericht|debtist|mediafinanz")
+EXCLUDED_RE = re.compile(r"(^|[.-])(rechtsanwalt|anwalt|anwaelte|kanzlei|inkasso|justiz|gericht)([.-]|$)")
+ERKENNUNG_SCHRITTE = {"crm", "gemini", "instantly_search"}
 FREEMAIL = {"gmail.com", "googlemail.com", "gmx.de", "gmx.net", "gmx.at", "gmx.ch",
             "web.de", "t-online.de", "hotmail.de", "hotmail.com", "outlook.de",
             "outlook.com", "live.de", "live.com", "yahoo.de", "yahoo.com",
@@ -435,6 +436,20 @@ class Clients:
                 werte.append(str(kandidat))
         return werte
 
+    def instantly_search_leads(self, query):
+        status, data = _http_step("instantly_search", "POST",
+                                  "https://api.instantly.ai/api/v2/leads/list",
+                                  {"Authorization": f"Bearer {self.cfg['INSTANTLY_API_KEY']}"},
+                                  {"search": query, "limit": 50})
+        if status != 200:
+            raise StepError("instantly_search", f"Instantly-Suche: HTTP {status}")
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            treffer = data.get("data") or data.get("leads") or []
+            return treffer if isinstance(treffer, list) else []
+        return []
+
     def pitchlane_campaigns(self):
         status, data = _http_step("pitchlane_search", "GET", "https://api.pitchlane.com/api/public/v1/campaigns",
                                   {"x-api-key": self.cfg["PITCHLANE_API_KEY"]})
@@ -677,41 +692,80 @@ def _crm_candidates(clients, name, firma):
     return found
 
 
+def _nadel_trifft(nadel, text):
+    if len(nadel) < 5 or " " not in nadel:
+        return re.search(r"(?<![a-zäöüß0-9])" + re.escape(nadel) + r"(?![a-zäöüß0-9])", text) is not None
+    return nadel in text
+
+
 def _feeder_candidates(cfg, name, firma):
-    needles = [n.lower() for n in (name, _firma_core(firma)) if n and len(n) >= 3]
-    if not needles:
+    dbs = cfg.get("FEEDER_STATE_DBS") or []
+    if not dbs:
         return []
-    found = []
-    for path in cfg.get("FEEDER_STATE_DBS") or []:
+    nadeln = []
+    for kandidat in [(name or "").strip().lower(), _firma_core(firma)]:
+        if kandidat and kandidat not in nadeln:
+            nadeln.append(kandidat)
+    for wort in _words(f"{name} {_firma_core(firma)}"):
+        if len(wort) >= 2 and wort not in nadeln:
+            nadeln.append(wort)
+    if not nadeln:
+        return []
+    found, gesehen = [], set()
+    for path in dbs:
         try:
             con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         except sqlite3.Error as err:
             raise RuntimeError(f"Feeder-DB {path} nicht lesbar: {err}")
         try:
-            try:
-                rows = con.execute("SELECT domain, company_json, lead_json FROM candidates").fetchall()
-            except sqlite3.Error as err:
-                raise RuntimeError(f"Feeder-DB {path}: {err}")
+            for nadel in nadeln:
+                muster = "%" + nadel.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+                try:
+                    rows = con.execute("SELECT domain, company_json, lead_json FROM candidates"
+                                       " WHERE company_json LIKE ? ESCAPE '\\' OR lead_json LIKE ? ESCAPE '\\'"
+                                       " LIMIT 200", (muster, muster)).fetchall()
+                except sqlite3.Error as err:
+                    raise RuntimeError(f"Feeder-DB {path}: {err}")
+                for domain, company_json, lead_json in rows:
+                    blobs = f"{company_json or ''}\n{lead_json or ''}".lower()
+                    if not _nadel_trifft(nadel, blobs):
+                        continue
+                    fields = ""
+                    for blob in (company_json, lead_json):
+                        try:
+                            data = json.loads(blob or "{}")
+                        except ValueError:
+                            continue  # kaputte Feeder-Zeile: nur diese Kandidatenprüfung entfällt
+                        if isinstance(data, dict):
+                            fields += " ".join(str(data.get(k) or "") for k in
+                                               ("imprint_geschaeftsfuehrer", "company_name", "email_final")).lower() + " "
+                    if fields.strip() and not _nadel_trifft(nadel, fields):
+                        continue
+                    norm = _norm_domain(domain or "")
+                    if _domain_usable(norm) and norm not in gesehen:
+                        gesehen.add(norm)
+                        found.append((norm, "Feeder-DB"))
+                        if len(found) >= 10:
+                            return found
         finally:
             con.close()
-        for domain, company_json, lead_json in rows:
-            blobs = f"{company_json or ''}\n{lead_json or ''}".lower()
-            if not any(n in blobs for n in needles):
+    return found
+
+
+def _instantly_candidates(clients, name, firma):
+    found = []
+    for query in dict.fromkeys(q for q in (firma, name) if q):
+        for lead in clients.instantly_search_leads(query) or []:
+            if not isinstance(lead, dict):
                 continue
-            fields = ""
-            for blob in (company_json, lead_json):
-                try:
-                    data = json.loads(blob or "{}")
-                except ValueError:
-                    continue  # kaputte Feeder-Zeile: nur diese Kandidatenprüfung entfällt
-                if isinstance(data, dict):
-                    fields += " ".join(str(data.get(k) or "") for k in
-                                       ("imprint_geschaeftsfuehrer", "company_name", "email_final")).lower() + " "
-            if fields.strip() and not any(n in fields for n in needles):
-                continue
-            norm = _norm_domain(domain or "")
-            if _domain_usable(norm):
-                found.append((norm, "Feeder-DB"))
+            mail = str(lead.get("email") or "").strip().lower()
+            if MAIL_RE.match(mail):
+                domain = mail.rsplit("@", 1)[1]
+                if _domain_usable(domain):
+                    found.append((domain, "Instantly"))
+            host = _norm_domain(lead.get("website") or "")
+            if _domain_usable(host):
+                found.append((host, "Instantly"))
     return found
 
 
@@ -731,6 +785,7 @@ def prove_person(cfg, clients, person):
     if not domains:
         candidates += [(d, q) for d, q in _crm_candidates(clients, name, firma) if not _is_platform_host(d)]
         candidates += [(d, q) for d, q in _feeder_candidates(cfg, name, firma) if not _is_platform_host(d)]
+        candidates += [(d, q) for d, q in _instantly_candidates(clients, name, firma) if not _is_platform_host(d)]
         query = firma or name
         if query:
             for raw in clients.gemini_ground_domains(query) or []:
@@ -1540,7 +1595,7 @@ def run(cfg, clients, dry_run=False, since=None):
                                      "date": activity.get("date_created"), "status": "fehler",
                                      "schritt": step})
                     continue
-                if step not in ("crm", "gemini"):
+                if step not in ERKENNUNG_SCHRITTE:
                     # Sperr-/Löschfehler: nie überspringen, pending-Tabellen versuchen erneut
                     _throttled_alert(con, clients, step,
                                      f"Abmahner-Wächter: Fehler bei Aktivität {activity.get('id')} ({activity.get('date_created')}): {err}")

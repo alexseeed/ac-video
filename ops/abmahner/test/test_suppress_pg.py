@@ -74,7 +74,8 @@ class Upsert(unittest.TestCase):
         self.assertIn("ON CONFLICT (email_normalized) DO UPDATE", REC["sql"])
         self.assertIn("%s::jsonb", REC["sql"])
         self.assertIn("NOT LIKE", REC["sql"])
-        self.assertEqual(REC["params"], ("Neu@Firma-Soft.example", "Neu@Firma-Soft.example", '{"partei":"S"}'))
+        self.assertEqual(REC["params"], ("Neu@Firma-Soft.example", '{"partei":"S"}'))
+        self.assertNotIn("email_normalized,", REC["sql"])  # generierte Spalte, nie schreiben
 
     def test_mail_weich_upgraded(self):
         code, out, _ = run_pg("email", "weich@firma-soft.example", '{"partei":"S"}', (False,))

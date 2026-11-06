@@ -1,0 +1,229 @@
+# REPORT A1b: Korrekturen am Abmahner-Wächter
+
+## Geändert
+
+- `ops/abmahner/abmahner_waechter.py`: Impressum-Abgleich mit Wortgrenzen
+  (Titel entfernt, ≥2 Namensteile; Firmenkern als Wortfolge, kurze Kerne nur
+  mit Rechtsform daneben); Plattform-Subdomains (wixsite, jimdo, weebly,
+  blogspot, webnode, business.site, godaddysites, cal.meetergo.com) nie als
+  belegte Domain und nie als Treffer (eine Stelle); Freemail-Mail sperrt
+  Kandidatensuche; Agentur-Sperre per `AGENCY_PY_CMD` + `suppress_pg.py`
+  (stdin-Skript, argv-Payload, parametrisiert); Dry-Run bewegt nie den Cursor;
+  `_ac_delete` erst Mux/GIF, dann DB; Queue speichert `videoUrl`, `verify`
+  HEADet Pitchlane-Link (ohne Link nur Suche); `queue-report` wertet 404 als
+  erledigt, nach 5 Fehlern `failed` + einmal Alarm, Protokoll `gelöscht` /
+  `fehlgeschlagen`, keine Doppelzeilen; Cursor als UTC-Datetime sortiert und
+  verglichen; Alarm-Drossel je Schritt inkl. `verify`; Unklar-Dedup je
+  normalisierter Partei; `tick` = run + verify; Backup-Quelle `mode=ro`;
+  kein doppeltes „offizielle Website von“.
+- `ops/abmahner/suppress_pg.py` (neu): Container-Skript mit `psycopg`.
+- `ops/abmahner/air/pitchlane_delete.mjs`: ssh per Leerzeichen in argv,
+  `execFile` ohne Shell, Signal-Abbruch ist Fehler, nach `/json/new` max.
+  30 s auf Pitchlane-Origin + `complete` warten, Tab auch ohne
+  `webSocketDebuggerUrl` schließen.
+- `ops/abmahner/deploy/abmahner-waechter.service`: `ExecStart=… tick`.
+- `ops/abmahner/README.md`: `tick`, `AGENCY_PY_CMD`, `suppress_pg.py`,
+  Node-Testaufruf.
+- Tests: 21 neue Python-Tests, 4 neue Node-Tests (alle erst rot, dann grün).
+
+## Tests
+
+- `python3 -m unittest discover -s ops/abmahner/test`: 42/42 grün.
+- `node --test ops/abmahner/test/pitchlane_delete.test.mjs`: 10/10 grün.
+- Repo-Suite `DATA_ROOT_DIR=$(mktemp -d) npm test`: 142/142 grün.
+
+## Ungeprüft
+
+- Echte Close-/Gemini-/Instantly-/Pitchlane-/Mux-Antworten (nur Fakes).
+- Echter CDP-Lauf gegen Chrome + Dashboard; systemd-Timer/LaunchAgent;
+  `AGENCY_PY_CMD`-Pfad gegen echte DB (nur Fake-Skripte).
+- Altfälle-Fixture weiter grün, aber keine neuen Realfälle gegengeprüft.
+
+## Restrisiken
+
+- Gemini-Fehlklassifikation kann weiter falsch sperren/löschen (Protokoll +
+  Backup mitigieren); PDF-Anhänge ungelesen (`shortcut` im Code).
+- `verify`-HEAD auf Pitchlane-Links könnte bei Bot-Schutz fälschlich
+  auffallen; dann Handprüfung per Alarm.
+- Protokollstatus jetzt `gelöscht` (mit ö) statt `geloescht`; Auswertungen
+  mit altem String anpassen.
+
+## Schritte für den Controller
+
+1. `/opt/abmahner-waechter/` um `suppress_pg.py` ergänzen, Service-Unit mit
+   `tick` übernehmen, `AGENCY_PY_CMD` statt `AGENCY_PSQL_CMD` setzen
+   (z. B. `docker exec -i agency-anreicherung-api python3`).
+2. Einmal `tick --dry-run --since <alt>` prüfen, dann Timer laufen lassen.
+3. Air-Job aktualisieren (`ABMAHNER_SSH` als einfacher Befehl mit Leerzeichen).
+
+## Nachtrag A1c: rechtliche Sperre siegt + `sperren`-Befehl
+
+- `suppress_pg.py`: `ON CONFLICT (email_normalized)` /
+  `(normalized_domain) DO UPDATE` setzt weiche Quellen (`blacklist_sync`,
+  `close_blacklist_webhook`, `pitchlane_existing`, …) auf
+  `legal_abmahnung_auto` hoch und hängt den Abmahn-Beleg per
+  `raw || jsonb_build_object('abmahnung', EXCLUDED.raw)` an (Mails mit
+  `updated_at=now()`); bestehende `legal_*` bleiben per
+  `WHERE source NOT LIKE 'legal\_%'` unverändert. Stdout: eine Zeile
+  `{"inserted":n,"upgraded":n,"unchanged":n}` via
+  `RETURNING (xmax = 0)`, ohne Werte.
+- `abmahner_waechter.py`: `agency_suppress` gibt die Zählung als Dict
+  zurück (`None` bei altem Container-Skript ohne Ausgabe, tolerant gegen
+  kaputtes stdout); neuer Befehl `sperren --datei <json> [--dry-run]`
+  für `{"eindeutig": [...]}` oder reine Liste aus
+  `{"partei","mails","domains","beleg"}` — gleiche Sperre wie `run`
+  (`_sperren`: Instantly + Agentur-DB), gleiche Filter (Freemail nie als
+  Domain, Ausschlüsse, Plattform-Subdomains), kein Löschen, kein Alarm
+  außer bei Fehler (Exit 1), `--dry-run` zeigt nur Anzahlen.
+- Tests: 17 neu (7 `test_suppress_pg.py`, 10 Wächter), erst rot, dann
+  grün: `python3 -m unittest discover -s ops/abmahner/test` 59/59,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
+- Controller: `suppress_pg.py` auf dem Server ersetzen, dann einmal
+  `sperren --datei abmahner-liste.json --dry-run` prüfen und ohne
+  `--dry-run` nachtragen. Ungeprüft: echtes Postgres-Verhalten des
+  Upserts (nur Fake-`psycopg`); Restrisiko: wiederholte Sperre
+  überschreibt `raw.abmahnung` (nur der jüngste Beleg bleibt).
+
+## Nachtrag A1d: Befunde aus dem ersten Live-Trockenlauf (06.11.)
+
+- `_http_json` setzt bei `body` jetzt `Content-Type: application/json`
+  (außer der Aufrufer gibt einen eigenen an) — fixt Gemini-HTTP-400;
+  betrifft alle POSTs (Gemini, Instantly).
+- `crm_activities(skip, limit, since)` filtert serverseitig per
+  `date_created__gt=<Cursor bzw. --since>` und liefert
+  `(Aktivitäten, has_more)`; `run` blättert nach `has_more` statt nach
+  Seitenlänge (1000er-Deckel umgangen, clientseitiger Zeitfilter bleibt).
+- `run` schreibt bei Fehlern in jedem Modus
+  `Abmahner-Wächter: <Schritt>: <Fehler>` auf stderr (ohne Werte und
+  Schlüssel); Echtbetrieb alarmiert weiter gedrosselt wie bisher.
+- Tests: 8 neu (erst rot, dann grün):
+  `python3 -m unittest discover -s ops/abmahner/test` 67/67,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
+- Controller: nichts zu tun außer neu deployen; nächster
+  `--dry-run` zeigt Fehlerursachen direkt auf stderr.
+
+## Nachtrag A1e: Netz-Ausreißer stoppen den Lauf nicht mehr (06.11.)
+
+- `_http_json` versucht Zeitüberschreitung/Verbindungsfehler, HTTP 429
+  und 5xx bis zu 3-mal (Pause 2 s / 6 s, in Tests per `_sleep`
+  ersetzt); andere 4xx sofort zurück. Gemini-Aufrufe mit 120 s
+  Zeitlimit, alle anderen weiter 30 s.
+- Neue `StepError(RuntimeError)` mit `.step`; alle `Clients`-Methoden
+  werfen sie (Netzfehler via `_http_step`, Statusfehler direkt);
+  `_error_step` nimmt `.step`, sonst Heuristik wie bisher, sonst
+  `unbekannt` (Netz-`OSError` ohne Schritt → `unbekannt`, Datei/DB
+  weiter `ac_delete`). Live-Befund Timeout→`ac_delete` damit behoben.
+- `http_get`/`http_head` unverändert fehlertolerant (Timeout = kein
+  Beleg, kein Abbruch).
+- Tests: 9 neu (erst rot, dann grün):
+  `python3 -m unittest discover -s ops/abmahner/test` 76/76,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
+- Controller: nur deployen. Ungeprüft: echte 429/5xx/Timeout-Antworten
+  der Anbieter (nur lokale Server + Mocks).
+
+## Nachtrag A1f: Gift-Aktivität blockiert den Wächter nicht mehr (06.11.)
+
+- Neue Zustandstabelle
+  `activity_failures(activity_id, count, last_step, last_at)`:
+  scheitert eine Aktivität im Echtbetrieb, Zähler +1, Lauf endet wie
+  bisher (Exit ≠ 0, Cursor steht, gedrosselter Schritt-Alarm). Ab dem
+  3. gescheiterten Lauf derselben Aktivität: genau einmal
+  `ops-alert` „Abmahner-Wächter: Aktivität \<id> (\<datum>, Betreff
+  \<max. 80 Zeichen>) lässt sich nicht auswerten (\<schritt>). Bitte
+  von Hand prüfen.“, Aktivität als `übersprungen` markiert, Cursor
+  läuft darüber hinaus, Lauf geht weiter (Exit 0, wenn der Rest
+  gelingt). Für die übersprungene Aktivität wird nichts gesperrt
+  oder gelöscht; der Einmal-Alarm steht vor dem Zähler-Commit, damit
+  ein gescheiterter Alarm im nächsten Lauf wiederholt wird.
+- `--dry-run` läuft bei Aktivitätsfehlern weiter: Eintrag mit
+  `status: fehler` (`id`, `date`, `schritt`) in der Ergebnisdatei,
+  Exit 0 nach Schreiben; kein Zähler, kein Alarm. CRM-Fehler
+  brechen den Dry-Run weiter mit Exit 1 ab.
+- stderr bei Aktivitätsfehlern jetzt
+  `Abmahner-Wächter: <schritt>: Aktivität <id>: <fehler>`
+  (A1d-Test an den neuen Vertrag angepasst).
+- `gemini_classify`: `generationConfig.thinkingConfig.thinkingBudget
+  = 0`, Text auf 8.000 Zeichen gekürzt, Betreff (erste Zeile, steht
+  in `activity_text` vorn) immer vollständig.
+- Tests: 3 neu (erst rot, dann grün):
+  `python3 -m unittest discover -s ops/abmahner/test` 79/79,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
+- Controller: nur deployen (neue Tabelle entsteht von selbst).
+  Ungeprüft: echte `thinkingBudget`-Wirkung auf Latenz/Qualität;
+  Langzeitverhalten des Zählers (Erfolgsfall räumt alte Zeilen
+  nicht ab — unschädlich, da der Cursor darüber hinausläuft).
+  Restrisiko: Abmahner-Hinweis in einer übersprungenen Aktivität
+  bleibt bis zur Handprüfung unwirksam (Alarm nennt id/Datum).
+
+## Nachtrag A1g: Meldungen nach der neuen Benachrichtigungsregel (06.11.)
+
+- `Clients.alert(text, handlung=False)`: mit `handlung=True` wird
+  `[OPS_ALERT_BIN, "--handlung", text]` aufgerufen, sonst wie bisher
+  ohne Flag. Neue Env `OPS_ALERT_HANDLUNG` (Standard `0`): solange
+  `0`, wird auch bei `handlung=True` ohne Flag gesendet (die alte
+  `ops-alert`-Fassung kennt das Flag nicht); ab `1` mit Flag.
+- Nur zwei Handlungsmeldungen (`handlung=True`), als ganze Sätze ohne
+  IDs und Fachbegriffe, mit Link `KANZLEI_LEAD_URL` (Standard
+  `https://app.agentur-consulting.de/crm/leads/<KANZLEI_LEAD_ID>`):
+  unklarer Abmahner („Neue Abmahnung von …“, einmal je Partei, mit
+  Kandidat / „eine dieser Websites: a, b“ / „Bitte nenne mir die
+  Website von …“) und nicht auswertbare Aktivität („Eine Nachricht
+  der Kanzlei vom TT.MM.JJJJ („Betreff, max. 60 Zeichen“) …“, einmal
+  beim 3. Fehlschlag). Alle anderen Meldungen (technische Fehler,
+  `verify`-Abweichungen, Pitchlane-Fehler) bleiben ohne Flag im
+  Journal, Drosselung wie bisher.
+- A1f-Test an den neuen Gift-Satz angepasst (fester Beispieltext).
+- Tests: 6 neu (erst rot, dann grün):
+  `python3 -m unittest discover -s ops/abmahner/test` 85/85,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
+- Controller: deployen; `OPS_ALERT_HANDLUNG=1` erst setzen, wenn die
+  neue `ops-alert`-Fassung mit `--handlung` installiert ist (sonst
+  scheitert der Aufruf). Ungeprüft: echte neue `ops-alert`-Fassung
+  (nur Fake-Binär). Restrisiko: bei mehreren Parteien in einer
+  Aktivität nennt der Satz alle kommagetrennt.
+
+## Nachtrag A1h: Wächter fällt nie still aus (06.11.)
+
+- Erfolgsstempel: jeder vollständig erfolgreiche `run` (Echtbetrieb,
+  Exit 0) setzt `meta.last_success_at` (UTC); Dry-Run stempelt nie.
+  Ein Fund ohne bestätigte Sperre bleibt Fehler (Exit ≠ 0, Cursor
+  steht) — galt schon, jetzt zusätzlich per Test festgeschrieben.
+- Kein `except …: pass` mehr im Python-Code (per Test verboten):
+  GIF-fehlt→`suppress` mit Warum (wie Mux-404 Erfolg); Alarm- und
+  Protokollfehler in `sperren`/`queue-report`/`tick` gehen nach
+  stderr (Journal) statt ins Nichts; jede tolerierte Stelle trägt
+  einen Warum-Kommentar. `gemini_ground_domains` wirft bei
+  ungültiger Antwort jetzt `StepError` statt `[]`.
+- Neuer Befehl `totmann` (braucht nur `STATE_DIR`): `last_success_at`
+  älter als `TOTMANN_STUNDEN` (Standard 2,5) oder fehlend →
+  `ops-alert --handlung` mit dem Totmann-Satz, Exit 1; sonst Exit 0
+  ohne Meldung. Erstbetrieb: ohne Stempel erst Alarm, wenn
+  `meta.installed_at` (setzt der erste `tick`, nie Dry-Run) älter
+  als die Grenze ist.
+- `verify`: Pitchlane-Auftrag älter als 6 h (statt 24 h) →
+  Air-Handlungssatz, ungedrosselt (Drossel 1×/24 h übernimmt
+  `ops-alert`), keine Entwarnung. Wiedergefundene Videos bleiben
+  technisch + gedrosselt wie bisher.
+- systemd: Haupt-Unit mit `OnFailure=…-totmann.service`; neue
+  `…-totmann.service` (`totmann`, `OnFailure=…-notfall.service`) und
+  `…-totmann.timer` (`OnCalendar=*:30`); neue
+  `…-notfall.service` ohne Python (direkt `ops-alert --handlung`
+  mit demselben Totmann-Text, bytegleich geprüft).
+- CRM-Sperre vorbereitet, Standard aus: `CRM_BLOCK_STATUS_ID` leer =
+  aus; gesetzt sucht `_sperren` je eindeutigem Abmahner Leads per
+  `GET /lead/?query=email:"<mail>"` bzw. Domain und setzt per
+  `PUT /lead/<id>/ {"status_id": …}`; Fehler = Lauf-Fehler, der
+  Kanzlei-Lead wird nie angefasst (id-Vergleich, Duplikate
+  entdoppelt).
+- Tests: 17 neu (erst rot, dann grün), 2 an den neuen Vertrag
+  angepasst (stale→Air-Satz, Drossel nur noch für technische
+  Probleme):
+  `python3 -m unittest discover -s ops/abmahner/test` 102/102,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
+- Controller: Skript + alle vier Units deployen, beide Timer enablen;
+  `TOTMANN_STUNDEN` nur bei Bedarf setzen; `CRM_BLOCK_STATUS_ID`
+  vorerst leer lassen. Ungeprüft: echte Timer/`OnFailure`-Kette,
+  echte 24-h-Drossel in `ops-alert`, echte CRM-Suche/`PUT`
+  (nur Fakes). Restrisiken: Domain-Suche ohne URL-Filter kann
+  fachfremde Leads treffen (vor dem Einschalten prüfen); bei
+  kaputtem `ops-alert` selbst hilft nur externes Monitoring.

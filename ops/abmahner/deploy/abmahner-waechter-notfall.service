@@ -1,0 +1,6 @@
+[Unit]
+Description=Abmahner-Wächter Notfall-Alarm (ohne Python)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ops-alert --handlung "Der Abmahner-Wächter auf dem Server läuft seit über zwei Stunden nicht mehr. Neue Abmahner werden gerade nicht automatisch gesperrt und ihre Videos nicht gelöscht. Bitte schreib im Master-Chat: „Abmahner-Wächter prüfen“."

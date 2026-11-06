@@ -37,7 +37,7 @@ def main():
                         " source='legal_abmahnung_auto',"
                         " raw=suppressed_emails.raw||jsonb_build_object('abmahnung',EXCLUDED.raw),"
                         " updated_at=now()"
-                        " WHERE suppressed_emails.source NOT LIKE 'legal\\_%'"
+                        " WHERE suppressed_emails.source NOT LIKE 'legal\\_%%'"
                         " RETURNING (xmax = 0) AS inserted",
                         (value, value, raw),
                     )
@@ -48,7 +48,7 @@ def main():
                         " ON CONFLICT (normalized_domain) DO UPDATE SET"
                         " source='legal_abmahnung_auto',"
                         " raw=suppressed_domains.raw||jsonb_build_object('abmahnung',EXCLUDED.raw)"
-                        " WHERE suppressed_domains.source NOT LIKE 'legal\\_%'"
+                        " WHERE suppressed_domains.source NOT LIKE 'legal\\_%%'"
                         " RETURNING (xmax = 0) AS inserted",
                         (value, raw),
                     )

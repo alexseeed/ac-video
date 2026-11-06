@@ -26,7 +26,7 @@ test('retry-release Selbsttest prüft Last, Vorrang und Freigabe ohne Netz', asy
 test('retry-release plist läuft alle 10 Minuten aus ~/ac-video-worker ins Log', async () => {
   const check = 'import plistlib,sys; d=plistlib.load(open(sys.argv[1],"rb")); '
     + 'assert d["Label"]=="com.agentur-consulting.ac-video-retry-release", d; assert d["StartInterval"]==600, d; '
-    + 'args=d["ProgramArguments"]; assert args[0]=="/usr/bin/python3" and args[1].endswith("/ac-video-worker/deploy/ac-video-retry-release.py"), args; '
+    + 'args=d["ProgramArguments"]; assert args[0]=="/usr/bin/python3" and args[1].endswith("/ac-video-worker/app/deploy/ac-video-retry-release.py"), args; '
     + 'assert "/Volumes/" not in " ".join(args), args; '
     + 'assert d["StandardOutPath"].endswith("/ac-video-worker/data/logs/retry-release.log"), d; '
     + 'assert d["StandardErrorPath"]==d["StandardOutPath"], d';

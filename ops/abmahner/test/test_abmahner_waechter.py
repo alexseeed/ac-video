@@ -808,8 +808,10 @@ class Altfaelle(Base):
         self.assertEqual(found_mails, set(data["expected_mails"]))
         for domain in data["forbidden_domains"]:
             self.assertNotIn(domain, found_domains)
-        for fid in ("alt-07", "alt-08", "alt-09", "alt-10"):
+        for fid in ("alt-07", "alt-08", "alt-10"):
             self.assertEqual(findings[fid]["status"], "ignoriert")
+        # alt-09 nennt „Abmahnung“ im Text → Rückfallnetz fragt einmal nach
+        self.assertEqual(findings["alt-09"]["status"], "rueckfall")
         for fid in ("alt-01", "alt-02", "alt-03", "alt-04", "alt-05", "alt-06", "alt-11"):
             self.assertEqual(findings[fid]["status"], "eindeutig")
 
@@ -2756,6 +2758,102 @@ class A1jBestaetigung(Base):
         self.clients.alerts.clear()
         self.set_meta("installed_at", frisch)
         self.assertEqual(w.totmann(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+
+class A1jGeminiRueckfall(Base):
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def test_schema_mit_enum_fuer_art_und_rolle(self):
+        gesehen = {}
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen["body"] = body
+            return 200, {"candidates": [{"content": {"parts": [{"text": '{"faelle": []}'}]}}]}
+
+        with patch("abmahner_waechter._http_json", fake):
+            w.Clients(self.cfg).gemini_classify("Abmahnung: X\nText")
+        schema = gesehen["body"]["generationConfig"]["responseSchema"]
+        fall = schema["properties"]["faelle"]["items"]["properties"]
+        self.assertEqual(fall["art"]["enum"],
+                         ["abmahnung", "unterlassung_werbung", "schadensersatz_spam",
+                          "dsgvo_auskunft", "rueckforderung", "forderung_von_uns", "sonstiges"])
+        person = fall["personen"]["items"]["properties"]
+        self.assertEqual(person["rolle"]["enum"],
+                         ["abmahner", "anwalt", "inkasso", "gericht",
+                          "dienstleister", "kunde", "wir"])
+
+    def test_grossschreibung_und_bindestrich_werden_erkannt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("n1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text"),
+            act("n2", "2026-11-02T11:00:00+01:00", "Unterlassung", "Text"),
+        ]
+        self.clients.gemini = {
+            "n1": {"faelle": [{"art": "Abmahnung", "personen": [
+                {"name": "", "firma": "Firma A GmbH", "mails": ["x@firma-a.example"],
+                 "domains": [], "rolle": "Abmahner"}]}]},
+            "n2": {"faelle": [{"art": "Unterlassung-Werbung", "personen": [
+                {"name": "", "firma": "Firma B GmbH", "mails": ["y@firma-b.example"],
+                 "domains": [], "rolle": "abmahner"}]}]},
+        }
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["firma-a.example", "firma-b.example",
+                          "x@firma-a.example", "y@firma-b.example"])
+
+    def test_rueckfall_frage_mit_genauem_text(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("r1", "2026-11-02T10:00:00+01:00", "Abmahnung: Unbekannt", "Anbei die Unterlagen")]
+        self.clients.gemini = {"r1": gemini_fall(
+            "sonstiges", person("anwalt", name="Kanzlei Fiktiv"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [
+            "In einer Nachricht der Kanzlei vom 02.11.2026 („Abmahnung: Unbekannt“) "
+            "könnte eine Abmahnung stehen, ich finde aber keinen Abmahner. "
+            f"Bitte prüfe sie und nenne mir Name und Website: {self.LINK}"])
+        self.assertEqual(self.clients.handlungen, [True])
+
+    def test_rueckfall_bei_pdf_ohne_stichwort(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("r2", "2026-11-02T10:00:00+01:00", "Unterlagen", "Siehe Anhang",
+                attachments=("klage.pdf",))]
+        self.clients.gemini = {"r2": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("02.11.2026", self.clients.alerts[0])
+        self.assertIn("„Unterlagen“", self.clients.alerts[0])
+
+    def test_rueckfall_nur_einmal_je_nachricht(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("r3", "2026-11-02T10:00:00+01:00", "Abmahnung: Unbekannt", "Text")]
+        self.clients.gemini = {"r3": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("DELETE FROM processed_activities")
+            con.commit()
+            w.set_cursor(con, "2026-01-01T00:00:00+00:00")
+        finally:
+            con.close()
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+
+    def test_ohne_anlass_bleibt_ignoriert_still(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("s1", "2026-11-02T10:00:00+01:00", "Rechnung RE-1", "Bitte überweisen")]
+        self.clients.gemini = {"s1": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(self.clients.alerts, [])
 
 

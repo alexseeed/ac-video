@@ -315,9 +315,12 @@ class Clients:
             "name": {"type": "STRING"}, "firma": {"type": "STRING"},
             "mails": {"type": "ARRAY", "items": {"type": "STRING"}},
             "domains": {"type": "ARRAY", "items": {"type": "STRING"}},
-            "rolle": {"type": "STRING"}}}
+            "rolle": {"type": "STRING", "enum": ["abmahner", "anwalt", "inkasso", "gericht",
+                                                 "dienstleister", "kunde", "wir"]}}}
         fall = {"type": "OBJECT", "properties": {
-            "art": {"type": "STRING"},
+            "art": {"type": "STRING", "enum": ["abmahnung", "unterlassung_werbung",
+                                               "schadensersatz_spam", "dsgvo_auskunft",
+                                               "rueckforderung", "forderung_von_uns", "sonstiges"]},
             "personen": {"type": "ARRAY", "items": person}}}
         schema = {"type": "OBJECT", "properties": {"faelle": {"type": "ARRAY", "items": fall}}}
         head, sep, tail = text.partition("\n")
@@ -747,13 +750,21 @@ def prove_person(cfg, clients, person):
             "domains": sorted(domains), "candidates": checked}
 
 
+def _falte(text):
+    return (text or "").lower().replace("ä", "a").replace("ö", "o").replace("ü", "u").replace("ß", "ss")
+
+
+def _norm_enum(wert):
+    return re.sub(r"[^a-z0-9]+", "_", _falte(wert) if isinstance(wert, str) else "").strip("_")
+
+
 def _relevant_persons(result):
     persons = []
     for fall in result.get("faelle") or []:
-        if not isinstance(fall, dict) or fall.get("art") not in RELEVANT_ARTEN:
+        if not isinstance(fall, dict) or _norm_enum(fall.get("art")) not in RELEVANT_ARTEN:
             continue
         for person in fall.get("personen") or []:
-            if isinstance(person, dict) and person.get("rolle") == "abmahner":
+            if isinstance(person, dict) and _norm_enum(person.get("rolle")) == "abmahner":
                 persons.append(person)
     merged = []
     for person in persons:
@@ -1230,6 +1241,32 @@ def _gift_text(cfg, activity):
             f"Bitte prüfe, ob darin eine neue Abmahnung steht: {_kanzlei_link(cfg)}")
 
 
+RUECKFALL_RE = re.compile(r"abmahn|unterlassung|unzulassige e.?mail.?werbung|spam|"
+                          r"zustellung einer nachricht|rechtsanwaltliche vertretung")
+
+
+def _rueckfall_anlass(activity):
+    teile = [str(activity.get(k) or "") for k in ("subject", "body_text", "body", "note", "text")]
+    for anhang in activity.get("attachments") or []:
+        if isinstance(anhang, dict) and anhang.get("filename"):
+            teile.append(str(anhang["filename"]))
+    if RUECKFALL_RE.search(_falte("\n".join(teile))):
+        return True
+    for anhang in activity.get("attachments") or []:
+        name = anhang.get("filename") if isinstance(anhang, dict) else None
+        if isinstance(name, str) and name.lower().endswith(".pdf"):
+            return True
+    return False
+
+
+def _rueckfall_text(cfg, activity):
+    dt = _parse_time(activity.get("date_created"))
+    datum = dt.strftime("%d.%m.%Y") if dt else str(activity.get("date_created") or "?")
+    betreff = str(activity.get("subject") or "").strip()
+    return (f"In einer Nachricht der Kanzlei vom {datum} („{betreff}“) könnte eine Abmahnung stehen, "
+            f"ich finde aber keinen Abmahner. Bitte prüfe sie und nenne mir Name und Website: {_kanzlei_link(cfg)}")
+
+
 def _sperre_fehlt_text(partei):
     return (f"Abmahner {partei} ist erkannt, aber noch nicht überall gesperrt. "
             "Bitte schreib im Master-Chat: „Abmahner-Sperre prüfen“.")
@@ -1373,8 +1410,15 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
             "date": activity.get("date_created")}
     persons = _relevant_persons(result)
     if not persons:
-        findings.append({**base, "status": "ignoriert", "mails": [], "domains": []})
-        return "ignoriert"
+        anlass = _rueckfall_anlass(activity)
+        if anlass and not dry_run:
+            key = f"rueckfall:{activity.get('id')}"
+            if not _alerted(con, key):
+                clients.alert(_rueckfall_text(cfg, activity), handlung=True)
+                _mark_alerted(con, key)
+        findings.append({**base, "status": "rueckfall" if anlass else "ignoriert",
+                         "mails": [], "domains": []})
+        return "rueckfall" if anlass else "ignoriert"
     records = [prove_person(cfg, clients, p) for p in persons]
     proven = [r for r in records if r["mails"] or r["domains"]]
     offen = [r for r in records if not (r["mails"] or r["domains"])]

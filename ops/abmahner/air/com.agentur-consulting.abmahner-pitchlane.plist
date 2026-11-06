@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.agentur-consulting.abmahner-pitchlane</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>/Users/alexanderheeg/ac-video-worker/app/ops/abmahner/air/pitchlane_delete.mjs</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/alexanderheeg/ac-video-worker/app</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>ABMAHNER_SSH</key><string>ssh -p 2222 -i /Users/alexanderheeg/.ssh/air_vps_ed25519 root@100.78.233.34 /opt/abmahner-waechter/abmahner_waechter.py</string>
+    <key>ABMAHNER_CDP</key><string>http://127.0.0.1:9222</string>
+  </dict>
+  <key>StartInterval</key><integer>900</integer>
+  <key>StandardOutPath</key><string>/Users/alexanderheeg/ac-video-worker/data/logs/abmahner-pitchlane.log</string>
+  <key>StandardErrorPath</key><string>/Users/alexanderheeg/ac-video-worker/data/logs/abmahner-pitchlane.log</string>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>

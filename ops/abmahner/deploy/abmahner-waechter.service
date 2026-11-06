@@ -1,0 +1,9 @@
+[Unit]
+Description=Abmahner-Wächter (neue Abmahner sperren, Videos löschen)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/abmahner-waechter.env
+ExecStart=/bin/sh -c '/opt/abmahner-waechter/abmahner_waechter.py run && /opt/abmahner-waechter/abmahner_waechter.py verify'

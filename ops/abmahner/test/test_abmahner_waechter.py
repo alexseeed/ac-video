@@ -357,22 +357,22 @@ class BelegenDryRun(Base):
     def test_crm_leadsuche_liefert_kandidaten_domain(self):
         self.set_cursor()
         self.clients.activities = [
-            act("c1", "2026-11-02T10:00:00+01:00", "Abmahnung: Chrometrix", "Firma mahnt ab"),
+            act("c1", "2026-11-02T10:00:00+01:00", "Abmahnung: Novafiktiv", "Firma mahnt ab"),
         ]
         self.make_ac_db([])
         self.clients.gemini = {"c1": gemini_fall(
-            "abmahnung", person("abmahner", firma="Chrometrix-Fiktiv Consulting GmbH"))}
-        self.clients.leads = {"Chrometrix-Fiktiv Consulting GmbH": [
-            {"url": "https://chrometrix-fiktiv.example", "emails": ["info@chrometrix-fiktiv.example"]}]}
+            "abmahnung", person("abmahner", firma="Novafiktiv Consulting GmbH"))}
+        self.clients.leads = {"Novafiktiv Consulting GmbH": [
+            {"url": "https://novafiktiv.example", "emails": ["info@novafiktiv.example"]}]}
         self.clients.pages = {
-            "https://chrometrix-fiktiv.example": "<html><body>Start</body></html>",
-            "https://chrometrix-fiktiv.example/impressum": "<html><body><h1>Impressum</h1><p>Chrometrix-Fiktiv Consulting GmbH</p></body></html>",
+            "https://novafiktiv.example": "<html><body>Start</body></html>",
+            "https://novafiktiv.example/impressum": "<html><body><h1>Impressum</h1><p>Novafiktiv Consulting GmbH</p></body></html>",
         }
         code = w.run(self.cfg, self.clients, dry_run=True)
         self.assertEqual(code, 0)
         finding = self.dryrun_report()["activities"][0]
         self.assertEqual(finding["status"], "eindeutig")
-        self.assertEqual(finding["domains"], ["chrometrix-fiktiv.example"])
+        self.assertEqual(finding["domains"], ["novafiktiv.example"])
 
 
 def pl_video(vid, short, website=None, mail=None):
@@ -737,10 +737,8 @@ class Altfaelle(Base):
             if finding["status"] == "eindeutig":
                 found_domains.update(finding["domains"])
                 found_mails.update(finding["mails"])
-        for domain in data["expected_domains"]:
-            self.assertIn(domain, found_domains)
-        for mail in data["expected_mails"]:
-            self.assertIn(mail, found_mails)
+        self.assertEqual(found_domains, set(data["expected_domains"]))
+        self.assertEqual(found_mails, set(data["expected_mails"]))
         for domain in data["forbidden_domains"]:
             self.assertNotIn(domain, found_domains)
         for fid in ("alt-07", "alt-08", "alt-09", "alt-10"):

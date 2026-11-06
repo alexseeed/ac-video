@@ -25,7 +25,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-REQUIRED_RUN = ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID", "GEMINI_API_KEY",
+REQUIRED_RUN = ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID", "KANZLEI_LEAD_URL", "GEMINI_API_KEY",
                 "INSTANTLY_API_KEY", "PITCHLANE_API_KEY", "MUX_TOKEN_ID",
                 "MUX_TOKEN_SECRET", "AC_VIDEO_DB", "AC_VIDEO_GIF_DIR",
                 "CRM_BLOCK_STATUS_ID", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD"]
@@ -41,7 +41,7 @@ EXCLUDED_DOMAINS = {"cyfire.de", "palebridge.com", "clpr.eu", "anwalt-kg.de",
                     "meinanwalt.nrw", "inkasso.media", "debtist.de", "mediafinanz.de",
                     "copecart.com", "qonto.com", "instagram.com", "google.com",
                     "kp-recht.de"}
-EXCLUDED_RE = re.compile(r"(^|[.-])(rechtsanwalt|anwalt|anwaelte|kanzlei|inkasso|justiz|gericht)([.-]|$)")
+EXCLUDED_RE = re.compile(r"(^|[.-])(ra|rae|rechtsanw\w*|anwalt\w*|anwaelte|anwaltskanzlei\w*|kanzlei\w*|inkasso\w*|justiz|gericht\w*|notar\w*)([.-]|$)")
 RECHTSPORTALE = frozenset({"jurawelt.com", "anwalt.de", "juraforum.de", "frag-einen-anwalt.de",
                            "kanzleien.de", "rechtsanwalt.com", "haufe.de", "lto.de"})
 BEHOERDEN_ENDUNGEN = frozenset({"gv.at", "gov", "bund.de", "admin.ch", "europa.eu",
@@ -81,11 +81,21 @@ INSTANTLY_FEHLT_TEXT = ("Ein gesperrter Abmahner fehlte auf der Instantly-Sperrl
                         "und wurde wieder eingetragen.")
 AIR_LOGIN_FEHLT_TEXT = ("Pitchlane ist auf dem MacBook Air abgemeldet. Bitte öffne dort Chrome "
                         "und melde dich an: https://app.pitchlane.com")
+AIR_CHROME_FEHLT_TEXT = ("Chrome ist auf dem MacBook Air nicht geöffnet. Bitte öffne Chrome, "
+                         "damit Videos von Abmahnern gelöscht werden können.")
+PITCHLANE_MANUELL_PREFIX = ("Ein Pitchlane-Video eines Abmahners ließ sich nicht automatisch löschen. "
+                              "Bitte lösche es von Hand: ")
 
 
 def air_login_fehlt(cfg, clients):
     del cfg
     clients.alert(AIR_LOGIN_FEHLT_TEXT, handlung=True)
+    return 0
+
+
+def air_chrome_fehlt(cfg, clients):
+    del cfg
+    clients.alert(AIR_CHROME_FEHLT_TEXT, handlung=True)
     return 0
 HTTP_FETCH_BUDGET = 25  # Gesamtfrist je Impressum-Abruf (http_get/http_head) in Sekunden
 HTTP_FETCH_MAX_BYTES = 800000  # höchstens 800 KB je Impressum-Abruf, Rest wird abgeschnitten
@@ -266,6 +276,16 @@ def _http_step(step, method, url, headers=None, body=None, timeout=30):
         raise StepError(step, f"Anfrage scheiterte: {err}") from err
 
 
+def _crm_req(cfg, path):
+    base = cfg["CRM_API_BASE"].rstrip("/")
+    token = base64.b64encode((cfg["CRM_API_KEY"] + ":").encode()).decode()
+    return f"{base}{path}", {"Authorization": f"Basic {token}"}
+
+
+def _bl_wert(eintrag):
+    return eintrag.get("bl_value") or eintrag.get("value") if isinstance(eintrag, dict) else eintrag
+
+
 class Clients:
     """Echte äußere Grenzen; in Tests durch Fakes ersetzt."""
 
@@ -273,58 +293,60 @@ class Clients:
         self.cfg = cfg
 
     def crm_activities(self, skip, limit=100, since=None):
-        base = self.cfg["CRM_API_BASE"].rstrip("/")
-        url = f"{base}/activity/?lead_id={urllib.parse.quote(self.cfg['KANZLEI_LEAD_ID'])}"
+        path = f"/activity/?lead_id={urllib.parse.quote(self.cfg['KANZLEI_LEAD_ID'])}"
         if since is not None:
-            url += f"&date_created__gt={urllib.parse.quote(since)}"
-        url += f"&_limit={limit}&_skip={skip}"
-        token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
-        status, data = _http_step("crm", "GET", url, {"Authorization": f"Basic {token}"})
+            path += f"&date_created__gt={urllib.parse.quote(since)}"
+        path += f"&_limit={limit}&_skip={skip}"
+        url, headers = _crm_req(self.cfg, path)
+        status, data = _http_step("crm", "GET", url, headers)
         if status != 200 or not isinstance(data, dict):
             raise StepError("crm", f"CRM-Aktivitäten: HTTP {status}")
         return data.get("data") or [], bool(data.get("has_more"))
 
     def crm_lead_search(self, query):
-        base = self.cfg["CRM_API_BASE"].rstrip("/")
-        url = f"{base}/lead/?query={urllib.parse.quote(query)}"
-        token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
-        status, data = _http_step("crm", "GET", url, {"Authorization": f"Basic {token}"})
+        url, headers = _crm_req(self.cfg, f"/lead/?query={urllib.parse.quote(query)}")
+        status, data = _http_step("crm", "GET", url, headers)
         if status != 200 or not isinstance(data, dict):
             raise StepError("crm", f"CRM-Leadsuche: HTTP {status}")
         return data.get("data", [])
 
     def crm_lead_set_status(self, lead_id, status_id, legal_field=None, legal_value=None):
-        base = self.cfg["CRM_API_BASE"].rstrip("/")
-        url = f"{base}/lead/{urllib.parse.quote(str(lead_id))}/"
-        token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
+        url, headers = _crm_req(self.cfg, f"/lead/{urllib.parse.quote(str(lead_id))}/")
         body = {"status_id": status_id}
         if legal_field and legal_value is not None:
-            ziel = body
-            teile = str(legal_field).split(".")
-            for teil in teile[:-1]:
-                ziel = ziel.setdefault(teil, {})
-            ziel[teile[-1]] = legal_value
-        status, _ = _http_step("crm_sperre", "PUT", url, {"Authorization": f"Basic {token}"}, body)
+            body[str(legal_field)] = legal_value
+        status, _ = _http_step("crm_sperre", "PUT", url, headers, body)
         if status != 200:
             raise StepError("crm_sperre", f"CRM-Statussperre: HTTP {status}")
 
     def crm_lead_get(self, lead_id):
-        base = self.cfg["CRM_API_BASE"].rstrip("/")
-        url = f"{base}/lead/{urllib.parse.quote(str(lead_id))}/"
-        token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
-        status, data = _http_step("crm_sperre", "GET", url, {"Authorization": f"Basic {token}"})
+        url, headers = _crm_req(self.cfg, f"/lead/{urllib.parse.quote(str(lead_id))}/")
+        status, data = _http_step("crm_sperre", "GET", url, headers)
         if status != 200 or not isinstance(data, dict):
             raise StepError("crm_sperre", f"CRM-Read-back: HTTP {status}")
         return data
 
     def crm_lead_add_note(self, lead_id, text):
-        base = self.cfg["CRM_API_BASE"].rstrip("/")
-        url = f"{base}/activity/note/"
-        token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
-        status, _ = _http_step("crm_sperre", "POST", url, {"Authorization": f"Basic {token}"},
+        url, headers = _crm_req(self.cfg, "/activity/note/")
+        status, _ = _http_step("crm_sperre", "POST", url, headers,
                                {"lead_id": lead_id, "body_text": text})
         if status not in (200, 201):
             raise StepError("crm_sperre", f"CRM-Notiz: HTTP {status}")
+
+    def crm_lead_notes(self, lead_id):
+        out, skip = [], 0
+        while True:
+            url, headers = _crm_req(self.cfg, f"/activity/note/?lead_id={urllib.parse.quote(str(lead_id))}"
+                                    f"&_limit=100&_skip={skip}")
+            status, data = _http_step("crm_sperre", "GET", url, headers)
+            if status != 200 or not isinstance(data, dict):
+                raise StepError("crm_sperre", f"CRM-Notizen: HTTP {status}")
+            seite = data.get("data") or []
+            out.extend(seite)
+            if not data.get("has_more") or not seite:
+                break
+            skip += len(seite)
+        return out
 
     def gemini_classify(self, text):
         person = {"type": "OBJECT", "properties": {
@@ -416,21 +438,29 @@ class Clients:
     def _instantly_entries(self, search=None):
         """Alle Blocklist-Einträge (paginiert); search schränkt serverseitig ein."""
         out = []
-        for seite in range(1, 5000):
-            url = "https://api.instantly.ai/api/v2/block-lists-entries?limit=100&page=" + str(seite)
+        starting_after = None
+        for _ in range(5000):
+            url = "https://api.instantly.ai/api/v2/block-lists-entries?limit=100"
             if search:
                 url += "&search=" + urllib.parse.quote(search)
+            if starting_after:
+                url += "&starting_after=" + urllib.parse.quote(starting_after)
             status, data = _http_step("instantly", "GET", url,
                                       {"Authorization": f"Bearer {self.cfg['INSTANTLY_API_KEY']}"})
             if status != 200:
                 raise StepError("instantly", f"Instantly-Blocklist: HTTP {status}")
-            eintraege = data if isinstance(data, list) else (data or {}).get("data") or \
-                (data or {}).get("items") or (data or {}).get("entries") or []
+            if isinstance(data, list):
+                eintraege, naechster = data, None
+            else:
+                eintraege = (data or {}).get("items") or (data or {}).get("data") or \
+                    (data or {}).get("entries") or []
+                naechster = (data or {}).get("next_starting_after")
             if not eintraege:
                 break
             out.extend(eintraege)
-            if len(eintraege) < 100:
+            if not naechster:
                 break
+            starting_after = naechster
         else:
             raise StepError("instantly", "Instantly-Blocklist: zu viele Seiten")
         return out
@@ -438,15 +468,14 @@ class Clients:
     def instantly_has(self, value):
         ziel = str(value).strip().lower()
         for eintrag in self._instantly_entries(search=str(value)):
-            kandidat = eintrag.get("bl_value") or eintrag.get("value") if isinstance(eintrag, dict) else eintrag
-            if str(kandidat or "").strip().lower() == ziel:
+            if str(_bl_wert(eintrag) or "").strip().lower() == ziel:
                 return True
         return False
 
     def instantly_blocklist(self):
         werte = []
         for eintrag in self._instantly_entries():
-            kandidat = eintrag.get("bl_value") or eintrag.get("value") if isinstance(eintrag, dict) else eintrag
+            kandidat = _bl_wert(eintrag)
             if kandidat:
                 werte.append(str(kandidat))
         return werte
@@ -591,7 +620,6 @@ def activity_text(activity):
     for att in activity.get("attachments") or []:
         if isinstance(att, dict) and att.get("filename"):
             parts.append(str(att["filename"]))
-    parts.append(str(activity.get("id") or ""))
     return "\n".join(p for p in parts if p)
 
 
@@ -838,15 +866,30 @@ def prove_person(cfg, clients, person):
         if _domain_usable(norm) and norm not in domains and not _is_platform_host(norm):
             candidates.append((norm, "Abmahntext"))
     if not domains:
-        candidates += [(d, q) for d, q in _crm_candidates(clients, name, firma) if not _is_platform_host(d)]
-        candidates += [(d, q) for d, q in _feeder_candidates(cfg, name, firma) if not _is_platform_host(d)]
-        candidates += [(d, q) for d, q in _instantly_candidates(clients, name, firma) if not _is_platform_host(d)]
-        query = firma or name
-        if query:
-            for raw in clients.gemini_ground_domains(query) or []:
-                norm = _norm_domain(raw)
-                if _domain_usable(norm) and not _is_platform_host(norm):
-                    candidates.append((norm, "Websuche"))
+        gesammelt, gesehen_cap = [], {d for d, _ in candidates}
+        def nimm(paare):
+            for dom, src in paare:
+                if len(gesammelt) >= 10:
+                    break
+                if dom in gesehen_cap or dom in domains:
+                    continue
+                gesehen_cap.add(dom)
+                gesammelt.append((dom, src))
+        nimm([(d, q) for d, q in _crm_candidates(clients, name, firma) if not _is_platform_host(d)])
+        if len(gesammelt) < 10:
+            nimm([(d, q) for d, q in _feeder_candidates(cfg, name, firma) if not _is_platform_host(d)])
+        if len(gesammelt) < 10:
+            nimm([(d, q) for d, q in _instantly_candidates(clients, name, firma) if not _is_platform_host(d)])
+        if len(gesammelt) < 10:
+            query = firma or name
+            if query:
+                paare = []
+                for raw in clients.gemini_ground_domains(query) or []:
+                    norm = _norm_domain(raw)
+                    if _domain_usable(norm) and not _is_platform_host(norm):
+                        paare.append((norm, "Websuche"))
+                nimm(paare)
+        candidates += gesammelt
     seen, checked = set(), []
     for domain, quelle in candidates:
         if domain in seen or domain in domains or _is_platform_host(domain):
@@ -1121,6 +1164,8 @@ def _abmahn_datum(beleg):
 
 
 def _feld_wert(obj, pfad):
+    if isinstance(obj, dict) and str(pfad) in obj:
+        return obj[str(pfad)]
     wert = obj
     for teil in str(pfad).split("."):
         if not isinstance(wert, dict):
@@ -1129,13 +1174,12 @@ def _feld_wert(obj, pfad):
     return wert
 
 
-def _anwaltsfall_notiz_da(lead):
-    notizen = lead.get("notes")
+def _anwaltsfall_notiz_da(notizen):
     if not isinstance(notizen, list):
         return False
     for eintrag in notizen:
         if isinstance(eintrag, dict):
-            text = " ".join(str(eintrag.get(k) or "") for k in ("body_text", "text", "body"))
+            text = " ".join(str(eintrag.get(k) or "") for k in ("note", "body_text", "text", "body"))
         else:
             text = str(eintrag or "")
         if "ANWALTSFALL" in text:
@@ -1153,7 +1197,7 @@ def _crm_lead_sperren(cfg, clients, activity, lid, status_id):
         raise StepError("crm_sperre", "CRM-Read-back: Status stimmt nicht")
     if feld and _feld_wert(voll, feld) != wert:
         raise StepError("crm_sperre", "CRM-Read-back: Rechtsfeld stimmt nicht")
-    if not _anwaltsfall_notiz_da(voll):
+    if not _anwaltsfall_notiz_da(clients.crm_lead_notes(lid)):
         clients.crm_lead_add_note(
             lid, f"⚖️ ANWALTSFALL – DAUERHAFT AUF BLACKLIST (Abmahnung {datum}, automatisch)")
 
@@ -1175,7 +1219,13 @@ def _crm_sperren(cfg, clients, activity, record):
     abfragen += list(record["domains"])
     gesehen = set()
     for abfrage in abfragen:
-        for lead in clients.crm_lead_search(abfrage) or []:
+        try:
+            treffer = clients.crm_lead_search(abfrage) or []
+        except Exception as err:
+            if _error_step(err) == "crm":
+                raise StepError("crm_sperre", str(err)) from err
+            raise
+        for lead in treffer:
             if not isinstance(lead, dict):
                 continue  # kaputte Lead-Zeile: nur diese Sperre entfällt
             lid = str(lead.get("id") or "")
@@ -1327,9 +1377,7 @@ def _error_step(err):
 
 
 def _kanzlei_link(cfg):
-    if cfg.get("KANZLEI_LEAD_URL"):
-        return cfg["KANZLEI_LEAD_URL"]
-    return f"https://app.agentur-consulting.de/crm/leads/{cfg.get('KANZLEI_LEAD_ID', '')}"
+    return cfg["KANZLEI_LEAD_URL"]
 
 
 def _unklar_text(cfg, records):
@@ -1355,12 +1403,13 @@ def _gift_text(cfg, activity):
             f"Bitte prüfe, ob darin eine neue Abmahnung steht: {_kanzlei_link(cfg)}")
 
 
-RUECKFALL_RE = re.compile(r"abmahn|unterlassung|unzulassige e.?mail.?werbung|spam|"
-                          r"zustellung einer nachricht|rechtsanwaltliche vertretung")
-ZWEI_SCHLUESSEL_RE = re.compile(
-    r"abmahn|unterlass|unzulassig\w* (e-mail-)?werbung|werbe-?e-?mail|spam|"
-    r"zustellung einer nachricht|rechtsanwaltliche vertretung|zedent|"
-    r"entschadigung wegen|sperrliste|werbewiderspruch")
+_STICHWORTE_GEMEINSAM = ["abmahn", "spam", "zustellung einer nachricht",
+                           "rechtsanwaltliche vertretung"]
+RUECKFALL_RE = re.compile("|".join(_STICHWORTE_GEMEINSAM + [
+    "unterlassung", r"unzulassige e.?mail.?werbung"]))
+ZWEI_SCHLUESSEL_RE = re.compile("|".join(_STICHWORTE_GEMEINSAM + [
+    "unterlass", r"unzulassig\w* (e-mail-)?werbung", r"werbe-?e-?mail",
+    "zedent", "entschadigung wegen", "sperrliste", "werbewiderspruch"]))
 
 
 def _zwei_schluessel(text):
@@ -1415,6 +1464,14 @@ def _pending_done(con, tabelle, partei, activity_id):
     con.commit()
 
 
+def _ausstand(con, clients, tabelle, partei, activity_id, err, aktion, drossel):
+    _pending_fail(con, tabelle, partei, activity_id, err)
+    print(f"Abmahner-Wächter: {_error_step(err)}: {aktion} {partei} ausstehend: {err}",
+          file=sys.stderr)
+    _throttled_alert(con, clients, drossel,
+                     f"Abmahner-Wächter: {aktion} {partei} ausstehend: {err}")
+
+
 def _video_suchen(cfg, clients, record):
     return (find_ac_hits(cfg, record["mails"], record["domains"]),
             find_pitchlane_hits(cfg, clients, record["mails"], record["domains"]))
@@ -1459,15 +1516,17 @@ def _drain_pending_blocks(cfg, clients, con):
         try:
             _sperren(cfg, clients, {"date_created": beleg}, record)
         except Exception as err:
-            _pending_fail(con, "pending_blocks", partei, activity_id, err)
-            print(f"Abmahner-Wächter: {_error_step(err)}: Sperre {partei} ausstehend: {err}",
-                  file=sys.stderr)
-            _throttled_alert(con, clients, "pending_block",
-                             f"Abmahner-Wächter: Sperre {partei} ausstehend: {err}")
+            _ausstand(con, clients, "pending_blocks", partei, activity_id, err,
+                      "Sperre", "pending_block")
             first = _parse_time(first_at)
             if first is not None and _now() - first > timedelta(hours=2):
                 clients.alert(_sperre_fehlt_text(partei), handlung=True)
             continue
+        con.execute("INSERT OR IGNORE INTO pending_video_search"
+                    "(partei, mails_json, domains_json, beleg, activity_id, first_at, attempts)"
+                    " VALUES(?,?,?,?,?,?,0)",
+                    (partei, mails_json, domains_json, beleg, activity_id, first_at))
+        con.commit()
         _pending_done(con, "pending_blocks", partei, activity_id)
 
 
@@ -1481,11 +1540,8 @@ def _drain_pending_video(cfg, clients, con, ctx):
         try:
             _video_phase(cfg, clients, con, ctx, record)
         except Exception as err:
-            _pending_fail(con, "pending_video_search", partei, activity_id, err)
-            print(f"Abmahner-Wächter: {_error_step(err)}: Video-Suche {partei} ausstehend: {err}",
-                  file=sys.stderr)
-            _throttled_alert(con, clients, "pending_video",
-                             f"Abmahner-Wächter: Video-Suche {partei} ausstehend: {err}")
+            _ausstand(con, clients, "pending_video_search", partei, activity_id, err,
+                      "Video-Suche", "pending_video")
             continue
         _pending_done(con, "pending_video_search", partei, activity_id)
 
@@ -1505,20 +1561,39 @@ def _frage_stellen(con, clients, keys, text):
                     " ON CONFLICT(party_key) DO UPDATE SET text=excluded.text, last_at=excluded.last_at",
                     (key, text, stamp, stamp))
     con.commit()
-    clients.alert(text, handlung=True)
+    try:
+        clients.alert(text, handlung=True)
+    except Exception as err:
+        alt = _iso(_now() - timedelta(hours=25))
+        for key in keys:
+            con.execute("UPDATE unklar_fragen SET last_at=? WHERE party_key=?", (alt, key))
+        con.commit()
+        print(f"abmahner-waechter: Frage-Versand scheiterte, bleibt offen: {err}", file=sys.stderr)
 
 
 def _drain_unklar_fragen(clients, con):
     rows = con.execute("SELECT party_key, text, last_at FROM unklar_fragen ORDER BY last_at").fetchall()
-    seen = set()
+    seen, failed = set(), set()
     for key, text, last_at in rows:
+        if text in failed:
+            continue
         last = _parse_time(last_at)
         if last is not None and _now() - last <= timedelta(hours=24):
             continue
         if text not in seen:
             seen.add(text)
-            clients.alert(text, handlung=True)
-        con.execute("UPDATE unklar_fragen SET last_at=? WHERE party_key=?", (_iso(_now()), key))
+            try:
+                clients.alert(text, handlung=True)
+            except Exception as err:
+                failed.add(text)
+                print(f"abmahner-waechter: Frage-Versand scheiterte, bleibt offen: {err}", file=sys.stderr)
+                continue
+        if key.startswith("rueckfall:"):
+            con.execute("DELETE FROM unklar_fragen WHERE party_key=?", (key,))
+            con.execute("INSERT OR IGNORE INTO alerted_cases(case_key,alerted_at) VALUES(?,?)",
+                        (key, _iso(_now())))
+        else:
+            con.execute("UPDATE unklar_fragen SET last_at=? WHERE party_key=?", (_iso(_now()), key))
     con.commit()
 
 
@@ -1537,8 +1612,18 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
         if anlass and not dry_run:
             key = f"rueckfall:{activity.get('id')}"
             if not _alerted(con, key):
-                clients.alert(_rueckfall_text(cfg, activity), handlung=True)
-                _mark_alerted(con, key)
+                text = _rueckfall_text(cfg, activity)
+                try:
+                    clients.alert(text, handlung=True)
+                except Exception as err:
+                    alt = _iso(_now() - timedelta(hours=25))
+                    con.execute("INSERT INTO unklar_fragen(party_key,text,first_at,last_at) VALUES(?,?,?,?)"
+                                " ON CONFLICT(party_key) DO UPDATE SET text=excluded.text, last_at=excluded.last_at",
+                                (key, text, _iso(_now()), alt))
+                    con.commit()
+                    print(f"abmahner-waechter: Frage-Versand scheiterte, bleibt offen: {err}", file=sys.stderr)
+                else:
+                    _mark_alerted(con, key)
         findings.append({**base, "status": "rueckfall" if anlass else "ignoriert",
                          "mails": [], "domains": []})
         return "rueckfall" if anlass else "ignoriert"
@@ -1552,10 +1637,18 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
         beleg = str(activity.get("date_created") or "")
         act_id = str(activity.get("id") or "")
         if not dry_run:
+            stamp = _iso(_now())
             for record in proven:
                 partei = _party(record)
-                _pending_put(con, "pending_blocks", partei, record["mails"],
-                             record["domains"], beleg, act_id)
+                for tabelle in ("pending_blocks", "pending_video_search"):
+                    con.execute(f"INSERT OR IGNORE INTO {tabelle}"
+                                "(partei, mails_json, domains_json, beleg, activity_id, first_at, attempts)"
+                                " VALUES(?,?,?,?,?,?,0)",
+                                (partei, json.dumps(record["mails"]), json.dumps(record["domains"]),
+                                 beleg, act_id, stamp))
+            con.commit()
+            for record in proven:
+                partei = _party(record)
                 try:
                     _sperren(cfg, clients, activity, record)
                 except Exception as err:
@@ -1570,8 +1663,6 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
             except Exception as err:
                 if dry_run:
                     raise
-                _pending_put(con, "pending_video_search", partei, record["mails"],
-                             record["domains"], beleg, act_id)
                 _pending_fail(con, "pending_video_search", partei, act_id, err)
                 print(f"Abmahner-Wächter: {_error_step(err)}: Video-Suche {partei} ausstehend: {err}",
                       file=sys.stderr)
@@ -1583,10 +1674,9 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
                 try:
                     _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits)
                 except Exception as err:
-                    _pending_put(con, "pending_video_search", partei, record["mails"],
-                                 record["domains"], beleg, act_id)
                     _pending_fail(con, "pending_video_search", partei, act_id, err)
                     raise
+                _pending_done(con, "pending_video_search", partei, act_id)
         parteien = [_party(r) for r in proven]
         findings.append({**base, "status": "eindeutig",
                          "partei": parteien[0] if len(parteien) == 1 else ", ".join(parteien),
@@ -1768,9 +1858,7 @@ def queue_report(cfg, clients, payload):
                         print(f"abmahner-waechter: Protokoll fehlt für {video}", file=sys.stderr)
                     link = video_url or "https://app.pitchlane.com"
                     try:
-                        clients.alert(f"Das Pitchlane-Video {video} ({party}) konnte nach {tries} "
-                                      f"Versuchen nicht gelöscht werden. Bitte lösche es von Hand: {link}",
-                                      handlung=True)
+                        clients.alert(PITCHLANE_MANUELL_PREFIX + link, handlung=True)
                     except Exception as alarm_err:  # Alarmfehler nicht still: ins Journal
                         print(f"abmahner-waechter: Alarm scheiterte: {alarm_err}", file=sys.stderr)
                 else:
@@ -1809,7 +1897,7 @@ def _instantly_recheck(clients, con):
     for wert in missing:
         clients.instantly_block(wert)
     if missing:
-        clients.alert(INSTANTLY_FEHLT_TEXT, handlung=True)
+        clients.alert(INSTANTLY_FEHLT_TEXT)
     _meta_set(con, "instantly_recheck_at", _iso(_now()))
 
 
@@ -1835,13 +1923,18 @@ def verify(cfg, clients):
                 return 1
             head = clients.http_head(video_url) if video_url else 404
             if found or head != 404:
-                problems.append(f"{video} (Pitchlane-Suche findet es noch)" if found else f"{video} (HEAD {head} statt 404)")
+                problems.append(video_url or "https://app.pitchlane.com")
             else:
                 con.execute("UPDATE pitchlane_queue SET verified_at=? WHERE id=?", (_iso(_now()), vid))
+                try:
+                    _protokoll_set(cfg["STATE_DIR"], "pitchlane", video, "gelöscht")
+                except FileNotFoundError:
+                    print(f"abmahner-waechter: Protokoll fehlt für {video}", file=sys.stderr)
+                except OSError as err:
+                    print(f"abmahner-waechter: Protokoll-Update scheiterte: {err}", file=sys.stderr)
         con.commit()
         if problems:
-            clients.alert("Abmahner-Wächter: Löschung unvollständig – " + "; ".join(problems),
-                          handlung=True)
+            clients.alert(PITCHLANE_MANUELL_PREFIX + ", ".join(problems), handlung=True)
             rc = 1
         try:
             _instantly_recheck(clients, con)
@@ -1932,18 +2025,60 @@ def _parse_sperren_flags(argv):
     return path, None
 
 
+def _parse_quittieren_flags(argv):
+    partei = video = None
+    if "--partei" in argv:
+        try:
+            partei = argv[argv.index("--partei") + 1]
+        except IndexError:
+            return None, None, "--partei braucht einen Namen"
+    if "--video" in argv:
+        try:
+            video = argv[argv.index("--video") + 1]
+        except IndexError:
+            return None, None, "--video braucht eine ID"
+    if bool(partei) == bool(video):
+        return None, None, "--partei oder --video angeben"
+    return partei, video, None
+
+
+def quittieren(cfg, partei=None, video=None):
+    con = open_state(cfg["STATE_DIR"])
+    try:
+        if partei:
+            key = f"unklar:{_norm_party({'firma': partei})}"
+            cur = con.execute("DELETE FROM unklar_fragen WHERE party_key=?", (key,))
+            con.commit()
+            if cur.rowcount == 0:
+                print(f"abmahner-waechter: keine offene Frage für {partei}", file=sys.stderr)
+                return 1
+            return 0
+        cur = con.execute("UPDATE pitchlane_queue SET status='done', done_at=?, verified_at=NULL,"
+                          " last_error=NULL WHERE video=? AND status='failed'",
+                          (_iso(_now()), video))
+        con.commit()
+        if cur.rowcount == 0:
+            print(f"abmahner-waechter: kein failed-Video {video}", file=sys.stderr)
+            return 1
+        return 0
+    finally:
+        con.close()
+
+
 def main(argv=None, env=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
-    if not argv or argv[0] not in ("run", "queue-export", "queue-report", "verify", "tick", "totmann", "sperren", "air-login-fehlt"):
-        print("Aufruf: run [--dry-run] [--since ISO] | queue-export | queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run] | air-login-fehlt", file=sys.stderr)
+    if not argv or argv[0] not in ("run", "queue-export", "queue-report", "verify", "tick", "totmann", "sperren", "air-login-fehlt", "air-chrome-fehlt", "quittieren"):
+        print("Aufruf: run [--dry-run] [--since ISO] | queue-export | queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run] | air-login-fehlt | air-chrome-fehlt | quittieren --partei <Name> | quittieren --video <id>", file=sys.stderr)
         return 2
     command = argv[0]
-    need = ["STATE_DIR"] if command in ("queue-export", "queue-report", "totmann", "air-login-fehlt") else REQUIRED_RUN
+    need = ["STATE_DIR"] if command in ("queue-export", "queue-report", "totmann", "air-login-fehlt", "air-chrome-fehlt", "quittieren") else REQUIRED_RUN
     if command == "verify":
         need = ["STATE_DIR", "PITCHLANE_API_KEY", "INSTANTLY_API_KEY", "AGENCY_PY_CMD"]
     if command == "sperren":
-        need = ["INSTANTLY_API_KEY"]
+        need = ["INSTANTLY_API_KEY", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD"]
+        if env.get("CRM_BLOCK_STATUS_ID"):
+            need += ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID"]
     cfg, missing = load_config(env, need)
     if missing:
         print(f"abmahner-waechter: {missing} fehlt", file=sys.stderr)
@@ -1967,6 +2102,14 @@ def main(argv=None, env=None):
         return totmann(cfg, clients)
     if command == "air-login-fehlt":
         return air_login_fehlt(cfg, clients)
+    if command == "air-chrome-fehlt":
+        return air_chrome_fehlt(cfg, clients)
+    if command == "quittieren":
+        partei, video, flag_err = _parse_quittieren_flags(argv)
+        if flag_err:
+            print(f"abmahner-waechter: {flag_err}", file=sys.stderr)
+            return 2
+        return quittieren(cfg, partei, video)
     if command == "queue-export":
         return queue_export(cfg, clients)
     if command == "queue-report":

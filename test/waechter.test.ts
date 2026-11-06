@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import Database from 'better-sqlite3';
 import { spawn } from 'node:child_process';
 import { chmod, readFile, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -12,6 +13,8 @@ const stalled = (n: number, m: number) => `ac-video steht: ${n} Videos warten, s
 const unreachable = 'ac-video antwortet nicht. Videos können gerade nicht erstellt werden. Bitte den Server prüfen.';
 const deferred = (n: number) => `ac-video: ${n} Videos warten seit über 24 Stunden auf einen freien Rechner. Bitte den Freigabe-Timer auf dem Air prüfen.`;
 const recovered = 'ac-video läuft wieder.';
+const viewerOutbox = (n: number) => `ac-video: ${n} Zuschauer-Signal(e) nicht zugestellt (Bridge lehnte ab oder war nicht erreichbar). Bitte Outbox/View-Bridge prüfen, damit kein Zuschauer verloren geht.`;
+const viewerBridge = (n: number, status: string) => `View-Bridge: ${n} Zuschauer-Ereignis(se) nicht an n8n/Close weitergeleitet (${status}). Bitte Warteschlange prüfen und nachliefern.`;
 
 function ops(queued: number, rendering: number, claimAgoMin: number | null, completeAgoMin: number | null) {
   const stamp = (ago: number | null) => ago === null ? null : new Date(Date.now() - ago * 60_000).toISOString();
@@ -21,6 +24,21 @@ function opsDeferred(queued: number, rendering: number, claimAgoMin: number | nu
   const base = ops(queued, rendering, claimAgoMin, completeAgoMin);
   const stamp = deferredAgoMin === null ? null : new Date(Date.now() - deferredAgoMin * 60_000).toISOString();
   return { ...base, queue: { ...base.queue, deferred: deferredCount, oldestDeferredAt: stamp } };
+}
+function opsOutbox(queued: number, rendering: number, claimAgoMin: number | null, completeAgoMin: number | null, rejected: number, dead: number) {
+  return { ...ops(queued, rendering, claimAgoMin, completeAgoMin), outbox: { pending: 0, rejected, dead, oldestPendingAt: null } };
+}
+function seedBridge(file: string, statuses: string[]) {
+  const db = new Database(file);
+  db.exec('CREATE TABLE bridge_queue(event_key TEXT, video_id TEXT, payload_json TEXT, status TEXT, attempts INTEGER, next_attempt_at INTEGER, created_at INTEGER, updated_at INTEGER)');
+  const insert = db.prepare('INSERT INTO bridge_queue VALUES(?,?,?,?,?,?,?,?)');
+  statuses.forEach((status, i) => insert.run(`k${i}`, `v${i}`, '{}', status, 0, 0, 0, 0));
+  db.close();
+}
+function addBridge(file: string, status: string) {
+  const db = new Database(file);
+  db.prepare('INSERT INTO bridge_queue VALUES(?,?,?,?,?,?,?,?)').run(`k${Date.now()}`, 'v', '{}', status, 0, 0, 0, 0);
+  db.close();
 }
 
 async function setup(t: any) {
@@ -193,4 +211,82 @@ test('AC_VIDEO_WAECHTER_MINUTEN überschreibt die Schwelle', async t => {
   assert.deepEqual(await app.alerts(), []);
   assert.equal((await app.run({ AC_VIDEO_WAECHTER_MINUTEN: '10' })).code, 0);
   assert.deepEqual(await app.alerts(), [stalled(1, 20)]);
+});
+
+test('erster Lauf speichert Zuschauer-Stände ohne Meldung', async t => {
+  const app = await setup(t);
+  const queueDb = path.join(path.dirname(app.statePath), 'bridge.sqlite3');
+  seedBridge(queueDb, ['dead', 'halted', 'pending']);
+  app.serve(opsOutbox(0, 0, 60, 60, 2, 1));
+  assert.equal((await app.run({ AC_VIDEO_VIEWER_QUEUE_DB: queueDb })).code, 0);
+  assert.deepEqual(await app.alerts(), []);
+  const state = JSON.parse(await readFile(app.statePath, 'utf8'));
+  assert.equal(state.outboxLost, 3);
+  assert.equal(state.bridgeDead, 1);
+  assert.equal(state.bridgeHalted, 1);
+});
+
+test('Anstieg der Outbox meldet einmal, gleicher Stand nicht erneut', async t => {
+  const app = await setup(t);
+  app.serve(opsOutbox(0, 0, 60, 60, 2, 1));
+  assert.equal((await app.run()).code, 0);
+  assert.deepEqual(await app.alerts(), []);
+  app.serve(opsOutbox(0, 0, 60, 60, 3, 2));
+  assert.equal((await app.run()).code, 0);
+  assert.deepEqual(await app.alerts(), [viewerOutbox(2)]);
+  assert.equal((await app.run()).code, 0);
+  assert.deepEqual(await app.alerts(), [viewerOutbox(2)]);
+});
+
+test('sinkende Outbox-Summe wird still übernommen', async t => {
+  const app = await setup(t);
+  await writeFile(app.statePath, JSON.stringify({ active: null, alertedAt: null, failures: 0, outboxLost: 5 }));
+  app.serve(opsOutbox(0, 0, 60, 60, 1, 1));
+  assert.equal((await app.run()).code, 0);
+  assert.deepEqual(await app.alerts(), []);
+  assert.equal(JSON.parse(await readFile(app.statePath, 'utf8')).outboxLost, 2);
+});
+
+test('unerreichbarer Server lässt den Outbox-Stand unverändert', async t => {
+  const app = await setup(t);
+  await writeFile(app.statePath, JSON.stringify({ active: null, alertedAt: null, failures: 1, outboxLost: 3 }));
+  const reservation = createServer(() => {});
+  await new Promise<void>(resolve => reservation.listen(0, '127.0.0.1', resolve));
+  const port = (reservation.address() as { port: number }).port;
+  await new Promise<void>((resolve, reject) => reservation.close(error => error ? reject(error) : resolve()));
+  assert.equal((await app.run({ AC_VIDEO_URL: `http://127.0.0.1:${port}` })).code, 0);
+  assert.deepEqual(await app.alerts(), [unreachable]);
+  const state = JSON.parse(await readFile(app.statePath, 'utf8'));
+  assert.equal(state.outboxLost, 3);
+  assert.equal(state.failures, 2);
+});
+
+test('Bridge-Anstieg meldet mit Status nach stillem Erstlauf', async t => {
+  const app = await setup(t);
+  const queueDb = path.join(path.dirname(app.statePath), 'bridge.sqlite3');
+  seedBridge(queueDb, ['dead']);
+  app.serve(ops(0, 0, 60, 60));
+  assert.equal((await app.run({ AC_VIDEO_VIEWER_QUEUE_DB: queueDb })).code, 0);
+  assert.deepEqual(await app.alerts(), []);
+  addBridge(queueDb, 'dead');
+  assert.equal((await app.run({ AC_VIDEO_VIEWER_QUEUE_DB: queueDb })).code, 0);
+  assert.deepEqual(await app.alerts(), [viewerBridge(1, 'dead')]);
+  addBridge(queueDb, 'halted');
+  assert.equal((await app.run({ AC_VIDEO_VIEWER_QUEUE_DB: queueDb })).code, 0);
+  assert.deepEqual(await app.alerts(), [viewerBridge(1, 'dead'), viewerBridge(1, 'halted')]);
+});
+
+test('fehlende Bridge-DB wird still übersprungen', async t => {
+  const app = await setup(t);
+  app.serve(ops(0, 0, 60, 60));
+  assert.equal((await app.run({ AC_VIDEO_VIEWER_QUEUE_DB: path.join(path.dirname(app.statePath), 'fehlt.sqlite3') })).code, 0);
+  assert.deepEqual(await app.alerts(), []);
+});
+
+test('Stillstand und Zuschauer-Signal im selben Lauf', async t => {
+  const app = await setup(t);
+  await writeFile(app.statePath, JSON.stringify({ active: null, alertedAt: null, failures: 0, outboxLost: 3 }));
+  app.serve(opsOutbox(2, 1, 20, 25, 3, 1));
+  assert.equal((await app.run()).code, 0);
+  assert.deepEqual(await app.alerts(), [stalled(3, 20), viewerOutbox(1)]);
 });

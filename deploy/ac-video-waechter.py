@@ -7,6 +7,7 @@ Nur Standardbibliothek. Der API-Schluessel wird nie ausgegeben oder geloggt.
 """
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -20,6 +21,12 @@ MSG_UNREACHABLE = ("ac-video antwortet nicht. Videos können gerade nicht erstel
 MSG_DEFERRED = ("ac-video: {n} Videos warten seit über 24 Stunden auf einen freien Rechner. "
                 "Bitte den Freigabe-Timer auf dem Air prüfen.")
 MSG_RECOVERED = "ac-video läuft wieder."
+MSG_VIEWER_OUTBOX = ("ac-video: {n} Zuschauer-Signal(e) nicht zugestellt "
+                     "(Bridge lehnte ab oder war nicht erreichbar). "
+                     "Bitte Outbox/View-Bridge prüfen, damit kein Zuschauer verloren geht.")
+MSG_VIEWER_BRIDGE = ("View-Bridge: {n} Zuschauer-Ereignis(se) nicht an n8n/Close weitergeleitet ({status}). "
+                     "Bitte Warteschlange prüfen und nachliefern.")
+DEFAULT_VIEWER_QUEUE_DB = "/var/lib/agency-anreicherung/private/okt30k/viewer-crm-state/october_bridge_state.sqlite3"
 REPEAT_SECONDS = 60 * 60
 DEFERRED_ALARM_SECONDS = 24 * 60 * 60
 
@@ -62,6 +69,22 @@ def _deferred_overdue(response, now):
     return int(count), now - oldest >= DEFERRED_ALARM_SECONDS
 
 
+def _counter(value):
+    """Ganzzahliger Zähler oder None ohne Beleg."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _outbox_lost(response):
+    """rejected+dead aus der Ops-Antwort oder None ohne Beleg."""
+    try:
+        lost = response["outbox"]["rejected"] + response["outbox"]["dead"]
+    except (TypeError, KeyError):
+        return None
+    if isinstance(lost, bool) or not isinstance(lost, (int, float)):
+        return None
+    return int(lost)
+
+
 def decide(response, now, state, threshold_minutes):
     """Reine Entscheidung aus Antwort, Zeit und gespeichertem Zustand.
 
@@ -98,6 +121,41 @@ def decide(response, now, state, threshold_minutes):
     return None, {"active": None, "alertedAt": None, "failures": 0}
 
 
+def decide_viewer(outbox_lost, bridge, state):
+    """Reine Entscheidung über verlorene Zuschauer-Signale.
+
+    outbox_lost ist None ohne Beleg (Server unerreichbar), bridge ist None ohne
+    lesbare Bridge-DB. Liefert (Meldungen, neuer Zuschauer-Zustand mit eigenen
+    Schlüsseln); Erstlauf und sinkende Stände melden nie.
+    """
+    if not isinstance(state, dict):
+        state = {}
+    outbox_lost = _counter(outbox_lost)
+    messages, viewer = [], {}
+    prev = _counter(state.get("outboxLost"))
+    if outbox_lost is None:
+        if prev is not None:
+            viewer["outboxLost"] = prev
+    else:
+        viewer["outboxLost"] = outbox_lost
+        if prev is not None and outbox_lost > prev:
+            messages.append(MSG_VIEWER_OUTBOX.format(n=outbox_lost - prev))
+    dead = _counter(bridge.get("dead")) if isinstance(bridge, dict) else None
+    halted = _counter(bridge.get("halted")) if isinstance(bridge, dict) else None
+    if dead is None or halted is None:
+        for key in ("bridgeDead", "bridgeHalted"):
+            old = _counter(state.get(key))
+            if old is not None:
+                viewer[key] = old
+        return messages, viewer
+    old_dead, old_halted = _counter(state.get("bridgeDead")), _counter(state.get("bridgeHalted"))
+    viewer["bridgeDead"], viewer["bridgeHalted"] = dead, halted
+    if old_dead is not None and old_halted is not None and dead + halted > old_dead + old_halted:
+        risen = ", ".join(name for name, now, old in (("dead", dead, old_dead), ("halted", halted, old_halted)) if now > old)
+        messages.append(MSG_VIEWER_BRIDGE.format(n=dead + halted - old_dead - old_halted, status=risen))
+    return messages, viewer
+
+
 def read_api_key(env_file):
     """Erster Wert von API_KEYS aus der Env-Datei; wirft ohne den Schlüssel zu nennen."""
     with open(env_file, "r", encoding="utf-8") as handle:
@@ -123,6 +181,25 @@ def fetch_ops(base_url, api_key):
             return json.load(http_response)
     except Exception:
         return None
+
+
+def read_bridge_counts(path):
+    """{'dead': n, 'halted': n} aus der Bridge-Warteschlange oder None ohne lesbare DB."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            rows = connection.execute("SELECT status, COUNT(*) FROM bridge_queue WHERE status IN ('dead','halted') GROUP BY status").fetchall()
+        finally:
+            connection.close()
+    except Exception:
+        return None
+    counts = {"dead": 0, "halted": 0}
+    for status, count in rows:
+        if status in counts:
+            counts[status] = count
+    return counts
 
 
 def load_state(path):
@@ -167,18 +244,25 @@ def main():
     base_url = os.environ.get("AC_VIDEO_URL", "https://videos.agentur-consulting.de")
     state_path = os.environ.get("AC_VIDEO_WAECHTER_STATE", "/var/lib/ac-video-waechter/state.json")
     alert_bin = os.environ.get("OPS_ALERT_BIN", "/usr/local/sbin/ops-alert")
+    queue_db = os.environ.get("AC_VIDEO_VIEWER_QUEUE_DB", DEFAULT_VIEWER_QUEUE_DB)
     try:
         api_key = read_api_key(env_file)
     except (OSError, ValueError) as error:
         print(f"ac-video-waechter: {error}", file=sys.stderr)
         return 1
-    message, new_state = decide(fetch_ops(base_url, api_key), int(time.time()), load_state(state_path), threshold)
-    if message is not None:
+    state = load_state(state_path)
+    response = fetch_ops(base_url, api_key)
+    message, new_state = decide(response, int(time.time()), state, threshold)
+    viewer_messages, viewer_state = decide_viewer(_outbox_lost(response), read_bridge_counts(queue_db), state)
+    messages = ([message] if message is not None else []) + viewer_messages
+    if messages:
         try:
-            send_alert(alert_bin, message)
+            for text in messages:
+                send_alert(alert_bin, text)
         except RuntimeError as error:
             print(f"ac-video-waechter: {error}", file=sys.stderr)
             return 1
+    new_state.update(viewer_state)
     try:
         save_state(state_path, new_state)
     except OSError as error:

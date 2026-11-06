@@ -47,8 +47,10 @@ class FakeClients:
         self.psql = []
         self.head_default = 404
 
-    def crm_activities(self, skip, limit=100):
-        return self.activities[skip:skip + limit]
+    def crm_activities(self, skip, limit=100, since=None):
+        del since
+        page = self.activities[skip:skip + limit]
+        return page, skip + limit < len(self.activities)
 
     def crm_lead_search(self, query):
         return self.leads.get(query, [])
@@ -1286,6 +1288,161 @@ class A1bTick(Base):
         code = w.tick(self.cfg, self.clients)
         self.assertNotEqual(code, 0)
         self.assertGreaterEqual(len(self.clients.alerts), 2)
+
+
+class A1dContentType(Base):
+    def _server(self):
+        import http.server
+        import threading
+        seen = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _reply(handler):
+                length = int(handler.headers.get("Content-Length") or 0)
+                if length:
+                    handler.rfile.read(length)
+                seen["content-type"] = handler.headers.get("Content-Type")
+                body = b"{}"
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
+
+            do_POST = _reply
+            do_GET = _reply
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}/x", seen
+
+    def test_post_mit_body_sendet_json_content_type(self):
+        url, seen = self._server()
+        status, _ = w._http_json("POST", url, {"X-Test": "1"}, {"k": 1})
+        self.assertEqual(status, 200)
+        self.assertEqual(seen["content-type"], "application/json")
+
+    def test_eigener_content_type_bleibt(self):
+        url, seen = self._server()
+        w._http_json("POST", url, {"Content-Type": "text/plain"}, {"k": 1})
+        self.assertEqual(seen["content-type"], "text/plain")
+
+    def test_get_ohne_body_ohne_content_type(self):
+        url, seen = self._server()
+        w._http_json("GET", url, {"X-Test": "1"})
+        self.assertIsNone(seen["content-type"])
+
+
+class A1dCrmPaging(Base):
+    def test_blaettert_nach_has_more_nicht_nach_seitenlaenge(self):
+        self.set_cursor("2026-01-01T00:00:00+00:00")
+        self.make_ac_db([])
+        a1 = act("pg-1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")
+        a2 = act("pg-2", "2026-11-02T11:00:00+01:00", "Abmahnung", "Text")
+        self.clients.gemini = {
+            "pg-1": gemini_fall("abmahnung", person("abmahner", firma="Firma A GmbH",
+                                                   mails=["x@firma-a.example"])),
+            "pg-2": gemini_fall("abmahnung", person("abmahner", firma="Firma B GmbH",
+                                                   mails=["y@firma-b.example"])),
+        }
+        calls = []
+        pages = [([a1], True), ([a2], False)]
+
+        def fake(skip, limit=100, since=None):
+            calls.append((skip, since))
+            return pages[len(calls) - 1]
+
+        self.clients.crm_activities = fake
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        findings = {f["id"]: f for f in self.dryrun_report()["activities"]}
+        self.assertEqual(set(findings), {"pg-1", "pg-2"})
+        self.assertEqual([c[0] for c in calls], [0, 1])
+        self.assertEqual({c[1] for c in calls}, {"2026-01-01T00:00:00+00:00"})
+
+    def test_untergrenze_landert_in_url(self):
+        import urllib.parse
+        seen = {}
+
+        def fake_http(method, url, headers=None, body=None, timeout=30):
+            seen["method"] = method
+            seen["url"] = url
+            return 200, {"data": [{"id": "a9"}], "has_more": True}
+
+        with patch("abmahner_waechter._http_json", fake_http):
+            items, has_more = w.Clients(self.cfg).crm_activities(
+                200, since="2026-03-04T05:06:07+00:00")
+        self.assertEqual(items, [{"id": "a9"}])
+        self.assertTrue(has_more)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(seen["url"]).query)
+        self.assertEqual(seen["method"], "GET")
+        self.assertEqual(query["lead_id"], ["lead_fixture"])
+        self.assertEqual(query["date_created__gt"], ["2026-03-04T05:06:07+00:00"])
+        self.assertEqual(query["_limit"], ["100"])
+        self.assertEqual(query["_skip"], ["200"])
+
+
+class A1dDryRunFehler(Base):
+    SECRETS = Geheimnisse.SECRETS
+
+    def _stderr(self, fn):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = fn()
+        return code, buf.getvalue()
+
+    def test_crm_fehler_im_dry_run_schreibt_stderr_ohne_alarm(self):
+        self.set_cursor()
+
+        def boom(skip, limit=100, since=None):
+            raise RuntimeError("CRM-Aktivitäten: HTTP 500")
+
+        self.clients.crm_activities = boom
+        code, err = self._stderr(lambda: w.run(self.cfg, self.clients, dry_run=True))
+        self.assertEqual(code, 1)
+        self.assertIn("Abmahner-Wächter: crm: CRM-Aktivitäten: HTTP 500", err)
+        self.assertEqual(self.clients.alerts, [])
+        for secret in self.SECRETS:
+            self.assertNotIn(secret, err)
+
+    def test_aktivitaets_fehler_im_dry_run_nennt_schritt_ohne_werte(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("act-9z87", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"act-9z87": {"faelle": "kaputt"}}
+        code, err = self._stderr(lambda: w.run(self.cfg, self.clients, dry_run=True))
+        self.assertEqual(code, 1)
+        self.assertIn("Abmahner-Wächter: gemini: Gemini-Antwort ungültig", err)
+        self.assertNotIn("act-9z87", err)
+        self.assertEqual(self.clients.alerts, [])
+        for secret in self.SECRETS:
+            self.assertNotIn(secret, err)
+
+    def test_echtbetrieb_schreibt_stderr_und_alarmiert_gedrosselt(self):
+        self.set_cursor()
+
+        def boom(skip, limit=100, since=None):
+            raise RuntimeError("CRM-Aktivitäten: HTTP 500")
+
+        self.clients.crm_activities = boom
+        code, err = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertEqual(code, 1)
+        self.assertIn("Abmahner-Wächter: crm:", err)
+        self.assertEqual(len(self.clients.alerts), 1)
+        code, err = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertEqual(code, 1)
+        self.assertIn("Abmahner-Wächter: crm:", err)
+        self.assertEqual(len(self.clients.alerts), 1)
 
 
 if __name__ == "__main__":

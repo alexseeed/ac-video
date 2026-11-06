@@ -83,3 +83,21 @@
   `--dry-run` nachtragen. Ungeprüft: echtes Postgres-Verhalten des
   Upserts (nur Fake-`psycopg`); Restrisiko: wiederholte Sperre
   überschreibt `raw.abmahnung` (nur der jüngste Beleg bleibt).
+
+## Nachtrag A1d: Befunde aus dem ersten Live-Trockenlauf (06.11.)
+
+- `_http_json` setzt bei `body` jetzt `Content-Type: application/json`
+  (außer der Aufrufer gibt einen eigenen an) — fixt Gemini-HTTP-400;
+  betrifft alle POSTs (Gemini, Instantly).
+- `crm_activities(skip, limit, since)` filtert serverseitig per
+  `date_created__gt=<Cursor bzw. --since>` und liefert
+  `(Aktivitäten, has_more)`; `run` blättert nach `has_more` statt nach
+  Seitenlänge (1000er-Deckel umgangen, clientseitiger Zeitfilter bleibt).
+- `run` schreibt bei Fehlern in jedem Modus
+  `Abmahner-Wächter: <Schritt>: <Fehler>` auf stderr (ohne Werte und
+  Schlüssel); Echtbetrieb alarmiert weiter gedrosselt wie bisher.
+- Tests: 8 neu (erst rot, dann grün):
+  `python3 -m unittest discover -s ops/abmahner/test` 67/67,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
+- Controller: nichts zu tun außer neu deployen; nächster
+  `--dry-run` zeigt Fehlerursachen direkt auf stderr.

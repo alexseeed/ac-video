@@ -124,7 +124,10 @@ def set_cursor(con, value):
 
 def _http_json(method, url, headers=None, body=None, timeout=30):
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    merged = dict(headers or {})
+    if data is not None and not any(k.lower() == "content-type" for k in merged):
+        merged["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=merged)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
@@ -142,14 +145,17 @@ class Clients:
     def __init__(self, cfg):
         self.cfg = cfg
 
-    def crm_activities(self, skip, limit=100):
+    def crm_activities(self, skip, limit=100, since=None):
         base = self.cfg["CRM_API_BASE"].rstrip("/")
-        url = f"{base}/activity/?lead_id={urllib.parse.quote(self.cfg['KANZLEI_LEAD_ID'])}&_limit={limit}&_skip={skip}"
+        url = f"{base}/activity/?lead_id={urllib.parse.quote(self.cfg['KANZLEI_LEAD_ID'])}"
+        if since is not None:
+            url += f"&date_created__gt={urllib.parse.quote(since)}"
+        url += f"&_limit={limit}&_skip={skip}"
         token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
         status, data = _http_json("GET", url, {"Authorization": f"Basic {token}"})
         if status != 200 or not isinstance(data, dict):
             raise RuntimeError(f"CRM-Aktivitäten: HTTP {status}")
-        return data.get("data", [])
+        return data.get("data") or [], bool(data.get("has_more"))
 
     def crm_lead_search(self, query):
         base = self.cfg["CRM_API_BASE"].rstrip("/")
@@ -923,16 +929,15 @@ def run(cfg, clients, dry_run=False, since=None):
         skip = 0
         while True:
             try:
-                page = clients.crm_activities(skip)
+                page, has_more = clients.crm_activities(skip, since=bound)
             except Exception as err:
+                print(f"Abmahner-Wächter: crm: {err}", file=sys.stderr)
                 if not dry_run:
                     _throttled_alert(con, clients, "crm",
                                      f"Abmahner-Wächter: Fehler bei CRM-Aktivitäten: {err}")
                 return 1
-            if not page:
-                break
-            activities.extend(page)
-            if len(page) < 100:
+            activities.extend(page or [])
+            if not has_more or not page:
                 break
             skip += len(page)
         floor = datetime.min.replace(tzinfo=timezone.utc)
@@ -948,6 +953,7 @@ def run(cfg, clients, dry_run=False, since=None):
             try:
                 process_activity(cfg, clients, con, activity, dry_run, findings, ctx)
             except Exception as err:
+                print(f"Abmahner-Wächter: {_error_step(err)}: {err}", file=sys.stderr)
                 if not dry_run:
                     _throttled_alert(con, clients, _error_step(err),
                                      f"Abmahner-Wächter: Fehler bei Aktivität {activity.get('id')} ({activity.get('date_created')}): {err}")

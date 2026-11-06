@@ -50,6 +50,10 @@ class FakeClients:
         self.crm_blocked = []  # (lead_id, status_id)
         self.crm_fail = None
         self.pl_fail = None
+        self.crm_store = {}  # lead_id -> lead-dict für GET-Read-back
+        self.crm_gets = []
+        self.crm_sets = []  # (lead_id, status_id, legal_field, legal_value)
+        self.crm_notes = []  # (lead_id, text)
 
     def crm_activities(self, skip, limit=100, since=None):
         del since
@@ -59,10 +63,20 @@ class FakeClients:
     def crm_lead_search(self, query):
         return self.leads.get(query, [])
 
-    def crm_lead_set_status(self, lead_id, status_id):
+    def crm_lead_set_status(self, lead_id, status_id, legal_field=None, legal_value=None):
         if self.crm_fail:
             raise w.StepError("crm_sperre", self.crm_fail)
         self.crm_blocked.append((lead_id, status_id))
+        self.crm_sets.append((lead_id, status_id, legal_field, legal_value))
+
+    def crm_lead_get(self, lead_id):
+        self.crm_gets.append(lead_id)
+        if lead_id not in self.crm_store:
+            raise w.StepError("crm_sperre", "Lead fehlt")
+        return json.loads(json.dumps(self.crm_store[lead_id]))
+
+    def crm_lead_add_note(self, lead_id, text):
+        self.crm_notes.append((lead_id, text))
 
     def gemini_classify(self, text):
         for act_id, answer in self.gemini.items():
@@ -2019,10 +2033,14 @@ class A1hCrmSperre(Base):
         self._mail_case()
         self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
         self.clients.leads = {
-            'email:"x@firma-a.example"': [{"id": "lead_1"}],
-            "firma-a.example": [{"id": "lead_2"}, {"id": "lead_fixture"},
-                                {"id": "lead_1"}, {"noid": True}],
+            'email:"x@firma-a.example"': [{"id": "lead_1", "emails": ["x@firma-a.example"]}],
+            "firma-a.example": [{"id": "lead_2", "url": "https://firma-a.example"},
+                                {"id": "lead_fixture", "emails": ["x@firma-a.example"]},
+                                {"id": "lead_1", "emails": ["x@firma-a.example"]},
+                                {"noid": True}],
         }
+        for lid in ("lead_1", "lead_2"):
+            self.clients.crm_store[lid] = {"id": lid, "status_id": self.SID}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(self.clients.crm_blocked, [("lead_1", self.SID), ("lead_2", self.SID)])
 
@@ -2031,7 +2049,8 @@ class A1hCrmSperre(Base):
         from contextlib import redirect_stderr
         self._mail_case()
         self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
-        self.clients.leads = {'email:"x@firma-a.example"': [{"id": "lead_1"}]}
+        self.clients.leads = {'email:"x@firma-a.example"': [
+            {"id": "lead_1", "emails": ["x@firma-a.example"]}]}
         self.clients.crm_fail = "CRM down"
         with redirect_stderr(io.StringIO()):
             code = w.run(self.cfg, self.clients)
@@ -2412,6 +2431,143 @@ class A1jCursorUeberlappung(Base):
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         cursor_dt = datetime.fromisoformat(self.cursor())
         self.assertLessEqual(cursor_dt, datetime.now(timezone.utc) + timedelta(seconds=5))
+
+
+class A1jCrmExakt(Base):
+    SID = "status_gesperrt_fixture"
+
+    def _mail_case(self, act_id="a1", mail="x@firma-a.example", firma="Firma A GmbH"):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
+        self.clients.activities = [
+            act(act_id, "2026-11-02T10:00:00+01:00", f"Abmahnung: {firma}", f"{firma} mahnt ab")]
+        self.clients.gemini = {act_id: gemini_fall(
+            "abmahnung", person("abmahner", firma=firma, mails=[mail]))}
+
+    def test_nur_exakte_treffer_volltext_zaehlt_nicht(self):
+        self._mail_case()
+        self.clients.leads = {
+            'email:"x@firma-a.example"': [
+                {"id": "lead_mail", "emails": ["x@firma-a.example"]}],
+            'email:"@firma-a.example"': [
+                {"id": "lead_domain", "emails": ["info@firma-a.example"]}],
+            "firma-a.example": [
+                {"id": "lead_url", "url": "https://www.firma-a.example/landing"},
+                {"id": "lead_fremd", "emails": ["a@fremd.example"],
+                 "url": "https://fremd.example"},
+                {"id": "lead_fixture", "emails": ["x@firma-a.example"]},
+                {"id": "lead_mail", "emails": ["x@firma-a.example"]},
+                {"noid": True}],
+        }
+        for lid in ("lead_mail", "lead_domain", "lead_url"):
+            self.clients.crm_store[lid] = {"id": lid, "status_id": self.SID}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.crm_blocked,
+                         [("lead_mail", self.SID), ("lead_domain", self.SID), ("lead_url", self.SID)])
+        self.assertEqual(sorted(lid for lid, _ in self.clients.crm_notes),
+                         ["lead_domain", "lead_mail", "lead_url"])
+
+    def test_legal_feld_notiz_readback(self):
+        self._mail_case()
+        self.cfg["CRM_LEGAL_FIELD"] = "custom.cf_legal_block_reason"
+        self.clients.leads = {'email:"x@firma-a.example"': [
+            {"id": "lead_1", "emails": ["X@Firma-A.example"]}]}
+        self.clients.crm_store["lead_1"] = {
+            "id": "lead_1", "status_id": self.SID,
+            "custom": {"cf_legal_block_reason": "Abmahnung 02.11.2026 (abmahner-waechter)"}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.crm_sets,
+                         [("lead_1", self.SID, "custom.cf_legal_block_reason",
+                           "Abmahnung 02.11.2026 (abmahner-waechter)")])
+        self.assertEqual(self.clients.crm_gets, ["lead_1"])
+        self.assertEqual(self.clients.crm_notes,
+                         [("lead_1", "⚖️ ANWALTSFALL – DAUERHAFT AUF BLACKLIST "
+                                     "(Abmahnung 02.11.2026, automatisch)")])
+
+    def test_notiz_nur_wenn_noch_keine_da(self):
+        self._mail_case()
+        self.clients.leads = {'email:"x@firma-a.example"': [
+            {"id": "lead_1", "emails": ["x@firma-a.example"]},
+            {"id": "lead_2", "emails": ["x@firma-a.example"]}]}
+        self.clients.crm_store["lead_1"] = {"id": "lead_1", "status_id": self.SID, "notes": []}
+        self.clients.crm_store["lead_2"] = {"id": "lead_2", "status_id": self.SID, "notes": [
+            "⚖️ ANWALTSFALL – DAUERHAFT AUF BLACKLIST (Abmahnung 01.01.2026, automatisch)"]}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual([lid for lid, _ in self.clients.crm_notes], ["lead_1"])
+
+    def test_readback_abweichung_ist_fehler_mit_pending(self):
+        import io
+        from contextlib import redirect_stderr
+        self._mail_case()
+        self.clients.leads = {'email:"x@firma-a.example"': [
+            {"id": "lead_1", "emails": ["x@firma-a.example"]}]}
+        self.clients.crm_store["lead_1"] = {"id": "lead_1", "status_id": "status_terminierung"}
+        with redirect_stderr(io.StringIO()):
+            code = w.run(self.cfg, self.clients)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
+        state = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = state.execute("SELECT COUNT(*) FROM pending_blocks").fetchone()[0]
+        finally:
+            state.close()
+        self.assertEqual(n, 1)
+
+    def test_http_vertraege_put_get_note(self):
+        import urllib.parse
+        gesehen = []
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen.append((method, url, body))
+            if method == "PUT":
+                return 200, {"id": "lead_1"}
+            if method == "GET":
+                return 200, {"id": "lead_1", "status_id": self.SID}
+            return 201, {"id": "note_1"}
+
+        with patch("abmahner_waechter._http_json", fake):
+            w.Clients(self.cfg).crm_lead_set_status(
+                "lead_1", self.SID, "custom.cf_legal_block_reason", "Abmahnung 02.11.2026 (x)")
+            lead = w.Clients(self.cfg).crm_lead_get("lead_1")
+            w.Clients(self.cfg).crm_lead_add_note("lead_1", "Notiztext")
+        self.assertEqual(lead["status_id"], self.SID)
+        put = gesehen[0]
+        self.assertEqual(put[0], "PUT")
+        self.assertTrue(put[1].endswith("/lead/lead_1/"))
+        self.assertEqual(put[2], {"status_id": self.SID,
+                                 "custom": {"cf_legal_block_reason": "Abmahnung 02.11.2026 (x)"}})
+        get = gesehen[1]
+        self.assertEqual(get[0], "GET")
+        self.assertTrue(get[1].endswith("/lead/lead_1/"))
+        note = gesehen[2]
+        self.assertEqual(note[0], "POST")
+        self.assertTrue(note[1].endswith("/activity/note/"))
+        self.assertEqual(note[2], {"lead_id": "lead_1", "body_text": "Notiztext"})
+
+        def kaputt(method, url, headers=None, body=None, timeout=30):
+            return 500, {}
+
+        with patch("abmahner_waechter._http_json", kaputt):
+            for fn in (lambda: w.Clients(self.cfg).crm_lead_get("lead_1"),
+                       lambda: w.Clients(self.cfg).crm_lead_add_note("lead_1", "t")):
+                with self.assertRaises(w.StepError) as ctx:
+                    fn()
+                self.assertEqual(ctx.exception.step, "crm_sperre")
+
+    def test_pflicht_env_run(self):
+        import io
+        from contextlib import redirect_stderr
+        env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.main(["run"], env=env), 1)
+        self.assertIn("CRM_BLOCK_STATUS_ID", buf.getvalue())
+        env["CRM_BLOCK_STATUS_ID"] = self.SID
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.main(["run"], env=env), 1)
+        self.assertIn("AGENCY_PY_CMD", buf.getvalue())
 
 
 if __name__ == "__main__":

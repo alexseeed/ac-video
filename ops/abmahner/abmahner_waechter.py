@@ -25,7 +25,8 @@ from datetime import datetime, timedelta, timezone
 
 REQUIRED_RUN = ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID", "GEMINI_API_KEY",
                 "INSTANTLY_API_KEY", "PITCHLANE_API_KEY", "MUX_TOKEN_ID",
-                "MUX_TOKEN_SECRET", "AC_VIDEO_DB", "AC_VIDEO_GIF_DIR"]
+                "MUX_TOKEN_SECRET", "AC_VIDEO_DB", "AC_VIDEO_GIF_DIR",
+                "CRM_BLOCK_STATUS_ID", "AGENCY_PY_CMD"]
 DEFAULTS = {"GEMINI_MODEL": "gemini-3.8-flash",
             "AC_VIDEO_PUBLIC_BASE": "https://videos.agentur-consulting.de",
             "STATE_DIR": "/var/lib/abmahner-waechter",
@@ -271,14 +272,38 @@ class Clients:
             raise StepError("crm", f"CRM-Leadsuche: HTTP {status}")
         return data.get("data", [])
 
-    def crm_lead_set_status(self, lead_id, status_id):
+    def crm_lead_set_status(self, lead_id, status_id, legal_field=None, legal_value=None):
         base = self.cfg["CRM_API_BASE"].rstrip("/")
         url = f"{base}/lead/{urllib.parse.quote(str(lead_id))}/"
         token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
-        status, _ = _http_step("crm_sperre", "PUT", url, {"Authorization": f"Basic {token}"},
-                               {"status_id": status_id})
+        body = {"status_id": status_id}
+        if legal_field and legal_value is not None:
+            ziel = body
+            teile = str(legal_field).split(".")
+            for teil in teile[:-1]:
+                ziel = ziel.setdefault(teil, {})
+            ziel[teile[-1]] = legal_value
+        status, _ = _http_step("crm_sperre", "PUT", url, {"Authorization": f"Basic {token}"}, body)
         if status != 200:
             raise StepError("crm_sperre", f"CRM-Statussperre: HTTP {status}")
+
+    def crm_lead_get(self, lead_id):
+        base = self.cfg["CRM_API_BASE"].rstrip("/")
+        url = f"{base}/lead/{urllib.parse.quote(str(lead_id))}/"
+        token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
+        status, data = _http_step("crm_sperre", "GET", url, {"Authorization": f"Basic {token}"})
+        if status != 200 or not isinstance(data, dict):
+            raise StepError("crm_sperre", f"CRM-Read-back: HTTP {status}")
+        return data
+
+    def crm_lead_add_note(self, lead_id, text):
+        base = self.cfg["CRM_API_BASE"].rstrip("/")
+        url = f"{base}/activity/note/"
+        token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
+        status, _ = _http_step("crm_sperre", "POST", url, {"Authorization": f"Basic {token}"},
+                               {"lead_id": lead_id, "body_text": text})
+        if status not in (200, 201):
+            raise StepError("crm_sperre", f"CRM-Notiz: HTTP {status}")
 
     def gemini_classify(self, text):
         person = {"type": "OBJECT", "properties": {
@@ -857,22 +882,115 @@ def _ac_delete(cfg, clients, hit):
         raise RuntimeError(f"ac-video-Link liefert HEAD {head} statt 404")
 
 
-def _crm_sperren(cfg, clients, record):
-    """CRM-Leads des Abmahners auf den Sperrstatus setzen; leer = aus."""
+def _crm_kontakt_mails(lead):
+    gefunden = []
+
+    def ziehen(obj):
+        if not isinstance(obj, dict):
+            return
+        for key in ("emails", "contact_emails", "email_addresses"):
+            wert = obj.get(key)
+            if isinstance(wert, str):
+                wert = [wert]
+            if isinstance(wert, list):
+                for eintrag in wert:
+                    if isinstance(eintrag, str) and eintrag.strip():
+                        gefunden.append(eintrag.strip().lower())
+        direkt = obj.get("email")
+        if isinstance(direkt, str) and direkt.strip():
+            gefunden.append(direkt.strip().lower())
+
+    ziehen(lead)
+    kontakte = lead.get("contacts")
+    if isinstance(kontakte, list):
+        for kontakt in kontakte:
+            ziehen(kontakt)
+    return gefunden
+
+
+def _crm_treffer_exakt(lead, mails, domains):
+    kontakt = _crm_kontakt_mails(lead)
+    if any(m in mails for m in kontakt):
+        return True
+    if any(m.rsplit("@", 1)[1] in domains for m in kontakt if "@" in m):
+        return True
+    for key in ("url", "website"):
+        host = _host_of(lead.get(key) or "")
+        if host and host in domains:
+            return True
+    return False
+
+
+def _abmahn_datum(beleg):
+    dt = _parse_time(beleg) or _now()
+    return dt.strftime("%d.%m.%Y")
+
+
+def _feld_wert(obj, pfad):
+    wert = obj
+    for teil in str(pfad).split("."):
+        if not isinstance(wert, dict):
+            return None
+        wert = wert.get(teil)
+    return wert
+
+
+def _anwaltsfall_notiz_da(lead):
+    notizen = lead.get("notes")
+    if not isinstance(notizen, list):
+        return False
+    for eintrag in notizen:
+        if isinstance(eintrag, dict):
+            text = " ".join(str(eintrag.get(k) or "") for k in ("body_text", "text", "body"))
+        else:
+            text = str(eintrag or "")
+        if "ANWALTSFALL" in text:
+            return True
+    return False
+
+
+def _crm_lead_sperren(cfg, clients, activity, lid, status_id):
+    datum = _abmahn_datum(activity.get("date_created"))
+    feld = (cfg.get("CRM_LEGAL_FIELD") or "").strip()
+    wert = f"Abmahnung {datum} (abmahner-waechter)" if feld else None
+    clients.crm_lead_set_status(lid, status_id, feld or None, wert)
+    voll = clients.crm_lead_get(lid)
+    if not isinstance(voll, dict) or str(voll.get("status_id") or "") != status_id:
+        raise StepError("crm_sperre", "CRM-Read-back: Status stimmt nicht")
+    if feld and _feld_wert(voll, feld) != wert:
+        raise StepError("crm_sperre", "CRM-Read-back: Rechtsfeld stimmt nicht")
+    if not _anwaltsfall_notiz_da(voll):
+        clients.crm_lead_add_note(
+            lid, f"⚖️ ANWALTSFALL – DAUERHAFT AUF BLACKLIST (Abmahnung {datum}, automatisch)")
+
+
+def _crm_sperren(cfg, clients, activity, record):
+    """CRM-Leads des Abmahners auf den Sperrstatus setzen; leer = aus.
+
+    Treffer nur bei exakter Mail, exakter Mail-Domain oder exaktem Host von
+    lead.url (Volltext liefert nur Kandidaten). Kanzlei-Lead wird nie angefasst.
+    """
     status_id = (cfg.get("CRM_BLOCK_STATUS_ID") or "").strip()
     if not status_id:
         return
     kanzlei = str(cfg.get("KANZLEI_LEAD_ID") or "")
+    mails = {m.lower() for m in record["mails"]}
+    domains = set(record["domains"])
+    abfragen = [f'email:"{m}"' for m in record["mails"]]
+    abfragen += [f'email:"@{d}"' for d in record["domains"]]
+    abfragen += list(record["domains"])
     gesehen = set()
-    for abfrage in [f'email:"{m}"' for m in record["mails"]] + list(record["domains"]):
+    for abfrage in abfragen:
         for lead in clients.crm_lead_search(abfrage) or []:
             if not isinstance(lead, dict):
                 continue  # kaputte Lead-Zeile: nur diese Sperre entfällt
             lid = str(lead.get("id") or "")
             if not lid or lid == kanzlei or lid in gesehen:
                 continue
+            if not _crm_treffer_exakt(lead, mails, domains):
+                continue
             gesehen.add(lid)
-            clients.crm_lead_set_status(lid, status_id)
+            _crm_lead_sperren(cfg, clients, activity, lid, status_id)
 
 
 def _sperren(cfg, clients, activity, record):
@@ -884,7 +1002,7 @@ def _sperren(cfg, clients, activity, record):
     for domain in record["domains"]:
         clients.instantly_block(domain)
         suppress("domain", domain, raw)
-    _crm_sperren(cfg, clients, record)
+    _crm_sperren(cfg, clients, activity, record)
 
 
 def _sperren_filter(entry):

@@ -132,6 +132,9 @@ def open_state(state_dir):
         beleg TEXT NOT NULL, activity_id TEXT NOT NULL, first_at TEXT NOT NULL,
         last_error TEXT, attempts INTEGER NOT NULL DEFAULT 0,
         UNIQUE(partei, activity_id))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS unklar_fragen(
+        party_key TEXT PRIMARY KEY, text TEXT NOT NULL,
+        first_at TEXT NOT NULL, last_at TEXT NOT NULL)""")
     con.commit()
     return con
 
@@ -1120,6 +1123,38 @@ def _drain_pending_video(cfg, clients, con, ctx):
         _pending_done(con, "pending_video_search", partei, activity_id)
 
 
+def _frage_faellig(con, key):
+    row = con.execute("SELECT last_at FROM unklar_fragen WHERE party_key=?", (key,)).fetchone()
+    if not row:
+        return True
+    last = _parse_time(row[0])
+    return last is None or _now() - last > timedelta(hours=24)
+
+
+def _frage_stellen(con, clients, keys, text):
+    stamp = _iso(_now())
+    for key in keys:
+        con.execute("INSERT INTO unklar_fragen(party_key,text,first_at,last_at) VALUES(?,?,?,?)"
+                    " ON CONFLICT(party_key) DO UPDATE SET text=excluded.text, last_at=excluded.last_at",
+                    (key, text, stamp, stamp))
+    con.commit()
+    clients.alert(text, handlung=True)
+
+
+def _drain_unklar_fragen(clients, con):
+    rows = con.execute("SELECT party_key, text, last_at FROM unklar_fragen ORDER BY last_at").fetchall()
+    seen = set()
+    for key, text, last_at in rows:
+        last = _parse_time(last_at)
+        if last is not None and _now() - last <= timedelta(hours=24):
+            continue
+        if text not in seen:
+            seen.add(text)
+            clients.alert(text, handlung=True)
+        con.execute("UPDATE unklar_fragen SET last_at=? WHERE party_key=?", (_iso(_now()), key))
+    con.commit()
+
+
 def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     """Eine Aktivität einordnen, belegen und handeln; liefert den Status."""
     ctx = {} if ctx is None else ctx
@@ -1135,62 +1170,68 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
         return "ignoriert"
     records = [prove_person(cfg, clients, p) for p in persons]
     proven = [r for r in records if r["mails"] or r["domains"]]
-    if len(records) == 1 and len(proven) == 1:
-        record = proven[0]
-        partei = _party(record)
+    offen = [r for r in records if not (r["mails"] or r["domains"])]
+    if proven:
         beleg = str(activity.get("date_created") or "")
         act_id = str(activity.get("id") or "")
         if not dry_run:
-            _pending_put(con, "pending_blocks", partei, record["mails"],
-                         record["domains"], beleg, act_id)
+            for record in proven:
+                partei = _party(record)
+                _pending_put(con, "pending_blocks", partei, record["mails"],
+                             record["domains"], beleg, act_id)
+                try:
+                    _sperren(cfg, clients, activity, record)
+                except Exception as err:
+                    _pending_fail(con, "pending_blocks", partei, act_id, err)
+                    raise
+                _pending_done(con, "pending_blocks", partei, act_id)
+        hits = []
+        for record in proven:
+            partei = _party(record)
             try:
-                _sperren(cfg, clients, activity, record)
+                ac_hits, pl_hits = _video_suchen(cfg, clients, record)
             except Exception as err:
-                _pending_fail(con, "pending_blocks", partei, act_id, err)
-                raise
-            _pending_done(con, "pending_blocks", partei, act_id)
-        try:
-            ac_hits, pl_hits = _video_suchen(cfg, clients, record)
-        except Exception as err:
-            if dry_run:
-                raise
-            _pending_put(con, "pending_video_search", partei, record["mails"],
-                         record["domains"], beleg, act_id)
-            _pending_fail(con, "pending_video_search", partei, act_id, err)
-            print(f"Abmahner-Wächter: {_error_step(err)}: Video-Suche {partei} ausstehend: {err}",
-                  file=sys.stderr)
-            _throttled_alert(con, clients, _error_step(err),
-                             f"Abmahner-Wächter: Video-Suche {partei} ausstehend: {err}")
-            findings.append({**base, "status": "eindeutig", "partei": partei,
-                             "mails": record["mails"], "domains": record["domains"], "hits": []})
+                if dry_run:
+                    raise
+                _pending_put(con, "pending_video_search", partei, record["mails"],
+                             record["domains"], beleg, act_id)
+                _pending_fail(con, "pending_video_search", partei, act_id, err)
+                print(f"Abmahner-Wächter: {_error_step(err)}: Video-Suche {partei} ausstehend: {err}",
+                      file=sys.stderr)
+                _throttled_alert(con, clients, _error_step(err),
+                                 f"Abmahner-Wächter: Video-Suche {partei} ausstehend: {err}")
+                continue
+            hits += ac_hits + pl_hits
+            if not dry_run:
+                try:
+                    _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits)
+                except Exception as err:
+                    _pending_put(con, "pending_video_search", partei, record["mails"],
+                                 record["domains"], beleg, act_id)
+                    _pending_fail(con, "pending_video_search", partei, act_id, err)
+                    raise
+        parteien = [_party(r) for r in proven]
+        findings.append({**base, "status": "eindeutig",
+                         "partei": parteien[0] if len(parteien) == 1 else ", ".join(parteien),
+                         "parteien": parteien,
+                         "mails": sorted({m for r in proven for m in r["mails"]}),
+                         "domains": sorted({d for r in proven for d in r["domains"]}),
+                         "hits": [{k: h[k] for k in ("system", "campaign", "video", "shortId",
+                                                     "reason", "value", "link")} for h in hits]})
+        if not offen:
             return "eindeutig"
-        finding = {**base, "status": "eindeutig", "partei": partei,
-                   "mails": record["mails"], "domains": record["domains"],
-                   "hits": [{k: h[k] for k in ("system", "campaign", "video", "shortId", "reason", "value", "link")}
-                            for h in ac_hits + pl_hits]}
-        findings.append(finding)
-        if dry_run:
-            return "eindeutig"
-        try:
-            _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits)
-        except Exception as err:
-            _pending_put(con, "pending_video_search", partei, record["mails"],
-                         record["domains"], beleg, act_id)
-            _pending_fail(con, "pending_video_search", partei, act_id, err)
-            raise
-        return "eindeutig"
-    if not dry_run:
-        keys = [f"unklar:{_norm_party(r)}" for r in records]
-        if not all(_alerted(con, key) for key in keys):
-            clients.alert(_unklar_text(cfg, records), handlung=True)
-            for key in keys:
-                _mark_alerted(con, key)
-    findings.append({**base, "status": "unklar",
-                     "parteien": [_party(r) for r in records],
-                     "mails": sorted({m for r in records for m in r["mails"]}),
-                     "domains": sorted({d for r in records for d in r["domains"]}),
-                     "candidates": [c for r in records for c in r["candidates"]]})
-    return "unklar"
+    if offen and not dry_run:
+        keys = [f"unklar:{_norm_party(r)}" for r in offen]
+        if any(_frage_faellig(con, key) for key in keys):
+            _frage_stellen(con, clients, keys, _unklar_text(cfg, offen))
+    if offen:
+        findings.append({**base, "status": "unklar",
+                         "parteien": [_party(r) for r in offen],
+                         "mails": sorted({m for r in offen for m in r["mails"]}),
+                         "domains": sorted({d for r in offen for d in r["domains"]}),
+                         "candidates": [c for r in offen for c in r["candidates"]]})
+        return "unklar"
+    return "eindeutig"
 
 
 def run(cfg, clients, dry_run=False, since=None):
@@ -1199,6 +1240,7 @@ def run(cfg, clients, dry_run=False, since=None):
         if not dry_run:
             _drain_pending_blocks(cfg, clients, con)
             _drain_pending_video(cfg, clients, con, {})
+            _drain_unklar_fragen(clients, con)
         bound = since or get_cursor(con)
         if bound is None:
             if dry_run:

@@ -2317,5 +2317,70 @@ class A1jPendingNieAufgeben(Base):
         self.assertEqual(queued, [("pl-9",)])
 
 
+class A1jMehrereAbmahner(Base):
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def test_belegter_gesperrt_unbelegter_gefragt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("m1", "2026-11-02T10:00:00+01:00", "Abmahnung: A und B", "A und B mahnen ab")]
+        self.clients.gemini = {"m1": gemini_fall(
+            "abmahnung",
+            person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]),
+            person("abmahner", firma="Unbekannt Werke"))}
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.clients.blocked), ["firma-a.example", "x@firma-a.example"])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertEqual(
+            self.clients.alerts[0],
+            "Neue Abmahnung von Unbekannt Werke: Ich finde keine eindeutige Website. "
+            f"Bitte nenne mir die Website von Unbekannt Werke: {self.LINK}")
+        self.assertEqual(self.clients.handlungen, [True])
+
+    def test_zwei_belegte_beide_gesperrt_ohne_frage(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("m2", "2026-11-02T10:00:00+01:00", "Abmahnung: A und B", "A und B mahnen ab")]
+        self.clients.gemini = {"m2": gemini_fall(
+            "abmahnung",
+            person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]),
+            person("abmahner", firma="Firma B GmbH", mails=["y@firma-b.example"]))}
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["firma-a.example", "firma-b.example",
+                          "x@firma-a.example", "y@firma-b.example"])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_unklar_frage_taeglich_wiederholt_gleicher_text(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("u9", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"u9": gemini_fall(
+            "abmahnung", person("abmahner", name="Quirin Unbekannt"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        erster = self.clients.alerts[0]
+        self.clients.activities = []
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        con = w.open_state(self.state_dir)
+        try:
+            alt = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+            con.execute("UPDATE unklar_fragen SET last_at=?", (alt,))
+            con.commit()
+        finally:
+            con.close()
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 2)
+        self.assertEqual(self.clients.alerts[1], erster)
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -61,7 +61,7 @@ class FakeClients:
 
     def crm_lead_set_status(self, lead_id, status_id):
         if self.crm_fail:
-            raise RuntimeError(self.crm_fail)
+            raise w.StepError("crm_sperre", self.crm_fail)
         self.crm_blocked.append((lead_id, status_id))
 
     def gemini_classify(self, text):
@@ -566,18 +566,24 @@ class SperrenLoeschen(Base):
         code = w.run(self.cfg, self.clients)
         self.assertNotEqual(code, 0)
         self.assertEqual(len(self.clients.alerts), 1)
-        self.assertEqual(self.cursor(), "2026-01-01T00:00:00+00:00")
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
+        state = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = state.execute("SELECT COUNT(*) FROM pending_video_search").fetchone()[0]
+        finally:
+            state.close()
+        self.assertEqual(n, 1)
 
 
 class InstantlyFehler(Base):
-    def test_fehler_cursor_steht_alarm_naechster_lauf_holt_nach(self):
+    def test_fehler_pending_alarm_naechster_lauf_holt_nach(self):
         self._mail_case()
         self.make_ac_db([])
         self.clients.block_fail = "Instantly down"
         code = w.run(self.cfg, self.clients)
         self.assertNotEqual(code, 0)
         self.assertEqual(len(self.clients.alerts), 1)
-        self.assertEqual(self.cursor(), "2026-01-01T00:00:00+00:00")
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
         self.clients.block_fail = None
         code = w.run(self.cfg, self.clients)
         self.assertEqual(code, 0)
@@ -1105,6 +1111,10 @@ class A1bThrottle(Base):
         self.assertEqual(len(self.clients.alerts), 1)
         self.clients.block_fail = None
         self.clients.mux_status = 500
+        self.clients.activities = [
+            act("a2", "2026-11-02T11:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini["a2"] = gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))
         self.assertNotEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(len(self.clients.alerts), 2)
         # verify gedrosselt (A1h: nur technische Probleme; stale ist ungedrosselt):
@@ -2016,7 +2026,7 @@ class A1hCrmSperre(Base):
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(self.clients.crm_blocked, [("lead_1", self.SID), ("lead_2", self.SID)])
 
-    def test_crm_fehler_ist_lauffehler_cursor_steht(self):
+    def test_crm_fehler_ist_lauffehler_pending(self):
         import io
         from contextlib import redirect_stderr
         self._mail_case()
@@ -2026,7 +2036,7 @@ class A1hCrmSperre(Base):
         with redirect_stderr(io.StringIO()):
             code = w.run(self.cfg, self.clients)
         self.assertNotEqual(code, 0)
-        self.assertEqual(self.cursor(), "2026-01-01T00:00:00+00:00")
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
 
     def test_put_vertrag_und_fehler(self):
         gesehen = {}
@@ -2049,11 +2059,11 @@ class A1hCrmSperre(Base):
         with patch("abmahner_waechter._http_json", kaputt):
             with self.assertRaises(w.StepError) as ctx:
                 w.Clients(self.cfg).crm_lead_set_status("lead_1", self.SID)
-        self.assertEqual(ctx.exception.step, "crm")
+        self.assertEqual(ctx.exception.step, "crm_sperre")
 
 
 class A1hInstantlyFund(Base):
-    def test_sperrfehler_ist_fehler_cursor_steht_kein_stempel(self):
+    def test_sperrfehler_ist_fehler_pending_kein_stempel(self):
         import io
         from contextlib import redirect_stderr
         self.set_cursor()
@@ -2066,7 +2076,7 @@ class A1hInstantlyFund(Base):
         with redirect_stderr(io.StringIO()):
             code = w.run(self.cfg, self.clients)
         self.assertNotEqual(code, 0)
-        self.assertEqual(self.cursor(), "2026-01-01T00:00:00+00:00")
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
         self.assertIsNone(self.meta("last_success_at"))
         self.assertGreaterEqual(len(self.clients.alerts), 1)
 
@@ -2198,6 +2208,113 @@ class A1jSperrenZuerst(Base):
         self.assertEqual(sorted(self.clients.blocked), ["firma-a.example", "x@firma-a.example"])
         self.assertEqual(sorted((k, v) for k, v, _ in self.clients.psql),
                          [("domain", "firma-a.example"), ("email", "x@firma-a.example")])
+
+
+class A1jPendingNieAufgeben(Base):
+    def _mail_case(self, act_id="a1"):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act(act_id, "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {act_id: gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+
+    def _pending(self, tabelle="pending_blocks"):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute(f"SELECT partei, mails_json, domains_json, attempts FROM {tabelle}").fetchall()
+        finally:
+            con.close()
+
+    def _stderr(self, fn):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = fn()
+        return code, buf.getvalue()
+
+    def test_sperrfehler_dreimal_kein_skip_kein_stempel(self):
+        self._mail_case()
+        self.clients.block_fail = "Instantly down"
+        for lauf in range(3):
+            code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+            self.assertNotEqual(code, 0, f"Lauf {lauf + 1}")
+        self.assertIsNone(self.meta("last_success_at"))
+        rows = self._pending()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "Firma A GmbH")
+        self.assertEqual(json.loads(rows[0][1]), ["x@firma-a.example"])
+        self.assertEqual(json.loads(rows[0][2]), ["firma-a.example"])
+        self.assertEqual(rows[0][3], 3)
+        self.assertFalse(any("konnte ich nicht auswerten" in a for a in self.clients.alerts))
+
+    def test_geheilt_pending_wird_abgearbeitet_mit_stempel(self):
+        self._mail_case()
+        self.clients.block_fail = "Instantly down"
+        code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(self._pending()), 1)
+        self.clients.block_fail = None
+        code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertEqual(code, 0)
+        self.assertEqual(self._pending(), [])
+        self.assertEqual(sorted(self.clients.blocked), ["firma-a.example", "x@firma-a.example"])
+        self.assertIsNotNone(self.meta("last_success_at"))
+
+    def test_pending_aelter_2h_handlungsmeldung(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = []
+        self.clients.block_fail = "Instantly down"
+        con = w.open_state(self.state_dir)
+        try:
+            alt = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+            con.execute("""INSERT INTO pending_blocks
+                (partei, mails_json, domains_json, beleg, activity_id, first_at, attempts)
+                VALUES(?,?,?,?,?,?,?)""",
+                ("Firma Alt GmbH", '["alt@firma-alt.example"]', '["firma-alt.example"]',
+                 "2026-11-02T10:00:00+01:00", "a-alt", alt, 2))
+            con.commit()
+        finally:
+            con.close()
+        code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertNotEqual(code, 0)
+        self.assertIn("Abmahner Firma Alt GmbH ist erkannt, aber noch nicht überall gesperrt. "
+                      "Bitte schreib im Master-Chat: „Abmahner-Sperre prüfen“.",
+                      self.clients.alerts)
+        idx = self.clients.alerts.index(
+            "Abmahner Firma Alt GmbH ist erkannt, aber noch nicht überall gesperrt. "
+            "Bitte schreib im Master-Chat: „Abmahner-Sperre prüfen“.")
+        self.assertTrue(self.clients.handlungen[idx])
+
+    def test_video_suche_fehler_pending_lauf_gruen_drain_holt_nach(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.clients.campaigns = [{"id": "camp1"}]
+        self.clients.pl_fail = "Pitchlane down"
+        code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.clients.blocked), ["firma-a.example", "x@firma-a.example"])
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
+        self.assertEqual(len(self._pending("pending_video_search")), 1)
+        self.clients.pl_fail = None
+        self.clients.pl_videos = {("camp1", "firma-a.example"): {
+            "count": 1, "videos": [pl_video("pl-9", "plShort99", website="https://firma-a.example")]},
+            ("camp1", "x@firma-a.example"): {"count": 0, "videos": []}}
+        code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertEqual(code, 0)
+        self.assertEqual(self._pending("pending_video_search"), [])
+        state = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            queued = state.execute("SELECT video FROM pitchlane_queue").fetchall()
+        finally:
+            state.close()
+        self.assertEqual(queued, [("pl-9",)])
 
 
 if __name__ == "__main__":

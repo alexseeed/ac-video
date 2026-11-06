@@ -122,6 +122,16 @@ def open_state(state_dir):
     con.execute("CREATE TABLE IF NOT EXISTS alerted_cases(case_key TEXT PRIMARY KEY, alerted_at TEXT NOT NULL)")
     con.execute("CREATE TABLE IF NOT EXISTS alert_throttle(kind TEXT PRIMARY KEY, last_at INTEGER NOT NULL)")
     con.execute("CREATE TABLE IF NOT EXISTS activity_failures(activity_id TEXT PRIMARY KEY, count INTEGER NOT NULL, last_step TEXT, last_at TEXT)")
+    con.execute("""CREATE TABLE IF NOT EXISTS pending_blocks(
+        partei TEXT NOT NULL, mails_json TEXT NOT NULL, domains_json TEXT NOT NULL,
+        beleg TEXT NOT NULL, activity_id TEXT NOT NULL, first_at TEXT NOT NULL,
+        last_error TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(partei, activity_id))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS pending_video_search(
+        partei TEXT NOT NULL, mails_json TEXT NOT NULL, domains_json TEXT NOT NULL,
+        beleg TEXT NOT NULL, activity_id TEXT NOT NULL, first_at TEXT NOT NULL,
+        last_error TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(partei, activity_id))""")
     con.commit()
     return con
 
@@ -261,10 +271,10 @@ class Clients:
         base = self.cfg["CRM_API_BASE"].rstrip("/")
         url = f"{base}/lead/{urllib.parse.quote(str(lead_id))}/"
         token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
-        status, _ = _http_step("crm", "PUT", url, {"Authorization": f"Basic {token}"},
+        status, _ = _http_step("crm_sperre", "PUT", url, {"Authorization": f"Basic {token}"},
                                {"status_id": status_id})
         if status != 200:
-            raise StepError("crm", f"CRM-Statussperre: HTTP {status}")
+            raise StepError("crm_sperre", f"CRM-Statussperre: HTTP {status}")
 
     def gemini_classify(self, text):
         person = {"type": "OBJECT", "properties": {
@@ -1010,6 +1020,106 @@ def _gift_text(cfg, activity):
             f"Bitte prüfe, ob darin eine neue Abmahnung steht: {_kanzlei_link(cfg)}")
 
 
+def _sperre_fehlt_text(partei):
+    return (f"Abmahner {partei} ist erkannt, aber noch nicht überall gesperrt. "
+            "Bitte schreib im Master-Chat: „Abmahner-Sperre prüfen“.")
+
+
+def _pending_put(con, tabelle, partei, mails, domains, beleg, activity_id):
+    con.execute(f"INSERT OR IGNORE INTO {tabelle}"
+                "(partei, mails_json, domains_json, beleg, activity_id, first_at, attempts)"
+                " VALUES(?,?,?,?,?,?,0)",
+                (partei, json.dumps(mails), json.dumps(domains), beleg,
+                 activity_id, _iso(_now())))
+    con.commit()
+
+
+def _pending_fail(con, tabelle, partei, activity_id, err):
+    con.execute(f"UPDATE {tabelle} SET attempts=attempts+1, last_error=? WHERE partei=? AND activity_id=?",
+                (str(err)[:200], partei, activity_id))
+    con.commit()
+
+
+def _pending_done(con, tabelle, partei, activity_id):
+    con.execute(f"DELETE FROM {tabelle} WHERE partei=? AND activity_id=?", (partei, activity_id))
+    con.commit()
+
+
+def _video_suchen(cfg, clients, record):
+    return (find_ac_hits(cfg, record["mails"], record["domains"]),
+            find_pitchlane_hits(cfg, clients, record["mails"], record["domains"]))
+
+
+def _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits):
+    for hit in ac_hits:
+        _protokoll_append(cfg["STATE_DIR"], {"zeit": _iso(_now()), "partei": _party(record),
+                                             "grund": hit["reason"], "wert": hit["value"], "system": "ac-video",
+                                             "kampagne": hit["campaign"], "video_id": hit["video"],
+                                             "short_id": hit["shortId"], "status": "beauftragt",
+                                             "link": hit["link"]})
+        _ensure_backup(cfg, ctx)
+        _ac_delete(cfg, clients, hit)
+        _protokoll_set(cfg["STATE_DIR"], "ac-video", hit["video"], "gelöscht")
+    for hit in pl_hits:
+        _protokoll_append(cfg["STATE_DIR"], {"zeit": _iso(_now()), "partei": _party(record),
+                                             "grund": hit["reason"], "wert": hit["value"], "system": "pitchlane",
+                                             "kampagne": hit["campaign"], "video_id": hit["video"],
+                                             "short_id": hit["shortId"] or "", "status": "beauftragt",
+                                             "link": hit["link"]})
+        con.execute("""INSERT OR IGNORE INTO pitchlane_queue
+            (video,campaign,short_id,party,reason,value,status,created_at,video_url)
+            VALUES(?,?,?,?,?,?,'open',?,?)""",
+                    (hit["video"], hit["campaign"], hit["shortId"], _party(record),
+                     hit["reason"], hit["value"], _iso(_now()), hit["link"] or None))
+    con.commit()
+
+
+def _video_phase(cfg, clients, con, ctx, record):
+    ac_hits, pl_hits = _video_suchen(cfg, clients, record)
+    _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits)
+    return ac_hits, pl_hits
+
+
+def _drain_pending_blocks(cfg, clients, con):
+    rows = con.execute("SELECT partei, mails_json, domains_json, beleg, activity_id, first_at"
+                       " FROM pending_blocks ORDER BY first_at").fetchall()
+    for partei, mails_json, domains_json, beleg, activity_id, first_at in rows:
+        record = {"firma": partei, "name": "", "mails": json.loads(mails_json),
+                  "domains": json.loads(domains_json)}
+        try:
+            _sperren(cfg, clients, {"date_created": beleg}, record)
+        except Exception as err:
+            _pending_fail(con, "pending_blocks", partei, activity_id, err)
+            print(f"Abmahner-Wächter: {_error_step(err)}: Sperre {partei} ausstehend: {err}",
+                  file=sys.stderr)
+            _throttled_alert(con, clients, "pending_block",
+                             f"Abmahner-Wächter: Sperre {partei} ausstehend: {err}")
+            first = _parse_time(first_at)
+            if first is not None and _now() - first > timedelta(hours=2):
+                clients.alert(_sperre_fehlt_text(partei), handlung=True)
+            continue
+        _pending_done(con, "pending_blocks", partei, activity_id)
+
+
+def _drain_pending_video(cfg, clients, con, ctx):
+    rows = con.execute("SELECT partei, mails_json, domains_json, beleg, activity_id"
+                       " FROM pending_video_search ORDER BY first_at").fetchall()
+    for partei, mails_json, domains_json, beleg, activity_id in rows:
+        del beleg
+        record = {"firma": partei, "name": "", "mails": json.loads(mails_json),
+                  "domains": json.loads(domains_json)}
+        try:
+            _video_phase(cfg, clients, con, ctx, record)
+        except Exception as err:
+            _pending_fail(con, "pending_video_search", partei, activity_id, err)
+            print(f"Abmahner-Wächter: {_error_step(err)}: Video-Suche {partei} ausstehend: {err}",
+                  file=sys.stderr)
+            _throttled_alert(con, clients, "pending_video",
+                             f"Abmahner-Wächter: Video-Suche {partei} ausstehend: {err}")
+            continue
+        _pending_done(con, "pending_video_search", partei, activity_id)
+
+
 def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     """Eine Aktivität einordnen, belegen und handeln; liefert den Status."""
     ctx = {} if ctx is None else ctx
@@ -1027,38 +1137,47 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     proven = [r for r in records if r["mails"] or r["domains"]]
     if len(records) == 1 and len(proven) == 1:
         record = proven[0]
+        partei = _party(record)
+        beleg = str(activity.get("date_created") or "")
+        act_id = str(activity.get("id") or "")
         if not dry_run:
-            _sperren(cfg, clients, activity, record)
-        ac_hits = find_ac_hits(cfg, record["mails"], record["domains"])
-        pl_hits = find_pitchlane_hits(cfg, clients, record["mails"], record["domains"])
-        finding = {**base, "status": "eindeutig", "partei": _party(record),
+            _pending_put(con, "pending_blocks", partei, record["mails"],
+                         record["domains"], beleg, act_id)
+            try:
+                _sperren(cfg, clients, activity, record)
+            except Exception as err:
+                _pending_fail(con, "pending_blocks", partei, act_id, err)
+                raise
+            _pending_done(con, "pending_blocks", partei, act_id)
+        try:
+            ac_hits, pl_hits = _video_suchen(cfg, clients, record)
+        except Exception as err:
+            if dry_run:
+                raise
+            _pending_put(con, "pending_video_search", partei, record["mails"],
+                         record["domains"], beleg, act_id)
+            _pending_fail(con, "pending_video_search", partei, act_id, err)
+            print(f"Abmahner-Wächter: {_error_step(err)}: Video-Suche {partei} ausstehend: {err}",
+                  file=sys.stderr)
+            _throttled_alert(con, clients, _error_step(err),
+                             f"Abmahner-Wächter: Video-Suche {partei} ausstehend: {err}")
+            findings.append({**base, "status": "eindeutig", "partei": partei,
+                             "mails": record["mails"], "domains": record["domains"], "hits": []})
+            return "eindeutig"
+        finding = {**base, "status": "eindeutig", "partei": partei,
                    "mails": record["mails"], "domains": record["domains"],
                    "hits": [{k: h[k] for k in ("system", "campaign", "video", "shortId", "reason", "value", "link")}
                             for h in ac_hits + pl_hits]}
         findings.append(finding)
         if dry_run:
             return "eindeutig"
-        for hit in ac_hits:
-            _protokoll_append(cfg["STATE_DIR"], {"zeit": _iso(_now()), "partei": _party(record),
-                                                 "grund": hit["reason"], "wert": hit["value"], "system": "ac-video",
-                                                 "kampagne": hit["campaign"], "video_id": hit["video"],
-                                                 "short_id": hit["shortId"], "status": "beauftragt",
-                                                 "link": hit["link"]})
-            _ensure_backup(cfg, ctx)
-            _ac_delete(cfg, clients, hit)
-            _protokoll_set(cfg["STATE_DIR"], "ac-video", hit["video"], "gelöscht")
-        for hit in pl_hits:
-            _protokoll_append(cfg["STATE_DIR"], {"zeit": _iso(_now()), "partei": _party(record),
-                                                 "grund": hit["reason"], "wert": hit["value"], "system": "pitchlane",
-                                                 "kampagne": hit["campaign"], "video_id": hit["video"],
-                                                 "short_id": hit["shortId"] or "", "status": "beauftragt",
-                                                 "link": hit["link"]})
-            con.execute("""INSERT OR IGNORE INTO pitchlane_queue
-                (video,campaign,short_id,party,reason,value,status,created_at,video_url)
-                VALUES(?,?,?,?,?,?,'open',?,?)""",
-                        (hit["video"], hit["campaign"], hit["shortId"], _party(record),
-                         hit["reason"], hit["value"], _iso(_now()), hit["link"] or None))
-        con.commit()
+        try:
+            _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits)
+        except Exception as err:
+            _pending_put(con, "pending_video_search", partei, record["mails"],
+                         record["domains"], beleg, act_id)
+            _pending_fail(con, "pending_video_search", partei, act_id, err)
+            raise
         return "eindeutig"
     if not dry_run:
         keys = [f"unklar:{_norm_party(r)}" for r in records]
@@ -1077,6 +1196,9 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
 def run(cfg, clients, dry_run=False, since=None):
     con = open_state(cfg["STATE_DIR"])
     try:
+        if not dry_run:
+            _drain_pending_blocks(cfg, clients, con)
+            _drain_pending_video(cfg, clients, con, {})
         bound = since or get_cursor(con)
         if bound is None:
             if dry_run:
@@ -1108,6 +1230,7 @@ def run(cfg, clients, dry_run=False, since=None):
         findings = []
         advanced = None
         advanced_dt = None
+        abgebrochen = False
         ctx = {}
         for activity in fresh:
             try:
@@ -1120,6 +1243,14 @@ def run(cfg, clients, dry_run=False, since=None):
                                      "date": activity.get("date_created"), "status": "fehler",
                                      "schritt": step})
                     continue
+                if step not in ("crm", "gemini"):
+                    # Sperr-/Löschfehler: nie überspringen, pending-Tabellen versuchen erneut
+                    _throttled_alert(con, clients, step,
+                                     f"Abmahner-Wächter: Fehler bei Aktivität {activity.get('id')} ({activity.get('date_created')}): {err}")
+                    advanced = activity.get("date_created")
+                    advanced_dt = _parse_time(advanced) or advanced_dt
+                    abgebrochen = True
+                    break
                 count = _failure_count(con, activity.get("id")) + 1
                 if count >= 3:
                     if count == 3:
@@ -1147,6 +1278,10 @@ def run(cfg, clients, dry_run=False, since=None):
             old_dt = _parse_time(old) if old else None
             if old is None or (advanced_dt and (old_dt is None or advanced_dt > old_dt)):
                 set_cursor(con, advanced)
+        if abgebrochen:
+            return 1
+        if con.execute("SELECT COUNT(*) FROM pending_blocks").fetchone()[0]:
+            return 1
         _mark_success(con)
         return 0
     finally:

@@ -4,7 +4,8 @@ Stündlicher Server-Job plus 15-Minuten-Air-Job. Liest neue Aktivitäten beim
 Kanzlei-Lead im CRM, erkennt Abmahner per Gemini, belegt Mail/Domain,
 sperrt eindeutige Fälle hart (Instantly, optional Agentur-DB), löscht ihre
 ac-video-Videos direkt und ihre Pitchlane-Videos über eine Warteschlange.
-Unklares und Fehler gehen per `ops-alert` raus.
+Technisches geht per `ops-alert` nur ins Journal; nur zwei
+Handlungsmeldungen erreichen Menschen (siehe Meldungen).
 
 ## Dateien
 
@@ -78,6 +79,34 @@ Namen, nie Werten.
   nach 5 Fehlern Status `failed` mit einmaligem Alarm, kein weiterer Export.
 - `verify` prüft erledigte Pitchlane-Löschungen per Suche + HEAD auf den
   gespeicherten Pitchlane-Link (nur HEAD, kein Viewer-Ereignis).
+
+## Meldungen
+
+Regel: In „Benachrichtigungen“ landet nur, wozu ein Mensch konkret etwas
+tun muss — einmal, als normaler deutscher Satz mit dem konkreten Schritt
+und einem Link. Alles Technische (Fehler, `verify`-Abweichungen,
+Pitchlane-Fehler) geht per `ops-alert` ohne Flag nur ins Journal,
+Drosselung wie bisher.
+
+Nur diese zwei Meldungen gehen mit `ops-alert --handlung "<Satz>"` an
+Menschen (`ops-alert` lässt denselben Text höchstens 1× je 24 h durch):
+
+- Unklarer Abmahner (einmal je Partei): „Neue Abmahnung von \<Partei>:
+  Ich finde keine eindeutige Website. Bitte prüfe, ob \<Kandidat> zu
+  \<Partei> gehört, und antworte im Chat mit Ja oder Nein: \<Link>“
+  (mehrere Kandidaten: „eine dieser Websites: a, b“; ohne Kandidat:
+  „Bitte nenne mir die Website von \<Partei>“).
+- Nicht auswertbare Aktivität (einmal, beim 3. Fehlschlag): „Eine
+  Nachricht der Kanzlei vom \<TT.MM.JJJJ> („\<Betreff, max. 60
+  Zeichen>“) konnte ich nicht auswerten. Bitte prüfe, ob darin eine
+  neue Abmahnung steht: \<Link>“.
+
+Link: `KANZLEI_LEAD_URL`, Standard
+`https://app.agentur-consulting.de/crm/leads/<KANZLEI_LEAD_ID>`.
+`OPS_ALERT_HANDLUNG` (Standard `0`): solange `0`, sendet auch
+`handlung=True` ohne Flag (die alte `ops-alert`-Fassung kennt das Flag
+nicht); ab `1` mit Flag. Erst auf `1` stellen, wenn die neue
+`ops-alert`-Fassung installiert ist.
 
 ## Tests
 

@@ -28,7 +28,8 @@ REQUIRED_RUN = ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID", "GEMINI_API_KE
 DEFAULTS = {"GEMINI_MODEL": "gemini-3.8-flash",
             "AC_VIDEO_PUBLIC_BASE": "https://videos.agentur-consulting.de",
             "STATE_DIR": "/var/lib/abmahner-waechter",
-            "OPS_ALERT_BIN": "/usr/local/sbin/ops-alert"}
+            "OPS_ALERT_BIN": "/usr/local/sbin/ops-alert",
+            "OPS_ALERT_HANDLUNG": "0"}
 OWN_DOMAINS = ("agentur-consulting.de",)
 OWN_PREFIXES = ("agenturconsulting-", "heeg")
 EXCLUDED_DOMAINS = {"cyfire.de", "palebridge.com", "clpr.eu", "anwalt-kg.de",
@@ -297,8 +298,12 @@ class Clients:
                                {"Authorization": f"Basic {token}"})
         return status
 
-    def alert(self, text):
-        proc = subprocess.run([self.cfg["OPS_ALERT_BIN"], text])
+    def alert(self, text, handlung=False):
+        argv = [self.cfg["OPS_ALERT_BIN"]]
+        if handlung and str(self.cfg.get("OPS_ALERT_HANDLUNG", "0")) == "1":
+            argv.append("--handlung")
+        argv.append(text)
+        proc = subprocess.run(argv)
         if proc.returncode != 0:
             raise RuntimeError(f"ops-alert scheiterte mit Code {proc.returncode}")
 
@@ -890,23 +895,33 @@ def _error_step(err):
     return "unbekannt"
 
 
-def _unklar_text(activity, records):
-    lines = [f"Abmahner-Wächter: unklarer Fall – {', '.join(_party(r) for r in records) or 'Unbekannt'}.",
-             f"Betreff: {activity.get('subject') or '-'} ({activity.get('date_created') or '-'})"]
-    for record in records:
-        cands = record.get("candidates") or []
-        if cands:
-            lines.append(f"{_party(record)}: " + "; ".join(
-                f"{c['domain']} (Fundstelle {c['quelle']}, Impressum {'passt' if c['belegt'] else 'ohne Namen'})"
-                for c in cands))
-        else:
-            lines.append(f"{_party(record)}: keine Kandidaten-Domain gefunden.")
-    if records and records[0].get("candidates"):
-        first = records[0]["candidates"][0]["domain"]
-        lines.append(f"Vorschlag: Domain {first} passt laut Fundstelle nicht eindeutig – bitte bestätigen.")
-    else:
-        lines.append("Vorschlag: Partei und Domain von Hand prüfen – bitte bestätigen.")
-    return " ".join(lines)
+def _kanzlei_link(cfg):
+    if cfg.get("KANZLEI_LEAD_URL"):
+        return cfg["KANZLEI_LEAD_URL"]
+    return f"https://app.agentur-consulting.de/crm/leads/{cfg.get('KANZLEI_LEAD_ID', '')}"
+
+
+def _unklar_text(cfg, records):
+    parteien = ", ".join(_party(r) for r in records) or "Unbekannt"
+    domains = list(dict.fromkeys(c["domain"] for r in records for c in (r.get("candidates") or [])))
+    kopf = f"Neue Abmahnung von {parteien}: Ich finde keine eindeutige Website. "
+    link = _kanzlei_link(cfg)
+    if len(domains) == 1:
+        return kopf + (f"Bitte prüfe, ob {domains[0]} zu {parteien} gehört, "
+                       f"und antworte im Chat mit Ja oder Nein: {link}")
+    if domains:
+        return kopf + (f"Bitte prüfe, ob eine dieser Websites: {', '.join(domains)} "
+                       f"zu {parteien} gehört, und antworte im Chat mit Ja oder Nein: {link}")
+    return kopf + f"Bitte nenne mir die Website von {parteien}: {link}"
+
+
+def _gift_text(cfg, activity):
+    dt = _parse_time(activity.get("date_created"))
+    datum = dt.strftime("%d.%m.%Y") if dt else str(activity.get("date_created") or "?")
+    betreff = str(activity.get("subject") or "").strip()[:60]
+    wann = f"vom {datum} („{betreff}“)" if betreff else f"vom {datum}"
+    return (f"Eine Nachricht der Kanzlei {wann} konnte ich nicht auswerten. "
+            f"Bitte prüfe, ob darin eine neue Abmahnung steht: {_kanzlei_link(cfg)}")
 
 
 def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
@@ -961,7 +976,7 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     if not dry_run:
         keys = [f"unklar:{_norm_party(r)}" for r in records]
         if not all(_alerted(con, key) for key in keys):
-            clients.alert(_unklar_text(activity, records))
+            clients.alert(_unklar_text(cfg, records), handlung=True)
             for key in keys:
                 _mark_alerted(con, key)
     findings.append({**base, "status": "unklar",
@@ -1020,8 +1035,7 @@ def run(cfg, clients, dry_run=False, since=None):
                 count = _failure_count(con, activity.get("id")) + 1
                 if count >= 3:
                     if count == 3:
-                        betreff = str(activity.get("subject") or "")[:80]
-                        clients.alert(f"Abmahner-Wächter: Aktivität {activity.get('id')} ({activity.get('date_created')}, Betreff {betreff}) lässt sich nicht auswerten ({step}). Bitte von Hand prüfen.")
+                        clients.alert(_gift_text(cfg, activity), handlung=True)
                     _failure_bump(con, activity.get("id"), count, step)
                     findings.append({"id": activity.get("id"), "subject": activity.get("subject"),
                                      "date": activity.get("date_created"), "status": "übersprungen",

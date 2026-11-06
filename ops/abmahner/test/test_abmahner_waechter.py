@@ -44,6 +44,7 @@ class FakeClients:
         self.mux_status = 204
         self.head = {}  # url -> status
         self.alerts = []
+        self.handlungen = []  # je alerts-Eintrag: handlung-Flag
         self.psql = []
         self.head_default = 404
 
@@ -94,8 +95,9 @@ class FakeClients:
         self.mux_deleted.append(asset_id)
         return self.mux_status
 
-    def alert(self, text):
+    def alert(self, text, handlung=False):
         self.alerts.append(text)
+        self.handlungen.append(handlung)
 
     def psql_suppress(self, kind, value, raw):
         self.psql.append((kind, value, raw))
@@ -1661,9 +1663,11 @@ class A1fGiftig(Base):
         self.assertEqual(len(self.clients.alerts), 2)
         self.assertEqual(
             self.clients.alerts[1],
-            f"Abmahner-Wächter: Aktivität gift-1 ({self.GIFT_DATUM}, "
-            f"Betreff {self.BETREFF[:80]}) lässt sich nicht auswerten (gemini). "
-            "Bitte von Hand prüfen.")
+            "Eine Nachricht der Kanzlei vom 02.11.2026 "
+            "(„Abmahnung: Gift GmbH mahnt wegen Newsletter-Versand an info@“) "
+            "konnte ich nicht auswerten. Bitte prüfe, ob darin eine neue "
+            "Abmahnung steht: "
+            "https://app.agentur-consulting.de/crm/leads/lead_fixture")
         self.assertEqual(sorted(self.clients.blocked), ["firma-a.example", "x@firma-a.example"])
         self.assertEqual(self._failures(), [("gift-1", 3, "gemini")])
         code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
@@ -1700,6 +1704,106 @@ class A1fGiftig(Base):
         angehaengt = gesehen["body"]["contents"][0]["parts"][0]["text"].split("\n\n", 1)[1]
         self.assertTrue(angehaengt.startswith(betreff + "\n"))
         self.assertEqual(len(angehaengt), 8000)
+
+
+class A1gMeldungen(Base):
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def _unklar(self, act_id, party, domains):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act(act_id, "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {act_id: gemini_fall(
+            "abmahnung", person("abmahner", **party))}
+        pages = {}
+        for domain in domains:
+            pages[f"https://{domain}"] = "<html><body>Start</body></html>"
+            pages[f"https://{domain}/impressum"] = (
+                "<html><body><p>Ganz Andere Firma AG</p></body></html>")
+        self.clients.pages = pages
+        self.clients.grounding = {"Unbekannt": list(domains)}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        return self.clients.alerts[0]
+
+    def test_unklar_ein_kandidat_genauer_text_mit_handlung(self):
+        text = self._unklar("u1", {"name": "Quirin Unbekannt", "firma": "Unbekannt Werke"},
+                            ["kandidat-fiktiv.example"])
+        self.assertEqual(
+            text,
+            "Neue Abmahnung von Unbekannt Werke: Ich finde keine eindeutige Website. "
+            "Bitte prüfe, ob kandidat-fiktiv.example zu Unbekannt Werke gehört, "
+            f"und antworte im Chat mit Ja oder Nein: {self.LINK}")
+        self.assertEqual(self.clients.handlungen, [True])
+
+    def test_unklar_mehrere_kandidaten_nennt_websites(self):
+        text = self._unklar("u2", {"name": "Quirin Unbekannt", "firma": "Unbekannt Werke"},
+                            ["kandidat-eins.example", "kandidat-zwei.example"])
+        self.assertEqual(
+            text,
+            "Neue Abmahnung von Unbekannt Werke: Ich finde keine eindeutige Website. "
+            "Bitte prüfe, ob eine dieser Websites: kandidat-eins.example, "
+            "kandidat-zwei.example zu Unbekannt Werke gehört, "
+            f"und antworte im Chat mit Ja oder Nein: {self.LINK}")
+        self.assertEqual(self.clients.handlungen, [True])
+
+    def test_unklar_ohne_kandidat_bittet_um_website(self):
+        text = self._unklar("u3", {"name": "Quirin Unbekannt"}, [])
+        self.assertEqual(
+            text,
+            "Neue Abmahnung von Quirin Unbekannt: Ich finde keine eindeutige Website. "
+            f"Bitte nenne mir die Website von Quirin Unbekannt: {self.LINK}")
+        self.assertEqual(self.clients.handlungen, [True])
+
+    def test_gift_aktivitaet_genauer_text_mit_handlung(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("gift-9", "2026-11-03T09:15:00+01:00", "Abmahnung: Gift GmbH", "Text")]
+        self.clients.gemini = {"gift-9": {"faelle": "kaputt"}}
+        for _ in range(3):
+            with redirect_stderr(io.StringIO()):
+                w.run(self.cfg, self.clients)
+        self.assertEqual(len(self.clients.alerts), 2)
+        self.assertEqual(self.clients.handlungen, [False, True])
+        self.assertEqual(
+            self.clients.alerts[1],
+            "Eine Nachricht der Kanzlei vom 03.11.2026 („Abmahnung: Gift GmbH“) "
+            "konnte ich nicht auswerten. Bitte prüfe, ob darin eine neue "
+            f"Abmahnung steht: {self.LINK}")
+
+    def test_kanzlei_lead_url_ueberschreibt_link(self):
+        self.cfg["KANZLEI_LEAD_URL"] = "https://crm.example/leads/kanzlei-9"
+        text = self._unklar("u4", {"name": "Quirin Unbekannt"}, [])
+        self.assertIn("https://crm.example/leads/kanzlei-9", text)
+        self.assertNotIn("lead_fixture", text)
+
+    def test_flag_nur_mit_handlung_und_env_1(self):
+        import stat as _stat
+        log = os.path.join(self.tmp.name, "alert-argv.log")
+        fake = os.path.join(self.tmp.name, "fake-ops-alert")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write(f"#!{sys.executable}\nimport os, sys, json\n"
+                     "open(os.environ['FAKE_ALERT_LOG'], 'a').write("
+                     "json.dumps(sys.argv[1:]) + '\\n')\n")
+        os.chmod(fake, _stat.S_IRWXU)
+        os.environ["FAKE_ALERT_LOG"] = log
+        self.addCleanup(os.environ.pop, "FAKE_ALERT_LOG", None)
+        cfg = dict(self.cfg, OPS_ALERT_BIN=fake)
+        cfg["OPS_ALERT_HANDLUNG"] = "1"
+        w.Clients(cfg).alert("Hallo", handlung=True)
+        cfg["OPS_ALERT_HANDLUNG"] = "0"
+        w.Clients(cfg).alert("Hallo", handlung=True)
+        del cfg["OPS_ALERT_HANDLUNG"]
+        w.Clients(cfg).alert("Hallo", handlung=True)
+        cfg["OPS_ALERT_HANDLUNG"] = "1"
+        w.Clients(cfg).alert("Hallo")
+        with open(log, encoding="utf-8") as fh:
+            calls = [json.loads(line) for line in fh]
+        self.assertEqual(calls, [["--handlung", "Hallo"], ["Hallo"], ["Hallo"], ["Hallo"]])
 
 
 if __name__ == "__main__":

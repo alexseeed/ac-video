@@ -154,3 +154,30 @@
   nicht ab — unschädlich, da der Cursor darüber hinausläuft).
   Restrisiko: Abmahner-Hinweis in einer übersprungenen Aktivität
   bleibt bis zur Handprüfung unwirksam (Alarm nennt id/Datum).
+
+## Nachtrag A1g: Meldungen nach der neuen Benachrichtigungsregel (06.11.)
+
+- `Clients.alert(text, handlung=False)`: mit `handlung=True` wird
+  `[OPS_ALERT_BIN, "--handlung", text]` aufgerufen, sonst wie bisher
+  ohne Flag. Neue Env `OPS_ALERT_HANDLUNG` (Standard `0`): solange
+  `0`, wird auch bei `handlung=True` ohne Flag gesendet (die alte
+  `ops-alert`-Fassung kennt das Flag nicht); ab `1` mit Flag.
+- Nur zwei Handlungsmeldungen (`handlung=True`), als ganze Sätze ohne
+  IDs und Fachbegriffe, mit Link `KANZLEI_LEAD_URL` (Standard
+  `https://app.agentur-consulting.de/crm/leads/<KANZLEI_LEAD_ID>`):
+  unklarer Abmahner („Neue Abmahnung von …“, einmal je Partei, mit
+  Kandidat / „eine dieser Websites: a, b“ / „Bitte nenne mir die
+  Website von …“) und nicht auswertbare Aktivität („Eine Nachricht
+  der Kanzlei vom TT.MM.JJJJ („Betreff, max. 60 Zeichen“) …“, einmal
+  beim 3. Fehlschlag). Alle anderen Meldungen (technische Fehler,
+  `verify`-Abweichungen, Pitchlane-Fehler) bleiben ohne Flag im
+  Journal, Drosselung wie bisher.
+- A1f-Test an den neuen Gift-Satz angepasst (fester Beispieltext).
+- Tests: 6 neu (erst rot, dann grün):
+  `python3 -m unittest discover -s ops/abmahner/test` 85/85,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
+- Controller: deployen; `OPS_ALERT_HANDLUNG=1` erst setzen, wenn die
+  neue `ops-alert`-Fassung mit `--handlung` installiert ist (sonst
+  scheitert der Aufruf). Ungeprüft: echte neue `ops-alert`-Fassung
+  (nur Fake-Binär). Restrisiko: bei mehreren Parteien in einer
+  Aktivität nennt der Satz alle kommagetrennt.

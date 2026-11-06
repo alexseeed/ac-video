@@ -1445,5 +1445,168 @@ class A1dDryRunFehler(Base):
         self.assertEqual(len(self.clients.alerts), 1)
 
 
+class _Resp:
+    """Fake für urlopen: Kontextmanager mit status und JSON-Body."""
+
+    def __init__(self, status, payload):
+        self.status = status
+        self._body = json.dumps(payload).encode()
+
+    def read(self, n=-1):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class A1eNetz(Base):
+    """Timeout/429/5xx → bis zu 3 Versuche; Schritt stimmt; 400 sofort."""
+
+    def _server(self, script, body=b'{"ok":true}'):
+        import http.server
+        import threading
+        state = {"hits": 0}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _reply(handler):
+                length = int(handler.headers.get("Content-Length") or 0)
+                if length:
+                    handler.rfile.read(length)
+                state["hits"] += 1
+                code = script[min(state["hits"] - 1, len(script) - 1)]
+                handler.send_response(code)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
+
+            do_GET = _reply
+            do_POST = _reply
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}/x", state
+
+    def _ohne_schlaf(self):
+        sleeps = []
+        self.addCleanup(setattr, w, "_sleep", w._sleep)
+        w._sleep = sleeps.append
+        return sleeps
+
+    def test_503_dann_erfolg_braucht_drei_versuche(self):
+        url, state = self._server([503, 503, 200])
+        sleeps = self._ohne_schlaf()
+        status, data = w._http_json("GET", url)
+        self.assertEqual((status, data, state["hits"], sleeps), (200, {"ok": True}, 3, [2, 6]))
+
+    def test_429_wird_wiederholt(self):
+        url, state = self._server([429, 200])
+        sleeps = self._ohne_schlaf()
+        status, _ = w._http_json("GET", url)
+        self.assertEqual((status, state["hits"], sleeps), (200, 2, [2]))
+
+    def test_400_kein_wiederholen(self):
+        url, state = self._server([400])
+        sleeps = self._ohne_schlaf()
+        status, data = w._http_json("GET", url)
+        self.assertEqual((status, data, state["hits"], sleeps), (400, {"ok": True}, 1, []))
+
+    def test_timeout_dann_erfolg_lauf_erfolgreich(self):
+        from unittest.mock import patch as _patch
+        self.set_cursor()
+        self.make_ac_db([])
+        activity = act("e1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Text")
+        faelle = gemini_fall("abmahnung", person(
+            "abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))
+        envelope = {"candidates": [{"content": {"parts": [{"text": json.dumps(faelle)}]}}]}
+        antworten = [
+            _Resp(200, {"data": [activity], "has_more": False}),
+            TimeoutError("timed out"),
+            _Resp(200, envelope),
+            _Resp(200, []),
+            _Resp(200, {}),
+            _Resp(200, {}),
+        ]
+        sleeps = self._ohne_schlaf()
+        with _patch("abmahner_waechter.urllib.request.urlopen", side_effect=antworten) as fake:
+            code = w.run(self.cfg, w.Clients(self.cfg))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
+        self.assertEqual(sleeps, [2])
+        self.assertEqual(fake.call_count, 6)
+        self.assertEqual([c.kwargs["timeout"] for c in fake.call_args_list],
+                         [30, 120, 120, 30, 30, 30])
+
+    def test_dreimal_503_fehler_mit_schritt_gemini(self):
+        import io
+        from unittest.mock import patch as _patch
+        from urllib.error import HTTPError
+
+        def kaputt(req, timeout=30):
+            raise HTTPError(req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b"{}"))
+
+        sleeps = self._ohne_schlaf()
+        with _patch("abmahner_waechter.urllib.request.urlopen", side_effect=kaputt) as fake:
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(self.cfg).gemini_classify("Text")
+        self.assertEqual(ctx.exception.step, "gemini")
+        self.assertEqual(w._error_step(ctx.exception), "gemini")
+        self.assertEqual(fake.call_count, 3)
+        self.assertEqual(sleeps, [2, 6])
+
+    def test_400_bei_gemini_ein_versuch_schritt_gemini(self):
+        import io
+        from unittest.mock import patch as _patch
+        from urllib.error import HTTPError
+
+        def schlecht(req, timeout=30):
+            raise HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b"{}"))
+
+        sleeps = self._ohne_schlaf()
+        with _patch("abmahner_waechter.urllib.request.urlopen", side_effect=schlecht) as fake:
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(self.cfg).gemini_classify("Text")
+        self.assertEqual((ctx.exception.step, fake.call_count, sleeps), ("gemini", 1, []))
+
+    def test_gemini_timeout_120_andere_30(self):
+        gesehen = []
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen.append(timeout)
+            if "generateContent" in url:
+                return 200, {"candidates": [{"content": {"parts": [{"text": '{"faelle": []}'}]}}]}
+            return 200, {"data": [], "has_more": False}
+
+        clients = w.Clients(self.cfg)
+        with patch("abmahner_waechter._http_json", fake):
+            clients.crm_activities(0)
+            clients.gemini_classify("Text")
+            clients.gemini_ground_domains("Firma X")
+        self.assertEqual(gesehen, [30, 120, 120])
+
+    def test_error_step_unbekannt_fuer_fremde_fehler(self):
+        self.assertEqual(w._error_step(w.StepError("mux", "x")), "mux")
+        self.assertEqual(w._error_step(RuntimeError("völlig fremder Fehler")), "unbekannt")
+        self.assertEqual(w._error_step(TimeoutError("timed out")), "unbekannt")
+
+    def test_impressum_timeout_ist_kein_beleg(self):
+        from unittest.mock import patch as _patch
+        clients = w.Clients(self.cfg)
+        with _patch("abmahner_waechter.urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            self.assertEqual(clients.http_get("https://firma-t.example"), "")
+            self.assertIsNone(clients.http_head("https://firma-t.example"))
+            self.assertFalse(w.impressum_belegt(clients, "firma-t.example", "Max", "Firma T GmbH"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -122,21 +123,55 @@ def set_cursor(con, value):
     con.commit()
 
 
+RETRY_PAUSES = (2, 6)
+
+
+def _sleep(seconds):
+    time.sleep(seconds)
+
+
+class StepError(RuntimeError):
+    """Clients-Fehler mit Schritt für _error_step; enthält nie Werte/Schlüssel."""
+
+    def __init__(self, step, message):
+        super().__init__(message)
+        self.step = step
+
+
 def _http_json(method, url, headers=None, body=None, timeout=30):
     data = json.dumps(body).encode() if body is not None else None
     merged = dict(headers or {})
     if data is not None and not any(k.lower() == "content-type" for k in merged):
         merged["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=merged)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-            return resp.status, json.loads(raw) if raw else None
-    except urllib.error.HTTPError as err:
+    last = None
+    for attempt in range(3):
         try:
-            return err.code, json.loads(err.read().decode("utf-8", "replace") or "null")
-        except ValueError:
-            return err.code, None
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+                return resp.status, json.loads(raw) if raw else None
+        except urllib.error.HTTPError as err:
+            try:
+                payload = json.loads(err.read().decode("utf-8", "replace") or "null")
+            except ValueError:
+                payload = None
+            if err.code != 429 and not 500 <= (err.code or 0) <= 599:
+                return err.code, payload
+            last = (err.code, payload)
+        except OSError as err:
+            last = err
+        if attempt < 2:
+            _sleep(RETRY_PAUSES[attempt])
+    if isinstance(last, tuple):
+        return last
+    raise last
+
+
+def _http_step(step, method, url, headers=None, body=None, timeout=30):
+    try:
+        return _http_json(method, url, headers, body, timeout)
+    except Exception as err:
+        raise StepError(step, f"Anfrage scheiterte: {err}") from err
 
 
 class Clients:
@@ -152,18 +187,18 @@ class Clients:
             url += f"&date_created__gt={urllib.parse.quote(since)}"
         url += f"&_limit={limit}&_skip={skip}"
         token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
-        status, data = _http_json("GET", url, {"Authorization": f"Basic {token}"})
+        status, data = _http_step("crm", "GET", url, {"Authorization": f"Basic {token}"})
         if status != 200 or not isinstance(data, dict):
-            raise RuntimeError(f"CRM-Aktivitäten: HTTP {status}")
+            raise StepError("crm", f"CRM-Aktivitäten: HTTP {status}")
         return data.get("data") or [], bool(data.get("has_more"))
 
     def crm_lead_search(self, query):
         base = self.cfg["CRM_API_BASE"].rstrip("/")
         url = f"{base}/lead/?query={urllib.parse.quote(query)}"
         token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
-        status, data = _http_json("GET", url, {"Authorization": f"Basic {token}"})
+        status, data = _http_step("crm", "GET", url, {"Authorization": f"Basic {token}"})
         if status != 200 or not isinstance(data, dict):
-            raise RuntimeError(f"CRM-Leadsuche: HTTP {status}")
+            raise StepError("crm", f"CRM-Leadsuche: HTTP {status}")
         return data.get("data", [])
 
     def gemini_classify(self, text):
@@ -180,26 +215,27 @@ class Clients:
                   "art aus abmahnung|unterlassung_werbung|schadensersatz_spam|dsgvo_auskunft|rueckforderung|forderung_von_uns|sonstiges. "
                   "rolle aus abmahner|anwalt|inkasso|gericht|dienstleister|kunde|wir. Nur JSON antworten.\n\n" + text[:12000])
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.cfg['GEMINI_MODEL']}:generateContent"
-        status, data = _http_json("POST", url, {"x-goog-api-key": self.cfg["GEMINI_API_KEY"]},
+        status, data = _http_step("gemini", "POST", url, {"x-goog-api-key": self.cfg["GEMINI_API_KEY"]},
                                   {"contents": [{"parts": [{"text": prompt}]}],
-                                   "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema}})
+                                   "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema}},
+                                  timeout=120)
         if status != 200:
-            raise RuntimeError(f"Gemini: HTTP {status}")
+            raise StepError("gemini", f"Gemini: HTTP {status}")
         try:
             raw = data["candidates"][0]["content"]["parts"][0]["text"]
             parsed = json.loads(raw)
             assert isinstance(parsed.get("faelle"), list)
             return parsed
         except (KeyError, IndexError, ValueError, AssertionError):
-            raise RuntimeError("Gemini-Antwort ungültig")
+            raise StepError("gemini", "Gemini-Antwort ungültig")
 
     def gemini_ground_domains(self, query):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.cfg['GEMINI_MODEL']}:generateContent"
-        status, data = _http_json("POST", url, {"x-goog-api-key": self.cfg["GEMINI_API_KEY"]},
+        status, data = _http_step("gemini", "POST", url, {"x-goog-api-key": self.cfg["GEMINI_API_KEY"]},
                                   {"contents": [{"parts": [{"text": f"Offizielle Website von {query}. Antworte nur mit der Domain, sonst nichts."}]}],
-                                   "tools": [{"google_search": {}}]})
+                                   "tools": [{"google_search": {}}]}, timeout=120)
         if status != 200:
-            raise RuntimeError(f"Gemini-Suche: HTTP {status}")
+            raise StepError("gemini", f"Gemini-Suche: HTTP {status}")
         try:
             raw = data["candidates"][0]["content"]["parts"][0]["text"]
         except (KeyError, IndexError):
@@ -226,33 +262,33 @@ class Clients:
             return None
 
     def instantly_block(self, value):
-        status, data = _http_json("POST", "https://api.instantly.ai/api/v2/block-lists-entries",
+        status, data = _http_step("instantly", "POST", "https://api.instantly.ai/api/v2/block-lists-entries",
                                   {"Authorization": f"Bearer {self.cfg['INSTANTLY_API_KEY']}"},
                                   {"bl_value": value})
         if status in (200, 201, 204, 409):
             return
         if status == 400 and "exist" in json.dumps(data).lower():
             return
-        raise RuntimeError(f"Instantly-Sperre: HTTP {status}")
+        raise StepError("instantly", f"Instantly-Sperre: HTTP {status}")
 
     def pitchlane_campaigns(self):
-        status, data = _http_json("GET", "https://api.pitchlane.com/api/public/v1/campaigns",
+        status, data = _http_step("pitchlane_search", "GET", "https://api.pitchlane.com/api/public/v1/campaigns",
                                   {"x-api-key": self.cfg["PITCHLANE_API_KEY"]})
         if status != 200 or not isinstance(data, list):
-            raise RuntimeError(f"Pitchlane-Kampagnen: HTTP {status}")
+            raise StepError("pitchlane_search", f"Pitchlane-Kampagnen: HTTP {status}")
         return data
 
     def pitchlane_search(self, campaign_id, query, offset=0, limit=100):
         url = (f"https://api.pitchlane.com/api/public/v1/campaigns/{campaign_id}/videos"
                f"?search={urllib.parse.quote(query)}&limit={limit}&offset={offset}")
-        status, data = _http_json("GET", url, {"x-api-key": self.cfg["PITCHLANE_API_KEY"]})
+        status, data = _http_step("pitchlane_search", "GET", url, {"x-api-key": self.cfg["PITCHLANE_API_KEY"]})
         if status != 200 or not isinstance(data, dict):
-            raise RuntimeError(f"Pitchlane-Suche: HTTP {status}")
+            raise StepError("pitchlane_search", f"Pitchlane-Suche: HTTP {status}")
         return data
 
     def mux_delete(self, asset_id):
         token = base64.b64encode(f"{self.cfg['MUX_TOKEN_ID']}:{self.cfg['MUX_TOKEN_SECRET']}".encode()).decode()
-        status, _ = _http_json("DELETE", f"https://api.mux.com/video/v1/assets/{asset_id}",
+        status, _ = _http_step("mux", "DELETE", f"https://api.mux.com/video/v1/assets/{asset_id}",
                                {"Authorization": f"Basic {token}"})
         return status
 
@@ -273,9 +309,9 @@ class Clients:
         try:
             proc = subprocess.run(argv, input=script, capture_output=True)
         except OSError:
-            raise RuntimeError("Agentur-DB-Sperre scheiterte")
+            raise StepError("agency_db", "Agentur-DB-Sperre scheiterte")
         if proc.returncode != 0:
-            raise RuntimeError("Agentur-DB-Sperre scheiterte")
+            raise StepError("agency_db", "Agentur-DB-Sperre scheiterte")
         try:
             data = json.loads((proc.stdout or b"").decode("utf-8", "replace"))
         except ValueError:
@@ -710,7 +746,7 @@ def _ac_delete(cfg, clients, hit):
     if hit.get("muxAssetId"):
         status = clients.mux_delete(hit["muxAssetId"])
         if status not in (204, 404):
-            raise RuntimeError(f"Mux-Löschung: HTTP {status}")
+            raise StepError("mux", f"Mux-Löschung: HTTP {status}")
     try:
         os.remove(os.path.join(cfg["AC_VIDEO_GIF_DIR"], hit["shortId"] + ".gif"))
     except FileNotFoundError:
@@ -811,6 +847,9 @@ def _norm_party(record):
 
 
 def _error_step(err):
+    step = getattr(err, "step", None)
+    if isinstance(step, str) and step:
+        return step
     msg = str(err).lower()
     if "crm" in msg or "feeder" in msg or "close" in msg:
         return "crm"
@@ -828,9 +867,11 @@ def _error_step(err):
         return "head"
     if "ac-video" in msg or "backup" in msg or "gif" in msg or "protokoll" in msg:
         return "ac_delete"
-    if isinstance(err, (sqlite3.Error, OSError)):
+    if isinstance(err, sqlite3.Error):
         return "ac_delete"
-    return "crm"
+    if isinstance(err, OSError) and not isinstance(err, (TimeoutError, ConnectionError, urllib.error.URLError)):
+        return "ac_delete"
+    return "unbekannt"
 
 
 def _unklar_text(activity, records):

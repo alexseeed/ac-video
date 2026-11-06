@@ -101,3 +101,22 @@
   `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
 - Controller: nichts zu tun außer neu deployen; nächster
   `--dry-run` zeigt Fehlerursachen direkt auf stderr.
+
+## Nachtrag A1e: Netz-Ausreißer stoppen den Lauf nicht mehr (06.11.)
+
+- `_http_json` versucht Zeitüberschreitung/Verbindungsfehler, HTTP 429
+  und 5xx bis zu 3-mal (Pause 2 s / 6 s, in Tests per `_sleep`
+  ersetzt); andere 4xx sofort zurück. Gemini-Aufrufe mit 120 s
+  Zeitlimit, alle anderen weiter 30 s.
+- Neue `StepError(RuntimeError)` mit `.step`; alle `Clients`-Methoden
+  werfen sie (Netzfehler via `_http_step`, Statusfehler direkt);
+  `_error_step` nimmt `.step`, sonst Heuristik wie bisher, sonst
+  `unbekannt` (Netz-`OSError` ohne Schritt → `unbekannt`, Datei/DB
+  weiter `ac_delete`). Live-Befund Timeout→`ac_delete` damit behoben.
+- `http_get`/`http_head` unverändert fehlertolerant (Timeout = kein
+  Beleg, kein Abbruch).
+- Tests: 9 neu (erst rot, dann grün):
+  `python3 -m unittest discover -s ops/abmahner/test` 76/76,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
+- Controller: nur deployen. Ungeprüft: echte 429/5xx/Timeout-Antworten
+  der Anbieter (nur lokale Server + Mocks).

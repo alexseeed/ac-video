@@ -10,6 +10,7 @@ tick(), totmann(), sperren() mit injizierten Clients; SQLite-Dateien echt.
 import base64
 import contextlib
 import csv
+import hashlib
 import json
 import os
 import re
@@ -26,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 REQUIRED_RUN = ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID", "GEMINI_API_KEY",
                 "INSTANTLY_API_KEY", "PITCHLANE_API_KEY", "MUX_TOKEN_ID",
                 "MUX_TOKEN_SECRET", "AC_VIDEO_DB", "AC_VIDEO_GIF_DIR",
-                "CRM_BLOCK_STATUS_ID", "AGENCY_PY_CMD"]
+                "CRM_BLOCK_STATUS_ID", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD"]
 DEFAULTS = {"GEMINI_MODEL": "gemini-3.8-flash",
             "AC_VIDEO_PUBLIC_BASE": "https://videos.agentur-consulting.de",
             "STATE_DIR": "/var/lib/abmahner-waechter",
@@ -510,6 +511,37 @@ class Clients:
         return counts
 
     psql_suppress = agency_suppress
+
+    def leadcore_suppress(self, kind, value):
+        """DFY-Sperre in LeadCore; Klartext-Mail nie übergeben, nur sha256."""
+        cmd = self.cfg.get("LEADCORE_PSQL_CMD")
+        if not cmd:
+            raise StepError("leadcore", "LEADCORE_PSQL_CMD fehlt")
+        if kind == "email":
+            var = ("h", hashlib.sha256(str(value).strip().lower().encode()).hexdigest())
+            insert = ("INSERT INTO leadcore.suppression(id, client_id, email_hash, reason, created_by)"
+                      " VALUES (gen_random_uuid(), NULL, :'h', 'legal_abmahnung', 'abmahner-waechter')"
+                      " ON CONFLICT (email_hash) WHERE client_id IS NULL DO NOTHING")
+            check = "SELECT 1 FROM leadcore.suppression WHERE client_id IS NULL AND email_hash=:'h'"
+        elif kind == "domain":
+            var = ("d", str(value).strip().lower())
+            insert = ("INSERT INTO leadcore.suppression_domains(id, client_id, domain, reason, source, created_by)"
+                      " VALUES (gen_random_uuid(), NULL, :'d', 'legal_abmahnung', 'manual', 'abmahner-waechter')"
+                      " ON CONFLICT (domain) WHERE client_id IS NULL DO NOTHING")
+            check = "SELECT 1 FROM leadcore.suppression_domains WHERE client_id IS NULL AND domain=:'d'"
+        else:
+            raise StepError("leadcore", "Unbekannte Sperrart")
+        argv = shlex.split(cmd) + ["-v", f"{var[0]}={var[1]}"]
+        try:
+            proc = subprocess.run(argv, input=(insert + ";\n" + check + ";\n").encode(),
+                                  capture_output=True)
+        except OSError:
+            raise StepError("leadcore", "LeadCore-Sperre scheiterte")
+        if proc.returncode != 0:
+            raise StepError("leadcore", "LeadCore-Sperre scheiterte")
+        zeilen = (proc.stdout or b"").decode("utf-8", "replace").splitlines()
+        if not any(z.strip() == "1" for z in zeilen):
+            raise StepError("leadcore", "LeadCore-Read-back: Zeile fehlt")
 
     def agency_legal_values(self):
         cmd = self.cfg.get("AGENCY_PY_CMD")
@@ -1138,9 +1170,11 @@ def _sperren(cfg, clients, activity, record):
     for mail in record["mails"]:
         clients.instantly_block(mail)
         suppress("email", mail, raw)
+        clients.leadcore_suppress("email", mail)
     for domain in record["domains"]:
         clients.instantly_block(domain)
         suppress("domain", domain, raw)
+        clients.leadcore_suppress("domain", domain)
     _crm_sperren(cfg, clients, activity, record)
 
 
@@ -1250,6 +1284,8 @@ def _error_step(err):
         return "gemini"
     if "instantly" in msg:
         return "instantly"
+    if "leadcore" in msg:
+        return "leadcore"
     if "agentur" in msg or "psql" in msg or "suppress" in msg or "supabase" in msg:
         return "agency_db"
     if "pitchlane" in msg:

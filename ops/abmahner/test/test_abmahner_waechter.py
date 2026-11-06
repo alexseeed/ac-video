@@ -96,6 +96,12 @@ class FakeClients:
                 out.extend(json.loads(json.dumps(leads)))
         return out
 
+    def leadcore_suppress(self, kind, value):
+        if getattr(self, "leadcore_fail", None):
+            raise w.StepError("leadcore", self.leadcore_fail)
+        self.leadcore = getattr(self, "leadcore", [])
+        self.leadcore.append((kind, value))
+
     def gemini_classify(self, text):
         for act_id, answer in self.gemini.items():
             if act_id in text:
@@ -1617,6 +1623,10 @@ class A1eNetz(Base):
         from unittest.mock import patch as _patch
         self.set_cursor()
         self.make_ac_db([])
+        fake_psql = os.path.join(self.tmp.name, "ok_psql.py")
+        with open(fake_psql, "w", encoding="utf-8") as fh:
+            fh.write("import sys; sys.stdin.read(); print('INSERT 0 1\\n 1')\n")
+        self.cfg["LEADCORE_PSQL_CMD"] = f"{sys.executable} {fake_psql}"
         activity = act("e1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Text")
         faelle = gemini_fall("abmahnung", person(
             "abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))
@@ -2976,6 +2986,125 @@ class A1jAusschlussKandidaten(Base):
             with self.assertRaises(w.StepError) as ctx:
                 w.Clients(self.cfg).instantly_search_leads("Firma X")
         self.assertEqual(ctx.exception.step, "instantly_search")
+
+
+class A1jLeadCore(Base):
+    def _fake_psql(self, tmp, antwort="INSERT 0 1\n ?column?\n----------\n 1\n(1 row)\n", code=0):
+        import sys as _sys
+        fake = os.path.join(tmp, "fake_psql.py")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write("import sys\n"
+                     "argv = ' '.join(sys.argv[1:])\n"
+                     "data = sys.stdin.read()\n"
+                     "assert '-v' in sys.argv, sys.argv\n"
+                     "assert 'X@Firma-A.example' not in argv, argv\n"
+                     "assert 'X@Firma-A.example' not in data, data\n"
+                     "assert 'x@firma-a.example' not in argv, argv\n"
+                     "assert 'x@firma-a.example' not in data, data\n"
+                     "sys.stdout.write(" + repr(antwort) + ")\n"
+                     f"sys.exit({code})\n")
+        return f"{_sys.executable} {fake}"
+
+    def test_sperren_datei_schreibt_leadcore(self):
+        path = os.path.join(self.tmp.name, "nachtrag.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([{"partei": "Firma S GmbH", "mails": ["s@firma-s.example"],
+                        "domains": ["firma-s.example"], "beleg": "Akt s9"}], fh)
+        self.assertEqual(w.sperren(self.cfg, self.clients, path), 0)
+        self.assertEqual(getattr(self.clients, "leadcore", []),
+                         [("email", "s@firma-s.example"), ("domain", "firma-s.example")])
+
+    def test_leadcore_mail_nur_hash_kein_klartext(self):
+        import hashlib
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as tmp:
+            cfg = dict(self.cfg)
+            cfg["LEADCORE_PSQL_CMD"] = self._fake_psql(tmp)
+            w.Clients(cfg).leadcore_suppress("email", "  X@Firma-A.example ")
+            erwartet = hashlib.sha256(b"x@firma-a.example").hexdigest()
+            import sys as _sys
+            import subprocess as _sp
+            orig = _sp.run
+            with patch("abmahner_waechter.subprocess.run") as fake_run:
+                fake_run.return_value = orig([_sys.executable, "-c", "print(' 1')"],
+                                             capture_output=True)
+                w.Clients(cfg).leadcore_suppress("email", "x@firma-a.example")
+                argv, stdin = fake_run.call_args[0][0], fake_run.call_args[1]["input"]
+            self.assertIn("-v", argv)
+            self.assertIn(f"h={erwartet}", argv)
+            text = stdin.decode()
+            self.assertIn("INSERT INTO leadcore.suppression", text)
+            self.assertIn(":'h'", text)
+            self.assertIn("SELECT 1", text)
+            self.assertIn("legal_abmahnung", text)
+            self.assertNotIn("x@firma-a.example", text)
+            self.assertNotIn("x@firma-a.example", " ".join(argv))
+
+    def test_leadcore_domain_vertrag(self):
+        import subprocess as _sp
+        import sys as _sys
+        cfg = dict(self.cfg, LEADCORE_PSQL_CMD=f"{_sys.executable} fake-psql")
+        orig = _sp.run
+        with patch("abmahner_waechter.subprocess.run") as fake_run:
+            fake_run.return_value = orig([_sys.executable, "-c", "print(' 1')"],
+                                         capture_output=True)
+            w.Clients(cfg).leadcore_suppress("domain", "Firma-A.example")
+            argv, stdin = fake_run.call_args[0][0], fake_run.call_args[1]["input"]
+            self.assertIn("d=firma-a.example", argv)
+            text = stdin.decode()
+            self.assertIn("INSERT INTO leadcore.suppression_domains", text)
+            self.assertIn(":'d'", text)
+            self.assertIn("SELECT 1", text)
+
+    def test_leadcore_readback_und_fehler(self):
+        import sys as _sys
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as tmp:
+            cfg = dict(self.cfg)
+            cfg["LEADCORE_PSQL_CMD"] = self._fake_psql(tmp, antwort="INSERT 0 1\n")
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(cfg).leadcore_suppress("email", "x@firma-a.example")
+            self.assertEqual(ctx.exception.step, "leadcore")
+            cfg["LEADCORE_PSQL_CMD"] = self._fake_psql(tmp, code=3)
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(cfg).leadcore_suppress("domain", "firma-a.example")
+            self.assertEqual(ctx.exception.step, "leadcore")
+            del cfg["LEADCORE_PSQL_CMD"]
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(cfg).leadcore_suppress("email", "x@firma-a.example")
+            self.assertEqual(ctx.exception.step, "leadcore")
+
+    def test_leadcore_fehler_pending_kein_stempel(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.clients.leadcore_fail = "LeadCore down"
+        with redirect_stderr(io.StringIO()):
+            code = w.run(self.cfg, self.clients)
+        self.assertNotEqual(code, 0)
+        self.assertIsNone(self.meta("last_success_at"))
+        state = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = state.execute("SELECT COUNT(*) FROM pending_blocks").fetchone()[0]
+        finally:
+            state.close()
+        self.assertEqual(n, 1)
+
+    def test_leadcore_pflicht_env(self):
+        import io
+        from contextlib import redirect_stderr
+        env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
+        env["CRM_BLOCK_STATUS_ID"] = "status_x"
+        env["AGENCY_PY_CMD"] = "docker exec -i x python3"
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.main(["run"], env=env), 1)
+        self.assertIn("LEADCORE_PSQL_CMD", buf.getvalue())
 
 
 if __name__ == "__main__":

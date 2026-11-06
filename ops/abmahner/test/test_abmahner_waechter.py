@@ -3107,5 +3107,16 @@ class A1jLeadCore(Base):
         self.assertIn("LEADCORE_PSQL_CMD", buf.getvalue())
 
 
+class A1jAirLoginFehlt(Base):
+    def test_cli_air_login_fehlt(self):
+        env = {"STATE_DIR": self.state_dir}
+        with patch("abmahner_waechter.Clients", lambda cfg: self.clients):
+            self.assertEqual(w.main(["air-login-fehlt"], env=env), 0)
+        self.assertEqual(self.clients.alerts, [
+            "Pitchlane ist auf dem MacBook Air abgemeldet. Bitte öffne dort Chrome "
+            "und melde dich an: https://app.pitchlane.com"])
+        self.assertEqual(self.clients.handlungen, [True])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -176,6 +176,7 @@ function fakeExecArgv({ exported, code = 0 } = {}) {
     const last = Array.isArray(argv) ? argv[argv.length - 1] : String(argv).split(' ').pop();
     if (last === 'queue-export') return { stdout: JSON.stringify(exported), code };
     if (last === 'queue-report') return { stdout: '', code: 0 };
+    if (last === 'air-login-fehlt') return { stdout: '', code: 0 };
     throw new Error(`unerwarteter Befehl: ${JSON.stringify(argv)}`);
   };
   return { execFn, calls };
@@ -219,7 +220,8 @@ test('A1b: ssh ohne Shell als argv, Signal-Abbruch ist Fehler', async () => {
   const { fetchFn } = fakeFetch();
   const WS = fakeWSReady({ page: (ids) => [] });
   const out = logger();
-  const code = await runJobs({ ssh: 'ssh -p 2222 host /opt/abmahner-waechter/abmahner_waechter.py', execFn, fetchFn, WS, ...out });
+  const idle = { loginStatePath: LOGIN_PATH, nowMs: NOW, fs: memFs({ [LOGIN_PATH]: JSON.stringify({ checked_at: NOW }) }) };
+  const code = await runJobs({ ssh: 'ssh -p 2222 host /opt/abmahner-waechter/abmahner_waechter.py', execFn, fetchFn, WS, ...idle, ...out });
   assert.equal(code, 0);
   assert.ok(calls.length >= 1);
   assert.ok(Array.isArray(calls[0].argv));
@@ -258,6 +260,104 @@ test('A1b: Timeout beim Warten löscht nichts', async () => {
   assert.ok(WS.sent.every((m) => !m.params.expression.includes('/api/videos/')));
   assert.ok(!calls.some((c) => (Array.isArray(c.argv) ? c.argv[c.argv.length - 1] : '') === 'queue-report'));
   assert.ok(web.some((c) => c.url.includes('/json/close/')));
+});
+
+function memFs(files = {}) {
+  const store = new Map(Object.entries(files));
+  return {
+    store,
+    readFile: async (p) => {
+      if (!store.has(p)) throw Object.assign(new Error('fehlt'), { code: 'ENOENT' });
+      return store.get(p);
+    },
+    writeFile: async (p, data) => { store.set(p, String(data)); },
+    mkdir: async () => {},
+  };
+}
+
+function fakeWSLogin({ login }) {
+  const sent = [];
+  return class FakeWS {
+    static sent = sent;
+    constructor(url) {
+      this.url = url;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      sent.push(msg);
+      const expr = msg.params?.expression ?? '';
+      let value;
+      if (expr.includes('location.origin')) {
+        value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
+      } else if (expr.includes('auth0spajs')) {
+        value = JSON.stringify(login);
+      } else {
+        throw new Error(`unerwarteter Ausdruck: ${expr.slice(0, 60)}`);
+      }
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: msg.id, result: { result: { value } } }) }));
+    }
+    close() {}
+  };
+}
+
+const LOGIN_PATH = '/tmp/login/abmahner-pitchlane-login.json';
+const NOW = 1790000000000;
+
+test('A1j: leere Queue prüft Login höchstens 1×/24h und schreibt Stempel', async () => {
+  const { execFn, calls } = fakeExecArgv({ exported: [] });
+  const { fetchFn, calls: web } = fakeFetch();
+  const WS = fakeWSLogin({ login: { hasToken: true, expiresAt: Math.floor(NOW / 1000) + 3600 } });
+  const fs = memFs();
+  const out = logger();
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, ...out,
+  });
+  assert.equal(code, 0);
+  assert.ok(web.some((c) => c.url.includes('/json/new?')));
+  assert.ok(web.some((c) => c.url.includes('/json/close/')));
+  assert.deepEqual(JSON.parse(fs.store.get(LOGIN_PATH)), { checked_at: NOW });
+  assert.ok(calls.every((c) => c.argv[c.argv.length - 1] !== 'air-login-fehlt'));
+  for (const line of out.lines) assert.doesNotMatch(line, /SECRET-AUTH0-TOKEN/);
+  // zweiter Lauf innert 24 h: kein Tab, kein Stempel neu
+  web.length = 0;
+  const out2 = logger();
+  const code2 = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW + 1000, fs, ...out2,
+  });
+  assert.equal(code2, 0);
+  assert.ok(!web.some((c) => c.url.includes('/json/new?')));
+});
+
+test('A1j: fehlender Login ruft air-login-fehlt und schließt Tab', async () => {
+  const { execFn, calls } = fakeExecArgv({ exported: [] });
+  const { fetchFn, calls: web } = fakeFetch();
+  const WS = fakeWSLogin({ login: { hasToken: false, expiresAt: null } });
+  const fs = memFs();
+  const out = logger();
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, ...out,
+  });
+  assert.notEqual(code, 0);
+  const login = calls.find((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt');
+  assert.ok(login);
+  assert.ok(Array.isArray(login.argv));
+  assert.ok(web.some((c) => c.url.includes('/json/close/')));
+  assert.deepEqual(JSON.parse(fs.store.get(LOGIN_PATH)), { checked_at: NOW });
+  for (const line of out.lines) assert.doesNotMatch(line, /SECRET-AUTH0-TOKEN/);
+});
+
+test('A1j: abgelaufenes Token gilt als abgemeldet', async () => {
+  const { execFn, calls } = fakeExecArgv({ exported: [] });
+  const { fetchFn } = fakeFetch();
+  const WS = fakeWSLogin({ login: { hasToken: true, expiresAt: Math.floor(NOW / 1000) - 10 } });
+  const fs = memFs();
+  const out = logger();
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, ...out,
+  });
+  assert.notEqual(code, 0);
+  assert.ok(calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
 });
 
 test('A1b: Tab ohne debuggerUrl trotzdem schließen', async () => {

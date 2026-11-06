@@ -3,7 +3,8 @@
 
 Nur Standardbibliothek. Schlüsselwerte werden nie ausgegeben, geloggt oder
 protokolliert. Aufruf: run [--dry-run] [--since ISO] | queue-export |
-queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run].
+queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run] |
+air-login-fehlt.
 Nahtstellen für Tests: run(), queue_export(), queue_report(), verify(),
 tick(), totmann(), sperren() mit injizierten Clients; SQLite-Dateien echt.
 """
@@ -73,6 +74,14 @@ VERIFY_TOTMANN_TEXT = ("Der Abmahner-Wächter konnte seit über 26 Stunden nicht
                        "Bitte schreib im Master-Chat: „Abmahner-Wächter prüfen“.")
 INSTANTLY_FEHLT_TEXT = ("Ein gesperrter Abmahner fehlte auf der Instantly-Sperrliste "
                         "und wurde wieder eingetragen.")
+AIR_LOGIN_FEHLT_TEXT = ("Pitchlane ist auf dem MacBook Air abgemeldet. Bitte öffne dort Chrome "
+                        "und melde dich an: https://app.pitchlane.com")
+
+
+def air_login_fehlt(cfg, clients):
+    del cfg
+    clients.alert(AIR_LOGIN_FEHLT_TEXT, handlung=True)
+    return 0
 HTTP_FETCH_BUDGET = 25  # Gesamtfrist je Impressum-Abruf (http_get/http_head) in Sekunden
 HTTP_FETCH_MAX_BYTES = 800000  # höchstens 800 KB je Impressum-Abruf, Rest wird abgeschnitten
 HTTP_JSON_MAX_BYTES = 20000000  # höchstens 20 MB je _http_json-Versuch
@@ -1900,11 +1909,11 @@ def _parse_sperren_flags(argv):
 def main(argv=None, env=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
-    if not argv or argv[0] not in ("run", "queue-export", "queue-report", "verify", "tick", "totmann", "sperren"):
-        print("Aufruf: run [--dry-run] [--since ISO] | queue-export | queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run]", file=sys.stderr)
+    if not argv or argv[0] not in ("run", "queue-export", "queue-report", "verify", "tick", "totmann", "sperren", "air-login-fehlt"):
+        print("Aufruf: run [--dry-run] [--since ISO] | queue-export | queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run] | air-login-fehlt", file=sys.stderr)
         return 2
     command = argv[0]
-    need = ["STATE_DIR"] if command in ("queue-export", "queue-report", "totmann") else REQUIRED_RUN
+    need = ["STATE_DIR"] if command in ("queue-export", "queue-report", "totmann", "air-login-fehlt") else REQUIRED_RUN
     if command == "verify":
         need = ["STATE_DIR", "PITCHLANE_API_KEY", "INSTANTLY_API_KEY", "AGENCY_PY_CMD"]
     if command == "sperren":
@@ -1930,6 +1939,8 @@ def main(argv=None, env=None):
         return sperren(cfg, clients, path, "--dry-run" in argv)
     if command == "totmann":
         return totmann(cfg, clients)
+    if command == "air-login-fehlt":
+        return air_login_fehlt(cfg, clients)
     if command == "queue-export":
         return queue_export(cfg, clients)
     if command == "queue-report":

@@ -109,6 +109,7 @@ def open_state(state_dir):
         con.execute("ALTER TABLE pitchlane_queue ADD COLUMN video_url TEXT")
     con.execute("CREATE TABLE IF NOT EXISTS alerted_cases(case_key TEXT PRIMARY KEY, alerted_at TEXT NOT NULL)")
     con.execute("CREATE TABLE IF NOT EXISTS alert_throttle(kind TEXT PRIMARY KEY, last_at INTEGER NOT NULL)")
+    con.execute("CREATE TABLE IF NOT EXISTS activity_failures(activity_id TEXT PRIMARY KEY, count INTEGER NOT NULL, last_step TEXT, last_at TEXT)")
     con.commit()
     return con
 
@@ -211,13 +212,17 @@ class Clients:
             "art": {"type": "STRING"},
             "personen": {"type": "ARRAY", "items": person}}}
         schema = {"type": "OBJECT", "properties": {"faelle": {"type": "ARRAY", "items": fall}}}
+        head, sep, tail = text.partition("\n")
+        room = 8000 - len(head) - len(sep)
+        clipped = head + sep + (tail[:room] if room > 0 else "")
         prompt = ("Ordne den Kanzlei-Text unten als JSON ein (Schema: faelle[].{art, personen[].{name,firma,mails,domains,rolle}}). "
                   "art aus abmahnung|unterlassung_werbung|schadensersatz_spam|dsgvo_auskunft|rueckforderung|forderung_von_uns|sonstiges. "
-                  "rolle aus abmahner|anwalt|inkasso|gericht|dienstleister|kunde|wir. Nur JSON antworten.\n\n" + text[:12000])
+                  "rolle aus abmahner|anwalt|inkasso|gericht|dienstleister|kunde|wir. Nur JSON antworten.\n\n" + clipped)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.cfg['GEMINI_MODEL']}:generateContent"
         status, data = _http_step("gemini", "POST", url, {"x-goog-api-key": self.cfg["GEMINI_API_KEY"]},
                                   {"contents": [{"parts": [{"text": prompt}]}],
-                                   "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema}},
+                                   "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema,
+                                                        "thinkingConfig": {"thinkingBudget": 0}}},
                                   timeout=120)
         if status != 200:
             raise StepError("gemini", f"Gemini: HTTP {status}")
@@ -829,6 +834,17 @@ def _mark_alerted(con, key):
     con.commit()
 
 
+def _failure_count(con, activity_id):
+    row = con.execute("SELECT count FROM activity_failures WHERE activity_id=?", (activity_id,)).fetchone()
+    return row[0] if row else 0
+
+
+def _failure_bump(con, activity_id, count, step):
+    con.execute("INSERT INTO activity_failures(activity_id,count,last_step,last_at) VALUES(?,?,?,?) ON CONFLICT(activity_id) DO UPDATE SET count=excluded.count, last_step=excluded.last_step, last_at=excluded.last_at",
+                (activity_id, count, step, _iso(_now())))
+    con.commit()
+
+
 def _throttled_alert(con, clients, kind, text):
     row = con.execute("SELECT last_at FROM alert_throttle WHERE kind=?", (kind,)).fetchone()
     now = int(_now().timestamp())
@@ -994,10 +1010,28 @@ def run(cfg, clients, dry_run=False, since=None):
             try:
                 process_activity(cfg, clients, con, activity, dry_run, findings, ctx)
             except Exception as err:
-                print(f"Abmahner-Wächter: {_error_step(err)}: {err}", file=sys.stderr)
-                if not dry_run:
-                    _throttled_alert(con, clients, _error_step(err),
-                                     f"Abmahner-Wächter: Fehler bei Aktivität {activity.get('id')} ({activity.get('date_created')}): {err}")
+                step = _error_step(err)
+                print(f"Abmahner-Wächter: {step}: Aktivität {activity.get('id')}: {err}", file=sys.stderr)
+                if dry_run:
+                    findings.append({"id": activity.get("id"), "subject": activity.get("subject"),
+                                     "date": activity.get("date_created"), "status": "fehler",
+                                     "schritt": step})
+                    continue
+                count = _failure_count(con, activity.get("id")) + 1
+                if count >= 3:
+                    if count == 3:
+                        betreff = str(activity.get("subject") or "")[:80]
+                        clients.alert(f"Abmahner-Wächter: Aktivität {activity.get('id')} ({activity.get('date_created')}, Betreff {betreff}) lässt sich nicht auswerten ({step}). Bitte von Hand prüfen.")
+                    _failure_bump(con, activity.get("id"), count, step)
+                    findings.append({"id": activity.get("id"), "subject": activity.get("subject"),
+                                     "date": activity.get("date_created"), "status": "übersprungen",
+                                     "schritt": step})
+                    advanced = activity.get("date_created")
+                    advanced_dt = _parse_time(advanced) or advanced_dt
+                    continue
+                _failure_bump(con, activity.get("id"), count, step)
+                _throttled_alert(con, clients, step,
+                                 f"Abmahner-Wächter: Fehler bei Aktivität {activity.get('id')} ({activity.get('date_created')}): {err}")
                 return 1
             advanced = activity.get("date_created")
             advanced_dt = _parse_time(advanced) or advanced_dt

@@ -120,3 +120,37 @@
   `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
 - Controller: nur deployen. Ungeprüft: echte 429/5xx/Timeout-Antworten
   der Anbieter (nur lokale Server + Mocks).
+
+## Nachtrag A1f: Gift-Aktivität blockiert den Wächter nicht mehr (06.11.)
+
+- Neue Zustandstabelle
+  `activity_failures(activity_id, count, last_step, last_at)`:
+  scheitert eine Aktivität im Echtbetrieb, Zähler +1, Lauf endet wie
+  bisher (Exit ≠ 0, Cursor steht, gedrosselter Schritt-Alarm). Ab dem
+  3. gescheiterten Lauf derselben Aktivität: genau einmal
+  `ops-alert` „Abmahner-Wächter: Aktivität \<id> (\<datum>, Betreff
+  \<max. 80 Zeichen>) lässt sich nicht auswerten (\<schritt>). Bitte
+  von Hand prüfen.“, Aktivität als `übersprungen` markiert, Cursor
+  läuft darüber hinaus, Lauf geht weiter (Exit 0, wenn der Rest
+  gelingt). Für die übersprungene Aktivität wird nichts gesperrt
+  oder gelöscht; der Einmal-Alarm steht vor dem Zähler-Commit, damit
+  ein gescheiterter Alarm im nächsten Lauf wiederholt wird.
+- `--dry-run` läuft bei Aktivitätsfehlern weiter: Eintrag mit
+  `status: fehler` (`id`, `date`, `schritt`) in der Ergebnisdatei,
+  Exit 0 nach Schreiben; kein Zähler, kein Alarm. CRM-Fehler
+  brechen den Dry-Run weiter mit Exit 1 ab.
+- stderr bei Aktivitätsfehlern jetzt
+  `Abmahner-Wächter: <schritt>: Aktivität <id>: <fehler>`
+  (A1d-Test an den neuen Vertrag angepasst).
+- `gemini_classify`: `generationConfig.thinkingConfig.thinkingBudget
+  = 0`, Text auf 8.000 Zeichen gekürzt, Betreff (erste Zeile, steht
+  in `activity_text` vorn) immer vollständig.
+- Tests: 3 neu (erst rot, dann grün):
+  `python3 -m unittest discover -s ops/abmahner/test` 79/79,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
+- Controller: nur deployen (neue Tabelle entsteht von selbst).
+  Ungeprüft: echte `thinkingBudget`-Wirkung auf Latenz/Qualität;
+  Langzeitverhalten des Zählers (Erfolgsfall räumt alte Zeilen
+  nicht ab — unschädlich, da der Cursor darüber hinausläuft).
+  Restrisiko: Abmahner-Hinweis in einer übersprungenen Aktivität
+  bleibt bis zur Handprüfung unwirksam (Alarm nennt id/Datum).

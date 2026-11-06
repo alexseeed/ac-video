@@ -1421,9 +1421,11 @@ class A1dDryRunFehler(Base):
             act("act-9z87", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
         self.clients.gemini = {"act-9z87": {"faelle": "kaputt"}}
         code, err = self._stderr(lambda: w.run(self.cfg, self.clients, dry_run=True))
-        self.assertEqual(code, 1)
-        self.assertIn("Abmahner-Wächter: gemini: Gemini-Antwort ungültig", err)
-        self.assertNotIn("act-9z87", err)
+        self.assertEqual(code, 0)
+        self.assertIn("Abmahner-Wächter: gemini: Aktivität act-9z87: Gemini-Antwort ungültig", err)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual((finding["id"], finding["status"], finding["schritt"]),
+                         ("act-9z87", "fehler", "gemini"))
         self.assertEqual(self.clients.alerts, [])
         for secret in self.SECRETS:
             self.assertNotIn(secret, err)
@@ -1606,6 +1608,98 @@ class A1eNetz(Base):
             self.assertEqual(clients.http_get("https://firma-t.example"), "")
             self.assertIsNone(clients.http_head("https://firma-t.example"))
             self.assertFalse(w.impressum_belegt(clients, "firma-t.example", "Max", "Firma T GmbH"))
+
+
+class A1fGiftig(Base):
+    GIFT_DATUM = "2026-11-02T10:00:00+01:00"
+    GUT_DATUM = "2026-11-02T11:00:00+01:00"
+    BETREFF = ("Abmahnung: Gift GmbH mahnt wegen Newsletter-Versand an info@gift.example "
+               "und weitere Adressen ab")
+
+    def _setup(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("gift-1", self.GIFT_DATUM, self.BETREFF, "Text"),
+            act("gut-1", self.GUT_DATUM, "Abmahnung: Firma A", "Firma A mahnt ab"),
+        ]
+        self.clients.gemini = {
+            "gift-1": {"faelle": "kaputt"},
+            "gut-1": gemini_fall("abmahnung", person(
+                "abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"])),
+        }
+
+    def _failures(self):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT activity_id, count, last_step FROM activity_failures").fetchall()
+        finally:
+            con.close()
+
+    def _stderr(self, fn):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = fn()
+        return code, buf.getvalue()
+
+    def test_zwei_abbrueche_dritter_lauf_springt_mit_einem_alarm(self):
+        self._setup()
+        code, err = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.cursor(), "2026-01-01T00:00:00+00:00")
+        self.assertIn("Abmahner-Wächter: gemini: Aktivität gift-1: Gemini-Antwort ungültig", err)
+        self.assertEqual(len(self.clients.alerts), 1)
+        code, err = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.cursor(), "2026-01-01T00:00:00+00:00")
+        self.assertEqual(len(self.clients.alerts), 1)
+        code, err = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.cursor(), self.GUT_DATUM)
+        self.assertEqual(len(self.clients.alerts), 2)
+        self.assertEqual(
+            self.clients.alerts[1],
+            f"Abmahner-Wächter: Aktivität gift-1 ({self.GIFT_DATUM}, "
+            f"Betreff {self.BETREFF[:80]}) lässt sich nicht auswerten (gemini). "
+            "Bitte von Hand prüfen.")
+        self.assertEqual(sorted(self.clients.blocked), ["firma-a.example", "x@firma-a.example"])
+        self.assertEqual(self._failures(), [("gift-1", 3, "gemini")])
+        code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.clients.alerts), 2)
+
+    def test_dry_run_schreibt_fehler_und_laeuft_weiter(self):
+        self._setup()
+        code, err = self._stderr(lambda: w.run(self.cfg, self.clients, dry_run=True))
+        self.assertEqual(code, 0)
+        self.assertIn("Abmahner-Wächter: gemini: Aktivität gift-1: Gemini-Antwort ungültig", err)
+        findings = {f["id"]: f for f in self.dryrun_report()["activities"]}
+        self.assertEqual(findings["gift-1"]["status"], "fehler")
+        self.assertEqual(findings["gift-1"]["schritt"], "gemini")
+        self.assertEqual(findings["gift-1"]["date"], self.GIFT_DATUM)
+        self.assertEqual(findings["gut-1"]["status"], "eindeutig")
+        self.assertEqual(self.clients.alerts, [])
+        self.assertEqual(self._failures(), [])
+        self.assertEqual(self.clients.blocked, [])
+
+    def test_gemini_ohne_nachdenken_und_text_gekuerzt(self):
+        gesehen = {}
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen["body"] = body
+            return 200, {"candidates": [{"content": {"parts": [{"text": '{"faelle": []}'}]}}]}
+
+        betreff = "Abmahnung: Gift GmbH mahnt ab"
+        with patch("abmahner_waechter._http_json", fake):
+            result = w.Clients(self.cfg).gemini_classify(betreff + "\n" + "x" * 20000)
+        self.assertEqual(result, {"faelle": []})
+        gen = gesehen["body"]["generationConfig"]
+        self.assertEqual(gen["thinkingConfig"], {"thinkingBudget": 0})
+        angehaengt = gesehen["body"]["contents"][0]["parts"][0]["text"].split("\n\n", 1)[1]
+        self.assertTrue(angehaengt.startswith(betreff + "\n"))
+        self.assertEqual(len(angehaengt), 8000)
 
 
 if __name__ == "__main__":

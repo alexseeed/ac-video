@@ -1,12 +1,17 @@
 # Abmahner-Wächter
 
 Stündlicher Server-Job plus 15-Minuten-Air-Job. Liest neue Aktivitäten beim
-Kanzlei-Lead im CRM, erkennt Abmahner per Gemini, belegt Mail/Domain,
-sperrt eindeutige Fälle hart (Instantly, optional Agentur-DB), löscht ihre
-ac-video-Videos direkt und ihre Pitchlane-Videos über eine Warteschlange.
-Technisches geht per `ops-alert` nur ins Journal; nur vier
-Handlungsmeldungen erreichen Menschen (siehe Meldungen). Der Job fällt
-nie still aus: Totmann-Prüfung plus Notfall-Unit (siehe Betrieb).
+Kanzlei-Lead im CRM (mit 24-h-Überlappung, entdoppelt über
+`processed_activities`), erkennt Abmahner per Gemini, belegt Mail/Domain
+(CRM, Feeder-DB, Instantly-Suche, Websuche, Impressum), sperrt **zuerst**
+jede belegte Partei hart (Instantly, Agentur-DB, LeadCore, CRM) und sucht
+**danach** erst ihre Videos: ac-video-Videos löscht er direkt,
+Pitchlane-Videos über eine Warteschlange. Sperrfehler werden nie
+aufgegeben (`pending_blocks`, Retry jeden Lauf); Suchfehler ebenso
+(`pending_video_search`). Technisches geht per `ops-alert` nur ins
+Journal; Handlungsmeldungen erreichen Menschen (siehe Meldungen). Der Job
+fällt nie still aus: Totmann-Prüfung (Lauf- und Verify-Stempel) plus
+Notfall-Unit (siehe Betrieb).
 
 ## Dateien
 
@@ -14,13 +19,19 @@ nie still aus: Totmann-Prüfung plus Notfall-Unit (siehe Betrieb).
   [--dry-run] [--since ISO]`, `queue-export`, `queue-report` (JSON auf
   stdin), `verify`, `tick` (run, dann verify, Exit ≠ 0 wenn eins scheitert),
   `totmann` (stiller Check, nur bei Ausfall Exit 1 + Alarm),
-  `sperren --datei <json> [--dry-run]` (Nachtrag aus `{"eindeutig": [...]}`).
+  `sperren --datei <json> [--dry-run]` (Nachtrag aus `{"eindeutig": [...]}`),
+  `air-login-fehlt` (nur vom Air-Job: Abmelde-Meldung).
 - `suppress_pg.py` – läuft im Container `agency-anreicherung-api` (dortiges
-  `psycopg` + `SUPABASE_DB_URL`), parametrisierte Agentur-Sperre.
+  `psycopg` + `SUPABASE_DB_URL`), parametrisierte Agentur-Sperre und
+  `list_legal`-Lesung für die Instantly-Nachprüfung.
 - `air/pitchlane_delete.mjs` – Air-Job, nur Node-eingebaut. Holt die
   Warteschlange per ssh (ohne Shell, argv), wartet auf Pitchlane-Origin +
   `readyState`, löscht im eigenen Chrome-Tab je Video einzeln per
-  `DELETE /api/videos/<id>`, meldet zurück.
+  `DELETE /api/videos/<id>`, meldet zurück. Bei leerer Queue prüft er
+  höchstens 1×/24 h (Stempel in
+  `~/ac-video-worker/data/abmahner-pitchlane-login.json`) den
+  Pitchlane-Login im eigenen Tab und meldet `air-login-fehlt`, wenn das
+  Dashboard-Token fehlt oder abgelaufen ist.
 - `air/com.agentur-consulting.abmahner-pitchlane.plist` – LaunchAgent-Vorlage
   (15 Min, nur Vorlage, nicht installiert).
 - `deploy/abmahner-waechter.service`, `deploy/abmahner-waechter.timer` –
@@ -34,18 +45,23 @@ nie still aus: Totmann-Prüfung plus Notfall-Unit (siehe Betrieb).
 
 ## Env (`/etc/abmahner-waechter.env`, 0600, setzt der Controller)
 
-Pflicht für `run`: `CRM_API_BASE`, `CRM_API_KEY`, `KANZLEI_LEAD_ID`,
+Pflicht für `run`/`tick`: `CRM_API_BASE`, `CRM_API_KEY`, `KANZLEI_LEAD_ID`,
 `GEMINI_API_KEY`, `INSTANTLY_API_KEY`, `PITCHLANE_API_KEY`, `MUX_TOKEN_ID`,
-`MUX_TOKEN_SECRET`, `AC_VIDEO_DB`, `AC_VIDEO_GIF_DIR`. Optional:
-`GEMINI_MODEL` (Standard `gemini-3.8-flash`), `AC_VIDEO_PUBLIC_BASE`,
-`FEEDER_STATE_DBS` (kommagetrennt, nur lesend), `AGENCY_PY_CMD` (z. B.
-`docker exec -i agency-anreicherung-api python3`),
+`MUX_TOKEN_SECRET`, `AC_VIDEO_DB`, `AC_VIDEO_GIF_DIR`,
+`CRM_BLOCK_STATUS_ID` (Blacklist-Status, z. B. `stat_c4pf…`),
+`AGENCY_PY_CMD` (z. B. `docker exec -i agency-anreicherung-api python3`),
+`LEADCORE_PSQL_CMD` (z. B. `docker exec -i -u postgres leadcore-pg psql
+-X -q -v ON_ERROR_STOP=1 -d leadcore`). Pflicht für `verify`:
+`STATE_DIR`, `PITCHLANE_API_KEY`, `INSTANTLY_API_KEY`, `AGENCY_PY_CMD`.
+Optional: `GEMINI_MODEL` (Standard `gemini-3.8-flash`),
+`AC_VIDEO_PUBLIC_BASE`, `FEEDER_STATE_DBS` (kommagetrennt, nur lesend),
+`CRM_LEGAL_FIELD` (z. B. `custom.cf_legal_block_reason`: bekommt
+`Abmahnung <TT.MM.JJJJ> (abmahner-waechter)`),
 `STATE_DIR` (Standard `/var/lib/abmahner-waechter`), `OPS_ALERT_BIN`,
-`TOTMANN_STUNDEN` (Standard `2.5`), `CRM_BLOCK_STATUS_ID` (leer = aus:
-keine CRM-Sperre; gesetzt: Abmahner-Leads bekommen diesen Status).
-Air-Job: `ABMAHNER_SSH` (ssh-Basisbefehl bis zum Skript), `ABMAHNER_CDP`
-(Standard `http://127.0.0.1:9222`). Fehlt eine Pflichtvariable: Exit 1 mit
-Namen, nie Werten.
+`TOTMANN_STUNDEN` (Standard `2.5`). Air-Job: `ABMAHNER_SSH`
+(ssh-Basisbefehl bis zum Skript), `ABMAHNER_CDP` (Standard
+`http://127.0.0.1:9222`). Fehlt eine Pflichtvariable: Exit 1 mit Namen,
+nie Werten.
 
 ## Betrieb
 
@@ -57,22 +73,42 @@ Namen, nie Werten.
 3. Air: Chrome mit Remote-Debugging (`--remote-debugging-port=9222`) und
    eingeloggtem Pitchlane-Dashboard; LaunchAgent laden. Ohne Login/Chrome:
    keine Löschung, Exit ≠ 0, Aufträge werden nach 2 h neu vergeben.
-4. Zustand: `STATE_DIR/state.sqlite` (Cursor, Queue, Alarme, Stempel),
-   `STATE_DIR/protokoll.csv` (jede Löschung, vor dem Löschen geschrieben),
-   Backups unter `<db-ordner>/backups/`.
+4. Zustand: `STATE_DIR/state.sqlite` (Cursor, `processed_activities`,
+   `pitchlane_queue`, `pending_blocks`, `pending_video_search`,
+   `unklar_fragen`, Alarme, Stempel), `STATE_DIR/protokoll.csv` (jede
+   Löschung, vor dem Löschen geschrieben), Backups unter
+   `<db-ordner>/backups/`.
+
+## Ablauf je Lauf (Echtbetrieb)
+
+1. Offene `pending_blocks` abarbeiten (Retry bis zur bestätigten Sperre
+   in allen Zielen), dann offene `pending_video_search`, dann fällige
+   `unklar_fragen` (gleicher Text, `ops-alert` lässt 1×/24 h durch).
+2. Aktivitäten ab Cursor − 24 h lesen (Cursor nie über jetzt),
+   verarbeitete IDs überspringen. Je Aktivität: Gemini-Einordnung
+   (Schema mit `enum`, Antwort normalisiert), Beleg je Partei, jede
+   belegte Partei sofort sperren (mit Read-back), dann Video-Suche.
+3. Erkennungsfehler (CRM-Lesen, Gemini, Instantly-Suche) zählen je
+   Aktivität: beim 3. Fehlschlag einmal fragen und überspringen.
+   Sperr-/Löschfehler werden nie übersprungen (Pending-Tabellen).
+4. Solange `pending_blocks` nicht leer ist: kein `last_success_at`,
+   Exit ≠ 0. `tick` fährt danach `verify`: erst 6-h-Prüfung
+   (inkl. `failed`), dann erledigte Löschungen (Suche + HEAD), dann
+   1×/Tag alle `legal_%`-Werte gegen die Instantly-Blockliste;
+   danach `meta.verify_success_at`.
 
 ## Totmann (nie still ausfallen)
 
-Jeder vollständig erfolgreiche `run` (Echtbetrieb, Exit 0) setzt
-`meta.last_success_at`; ein Fund ohne bestätigte Sperre (Instantly,
-Agentur-DB, ggf. CRM) ist ein Fehler (Exit ≠ 0, Cursor steht). `tick`
-setzt beim ersten Start `meta.installed_at`. `totmann` (Timer stündlich
-um :30, plus `OnFailure` der Haupt-Unit) alarmiert per
-`ops-alert --handlung`, wenn der letzte Erfolg länger als
-`TOTMANN_STUNDEN` her ist — im Erstbetrieb erst, wenn der Timer selbst
-so lange läuft. Schlägt `totmann` fehl (z. B. Skript kaputt), greift
-per `OnFailure` die Notfall-Unit ohne Python. Gleicher Text geht max.
-1× je 24 h raus (`ops-alert`-Drossel), täglich erneut bis zur Heilung.
+Jeder vollständig erfolgreiche `run` (Echtbetrieb, Exit 0, keine offenen
+Sperren) setzt `meta.last_success_at`. `tick` setzt beim ersten Start
+`meta.installed_at`. `totmann` (Timer stündlich um :30, plus `OnFailure`
+der Haupt-Unit) alarmiert per `ops-alert --handlung`, wenn der letzte
+Erfolg länger als `TOTMANN_STUNDEN` her ist — im Erstbetrieb erst, wenn
+der Timer selbst so lange läuft — oder wenn `meta.verify_success_at`
+älter als 26 h ist (bzw. nach 26 h noch nie gesetzt wurde). Schlägt
+`totmann` fehl (z. B. Skript kaputt), greift per `OnFailure` die
+Notfall-Unit ohne Python. Gleicher Text geht max. 1× je 24 h raus
+(`ops-alert`-Drossel), täglich erneut bis zur Heilung.
 
 ## Rückweg
 
@@ -90,47 +126,88 @@ per `OnFailure` die Notfall-Unit ohne Python. Gleicher Text geht max.
   geht nur im Browser mit der Dashboard-Sitzung. Nie `DELETE
   /api/campaigns/<id>/videos` (löscht die ganze Kampagne).
 - Im CDP nur `Runtime.evaluate` nutzen; `Fetch.enable` crasht Chrome 155+.
-- PDF-Anhänge werden nicht gelesen (`shortcut` im Code); meldet Gemini
-  nichts, bleibt der Fall unklar und geht per Alarm raus.
+- PDF-Anhänge werden nicht gelesen (`shortcut` im Code); stattdessen greift
+  das Rückfallnetz (siehe „Was ignoriert wird“).
 - `cal.meetergo.com` u. ä. Plattform-Subdomains zählen nie als Treffer der
   Hauptdomain und nie als belegte Domain; Freemail-Domains werden nie als
   Domain gesperrt/gesucht (bei Freemail-Mail nur die Mail, keine Kandidaten).
+- Ausgeschlossen (nie Sperre, nie Beleg): `EXCLUDED_DOMAINS` (exakt und als
+  Subdomain) plus Domain-Labels `rechtsanwalt|anwalt|anwaelte|kanzlei|
+  inkasso|justiz|gericht` — Teilstrings wie `albrecht-media.de` bleiben
+  gültig.
 - `tick` läuft im Timer: `verify` läuft auch, wenn `run` scheitert.
 - Pitchlane-404 beim Löschen gilt als erledigt (danach `verify` per Suche);
-  nach 5 Fehlern Status `failed` mit einmaligem Alarm, kein weiterer Export.
+  nach 5 Fehlern Status `failed` mit Handlungsmeldung, kein weiterer
+  Export, aber Zählung in der 6-h-Prüfung.
 - `verify` prüft erledigte Pitchlane-Löschungen per Suche + HEAD auf den
   gespeicherten Pitchlane-Link (nur HEAD, kein Viewer-Ereignis).
+- CRM-Sperre trifft nur exakte Treffer (Kontakt-Mail, Mail-Domain, Host
+  von `lead.url`); der Kanzlei-Lead wird nie angefasst. Anwaltskanzleien
+  in eigener Sache bleiben über `EXCLUDED_DOMAINS` ausgenommen.
+- LeadCore bekommt von Mails nur den sha256-Hash (nie Klartext).
+
+## Was ignoriert wird
+
+Still ignoriert (`ignoriert`, Cursor rückt vor, kein Alarm): Aktivitäten
+ohne Abmahner-Person (Anwalt/Inkasso/Gericht/Dienstleister/Kunde/wir,
+DSGVO/Rückforderung/Forderung/Sonstiges) — **außer** das Rückfallnetz
+greift: Enthält Betreff/Text `abmahn|unterlassung|unzulässige
+E-Mail-Werbung|spam|Zustellung einer Nachricht|rechtsanwaltliche
+Vertretung` oder hängt ein PDF an, geht einmal die Rückfall-Frage raus
+(Handlung, `rueckfall`). Unbelegte Abmahner-Personen sind nie still:
+sie werden als unklare Frage gestellt (täglich wiederholt).
 
 ## Meldungen
 
 Regel: In „Benachrichtigungen“ landet nur, wozu ein Mensch konkret etwas
-tun muss — einmal, als normaler deutscher Satz mit dem konkreten Schritt
-und einem Link. Alles Technische (Fehler, `verify`-Abweichungen,
-Pitchlane-Fehler) geht per `ops-alert` ohne Flag nur ins Journal,
-Drosselung wie bisher.
+tun muss — als normaler deutscher Satz mit dem konkreten Schritt und
+einem Link. Alles Technische (Fehler, gedrosselte Warnungen) geht per
+`ops-alert` ohne Flag nur ins Journal. `ops-alert` lässt denselben Text
+höchstens 1× je 24 h durch; alle Meldungen unten gehen mit
+`ops-alert --handlung "<Satz>"` an Menschen:
 
-Nur diese vier Meldungen gehen mit `ops-alert --handlung "<Satz>"` an
-Menschen (`ops-alert` lässt denselben Text höchstens 1× je 24 h durch):
-
-- Unklarer Abmahner (einmal je Partei): „Neue Abmahnung von \<Partei>:
-  Ich finde keine eindeutige Website. Bitte prüfe, ob \<Kandidat> zu
-  \<Partei> gehört, und antworte im Chat mit Ja oder Nein: \<Link>“
-  (mehrere Kandidaten: „eine dieser Websites: a, b“; ohne Kandidat:
-  „Bitte nenne mir die Website von \<Partei>“).
-- Nicht auswertbare Aktivität (einmal, beim 3. Fehlschlag): „Eine
-  Nachricht der Kanzlei vom \<TT.MM.JJJJ> („\<Betreff, max. 60
+- Unklarer Abmahner (je Partei, täglich wiederholt bis zur Antwort):
+  „Neue Abmahnung von \<Partei>: Ich finde keine eindeutige Website.
+  Bitte prüfe, ob \<Kandidat> zu \<Partei> gehört, und antworte im Chat
+  mit Ja oder Nein: \<Link>“ (mehrere Kandidaten: „eine dieser
+  Websites: a, b“; ohne Kandidat: „Bitte nenne mir die Website von
+  \<Partei>“).
+- Rückfall-Frage (einmal je Nachricht): „In einer Nachricht der Kanzlei
+  vom \<TT.MM.JJJJ> („\<Betreff>“) könnte eine Abmahnung stehen, ich
+  finde aber keinen Abmahner. Bitte prüfe sie und nenne mir Name und
+  Website: \<Link>“.
+- Nicht auswertbare Aktivität (einmal, beim 3. Erkennungs-Fehlschlag):
+  „Eine Nachricht der Kanzlei vom \<TT.MM.JJJJ> („\<Betreff, max. 60
   Zeichen>“) konnte ich nicht auswerten. Bitte prüfe, ob darin eine
   neue Abmahnung steht: \<Link>“.
+- Sperre fehlt (Eintrag in `pending_blocks` älter als 2 h, täglich bis
+  zur Heilung): „Abmahner \<Partei> ist erkannt, aber noch nicht
+  überall gesperrt. Bitte schreib im Master-Chat: „Abmahner-Sperre
+  prüfen“.“
 - Totmann (Wächter steht, täglich bis zur Heilung): „Der
   Abmahner-Wächter auf dem Server läuft seit über zwei Stunden nicht
   mehr. Neue Abmahner werden gerade nicht automatisch gesperrt und ihre
   Videos nicht gelöscht. Bitte schreib im Master-Chat:
-  „Abmahner-Wächter prüfen“.“
-- Air-Blockade (Pitchlane-Auftrag älter als 6 h, täglich bis zur
-  Heilung, keine Entwarnung): „Auf dem Air konnten seit über sechs
-  Stunden keine Pitchlane-Videos von Abmahnern gelöscht werden. Bitte
-  öffne auf dem MacBook Air Chrome und melde dich bei Pitchlane an:
-  https://app.pitchlane.com“.
+  „Abmahner-Wächter prüfen“.“ — sowie bei altem Verify-Stempel (> 26 h):
+  „Der Abmahner-Wächter konnte seit über 26 Stunden nicht mehr prüfen,
+  ob Sperren und Löschungen noch bestehen. Bitte schreib im
+  Master-Chat: „Abmahner-Wächter prüfen“.“
+- Air-Blockade (Pitchlane-Auftrag inkl. `failed` älter als 6 h, täglich
+  bis zur Heilung, keine Entwarnung): „Auf dem Air konnten seit über
+  sechs Stunden keine Pitchlane-Videos von Abmahnern gelöscht werden.
+  Bitte öffne auf dem MacBook Air Chrome und melde dich bei Pitchlane
+  an: https://app.pitchlane.com“.
+- Air abgemeldet (Login-Check bei leerer Queue, täglich): „Pitchlane
+  ist auf dem MacBook Air abgemeldet. Bitte öffne dort Chrome und melde
+  dich an: https://app.pitchlane.com“.
+- Gescheiterte Löschung (einmal beim 5. Fehlversuch): „Das
+  Pitchlane-Video \<id> (\<Partei>) konnte nach 5 Versuchen nicht
+  gelöscht werden. Bitte lösche es von Hand: \<Link>“.
+- Löschung unvollständig (`verify`, täglich bis zur Heilung):
+  „Abmahner-Wächter: Löschung unvollständig – …“.
+- Instantly-Lücke (`verify`, nur wenn etwas fehlte): „Ein gesperrter
+  Abmahner fehlte auf der Instantly-Sperrliste und wurde wieder
+  eingetragen.“
 
 Link: `KANZLEI_LEAD_URL`, Standard
 `https://app.agentur-consulting.de/crm/leads/<KANZLEI_LEAD_ID>`.

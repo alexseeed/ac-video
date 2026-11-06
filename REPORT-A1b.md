@@ -265,3 +265,77 @@
   tröpfelt, hält noch `urlopen` selbst fest — fängt nur der
   systemd-Backstop (50 min); Leseschleife und Größenlimits
   decken alles ab Antwortbeginn ab.
+
+## Nachtrag A1j: Befunde der unabhängigen Prüfung (06.11.)
+
+Quelle: Workflow-Prüfung (5 Prüfer + 5 Skeptiker), Abschnitte
+„Zuständig: ac-video“. Umsetzung vertikal je Punkt (TDD: erst rot, dann
+grün), ein Commit je Punkt (`c7f1f39`…`072309a` auf
+`muse/abmahner-waechter`).
+
+- P1 Sperren vor Video-Suche: `_sperren` läuft je belegter Partei vor
+  `find_ac_hits`/`find_pitchlane_hits`; Pitchlane-Ausfall verhindert die
+  Sperre nicht mehr.
+- P2 Sperrfehler nie aufgeben: neue Tabellen `pending_blocks` und
+  `pending_video_search`; jeder `run` arbeitet sie zuerst ab. Solange
+  `pending_blocks` nicht leer ist: kein `last_success_at`, Exit ≠ 0.
+  Gift-Logik (3 Läufe → überspringen) nur noch für Erkennungsfehler
+  (CRM-Lesen, Gemini, Instantly-Suche); Sperr-/Löschfehler rücken den
+  Cursor vor und werden über Pending erneut versucht. Eintrag älter
+  als 2 h → Handlungsmeldung „Abmahner-Sperre prüfen“.
+- P3 Mehrere Abmahner: jede belegte Partei einzeln sperren, nur
+  unbelegte als Frage; Fragen in `unklar_fragen`, täglich wiederholt
+  (gleicher Text), Schlüssel je normalisierter Partei.
+- P4 Cursor mit Überlappung: lesen ab Cursor − 24 h, Duplikate über
+  `processed_activities`, Cursor nie über jetzt.
+- P5 CRM-Sperre exakt: Treffer nur bei exakter Mail, exakter
+  Mail-Domain oder exaktem Host von `lead.url` (Volltext nur
+  Kandidaten); je Treffer `PUT` (Status + optional `CRM_LEGAL_FIELD`),
+  ANWALTSFALL-Notiz nur wenn keine da, danach Read-back per GET.
+  `CRM_BLOCK_STATUS_ID` und `AGENCY_PY_CMD` sind Pflicht
+  (`REQUIRED_RUN`), Kanzlei-Lead nie angefasst. CRM-Schreibfehler
+  laufen als Schritt `crm_sperre` (nie Gift).
+- P6 Bestätigung: Instantly-Read-back per GET nach jedem POST;
+  erste `suppress_pg`-stderr-Zeile ins Journal; `verify` prüft 1×/Tag
+  alle `legal_%`-Werte gegen die volle Instantly-Blockliste und trägt
+  Fehlende nach (Handlung nur wenn etwas fehlte). `failed` und
+  Verify-Abweichungen sind Handlungsmeldungen, `failed` zählt in der
+  6-h-Prüfung, Stale-Check läuft vor der Verify-Schleife, eigener
+  Stempel `meta.verify_success_at`, `totmann` meldet auch bei
+  Verify-Stempel älter als 26 h (eigener Satz).
+- P7 Gemini robuster: `enum` für `art`/`rolle`, Normalisierung vor dem
+  Vergleich; Rückfallnetz (Stichwort/PDF, einmal je Nachricht, nur
+  wenn gar keine Abmahner-Person erkannt wurde). README berichtigt.
+- P8 Ausschlüsse nur an Domain-Label-/Wortgrenzen (feste Liste
+  bleibt); Feeder-Suche per SQL-`LIKE` mit `LIMIT 200`, kurze
+  Nadeln/Einzelwörter nur als ganzes Wort, max. 10 Kandidaten;
+  Instantly-`leads/list` als zusätzliche Kandidatenquelle (nur
+  lesend, Fehler = Erkennungsfehler).
+- P9 LeadCore-Sperre: `LEADCORE_PSQL_CMD` (Pflicht), Mails nur als
+  sha256-Hash, Werte als psql-Variablen, SQL per stdin, Read-back
+  `SELECT 1`; `sperren --datei` schreibt LeadCore mit.
+- P10 Air-Login: bei leerer Queue höchstens 1×/24 h Token-Check im
+  eigenen Tab (Stempeldatei auf dem Air), bei fehlendem/abgelaufenem
+  Token `air-login-fehlt` → Handlungsmeldung; Tab immer zu, Token nie
+  ausgegeben. Neuer CLI-Befehl `air-login-fehlt`.
+- Doku: README (Ablauf, Pflicht-Env, Tabellen, Meldungen, was
+  ignoriert wird) nachgetragen. Units unverändert (Fristen bleiben
+  `TimeoutStartSec`).
+- Tests: je Punkt rot/grün an bestehenden Nahtstellen; 9 alte Tests
+  an den neuen Vertrag angepasst (Reihenfolge, Pending statt
+  Cursor-Stehen, Exakt-Treffer, Handlungs- statt Journalmeldungen,
+  `alt-09` → `rueckfall` wegen „Keine Abmahnung“ im Text).
+  `python3 -m unittest discover -s ops/abmahner/test` 152/152,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 13/13.
+- Controller: Skript + `suppress_pg.py` + Air-Job deployen; Env um
+  `CRM_BLOCK_STATUS_ID` (Blacklist-Status), `AGENCY_PY_CMD`,
+  `LEADCORE_PSQL_CMD` und optional `CRM_LEGAL_FIELD` ergänzen; keine
+  Unit-Änderung nötig. Ungeprüft: echte CRM-Suche/PUT/GET/Notiz
+  (Formate `notes`, `email:"@domain"`), echte Instantly-Antwortformen
+  (GET/POST/`leads/list`), echtes LeadCore-Schema, echter Auth0-Token-
+  Aufbau (`expiresAt`), echte 24-h-Drossel, echte Timer-Kette.
+  Restrisiken: Schadensersatz-/Unterlassungs-Fälle ohne Personen
+  landen im Rückfallnetz (einmalige Frage); Video-Suchfehler nach
+  bestätigter Sperre sind nur Journal + Pending (kein Totmann);
+  `failed`-Videos brauchen Handlöschung; Anwaltskanzleien in eigener
+  Sache bleiben ausgenommen.

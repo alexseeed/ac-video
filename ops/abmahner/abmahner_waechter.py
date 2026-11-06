@@ -135,6 +135,7 @@ def open_state(state_dir):
     con.execute("""CREATE TABLE IF NOT EXISTS unklar_fragen(
         party_key TEXT PRIMARY KEY, text TEXT NOT NULL,
         first_at TEXT NOT NULL, last_at TEXT NOT NULL)""")
+    con.execute("CREATE TABLE IF NOT EXISTS processed_activities(activity_id TEXT PRIMARY KEY, processed_at TEXT NOT NULL)")
     con.commit()
     return con
 
@@ -938,6 +939,21 @@ def _mark_alerted(con, key):
     con.commit()
 
 
+def _processed(con, activity_id):
+    if not activity_id:
+        return False
+    return con.execute("SELECT 1 FROM processed_activities WHERE activity_id=?",
+                       (activity_id,)).fetchone() is not None
+
+
+def _mark_processed(con, activity_id):
+    if not activity_id:
+        return
+    con.execute("INSERT OR IGNORE INTO processed_activities(activity_id,processed_at) VALUES(?,?)",
+                (activity_id, _iso(_now())))
+    con.commit()
+
+
 def _failure_count(con, activity_id):
     row = con.execute("SELECT count FROM activity_failures WHERE activity_id=?", (activity_id,)).fetchone()
     return row[0] if row else 0
@@ -1249,11 +1265,13 @@ def run(cfg, clients, dry_run=False, since=None):
             _mark_success(con)
             return 0
         bound_dt = _parse_time(bound)
+        fetch_dt = (bound_dt - timedelta(hours=24)) if bound_dt else None
+        fetch_since = _iso(fetch_dt) if fetch_dt else bound
         activities = []
         skip = 0
         while True:
             try:
-                page, has_more = clients.crm_activities(skip, since=bound)
+                page, has_more = clients.crm_activities(skip, since=fetch_since)
             except Exception as err:
                 print(f"Abmahner-Wächter: crm: {err}", file=sys.stderr)
                 if not dry_run:
@@ -1267,7 +1285,7 @@ def run(cfg, clients, dry_run=False, since=None):
         floor = datetime.min.replace(tzinfo=timezone.utc)
         fresh = sorted(
             (a for a in activities
-             if (_parse_time(a.get("date_created")) or floor) > (bound_dt or floor)),
+             if (_parse_time(a.get("date_created")) or floor) > (fetch_dt or floor)),
             key=lambda a: _parse_time(a.get("date_created")) or floor)
         findings = []
         advanced = None
@@ -1275,6 +1293,8 @@ def run(cfg, clients, dry_run=False, since=None):
         abgebrochen = False
         ctx = {}
         for activity in fresh:
+            if not dry_run and _processed(con, activity.get("id")):
+                continue
             try:
                 process_activity(cfg, clients, con, activity, dry_run, findings, ctx)
             except Exception as err:
@@ -1289,6 +1309,7 @@ def run(cfg, clients, dry_run=False, since=None):
                     # Sperr-/Löschfehler: nie überspringen, pending-Tabellen versuchen erneut
                     _throttled_alert(con, clients, step,
                                      f"Abmahner-Wächter: Fehler bei Aktivität {activity.get('id')} ({activity.get('date_created')}): {err}")
+                    _mark_processed(con, activity.get("id"))
                     advanced = activity.get("date_created")
                     advanced_dt = _parse_time(advanced) or advanced_dt
                     abgebrochen = True
@@ -1301,6 +1322,7 @@ def run(cfg, clients, dry_run=False, since=None):
                     findings.append({"id": activity.get("id"), "subject": activity.get("subject"),
                                      "date": activity.get("date_created"), "status": "übersprungen",
                                      "schritt": step})
+                    _mark_processed(con, activity.get("id"))
                     advanced = activity.get("date_created")
                     advanced_dt = _parse_time(advanced) or advanced_dt
                     continue
@@ -1308,6 +1330,8 @@ def run(cfg, clients, dry_run=False, since=None):
                 _throttled_alert(con, clients, step,
                                  f"Abmahner-Wächter: Fehler bei Aktivität {activity.get('id')} ({activity.get('date_created')}): {err}")
                 return 1
+            if not dry_run:
+                _mark_processed(con, activity.get("id"))
             advanced = activity.get("date_created")
             advanced_dt = _parse_time(advanced) or advanced_dt
         if dry_run:
@@ -1316,6 +1340,9 @@ def run(cfg, clients, dry_run=False, since=None):
                 json.dump({"ts": stamp, "since": bound, "activities": findings}, fh, ensure_ascii=False, indent=1)
             return 0
         if advanced:
+            jetzt = _now()
+            if advanced_dt and advanced_dt > jetzt:
+                advanced, advanced_dt = _iso(jetzt), jetzt
             old = get_cursor(con)
             old_dt = _parse_time(old) if old else None
             if old is None or (advanced_dt and (old_dt is None or advanced_dt > old_dt)):

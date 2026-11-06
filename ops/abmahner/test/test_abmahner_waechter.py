@@ -1413,7 +1413,7 @@ class A1dCrmPaging(Base):
         findings = {f["id"]: f for f in self.dryrun_report()["activities"]}
         self.assertEqual(set(findings), {"pg-1", "pg-2"})
         self.assertEqual([c[0] for c in calls], [0, 1])
-        self.assertEqual({c[1] for c in calls}, {"2026-01-01T00:00:00+00:00"})
+        self.assertEqual({c[1] for c in calls}, {"2025-12-31T00:00:00+00:00"})
 
     def test_untergrenze_landert_in_url(self):
         import urllib.parse
@@ -2380,6 +2380,38 @@ class A1jMehrereAbmahner(Base):
         self.assertEqual(self.clients.alerts[1], erster)
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(len(self.clients.alerts), 2)
+
+
+class A1jCursorUeberlappung(Base):
+    def test_spaete_mail_unter_cursor_wird_trotzdem_verarbeitet(self):
+        self.set_cursor("2026-11-02T10:00:00+01:00")
+        self.make_ac_db([])
+        thread = act("thread-1", "2026-11-02T10:00:00.001+01:00", "Thread", "Thread")
+        self.clients.activities = [thread]
+        self.clients.gemini = {"thread-1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma T GmbH", mails=["t@firma-t.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00.001+01:00")
+        mail = act("mail-1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma M", "Firma M mahnt ab")
+        self.clients.activities = [thread, mail]
+        self.clients.gemini["mail-1"] = gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma M GmbH", mails=["m@firma-m.example"]))
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["firma-m.example", "firma-t.example",
+                          "m@firma-m.example", "t@firma-t.example"])
+
+    def test_cursor_nie_ueber_jetzt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        spaet = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        self.clients.activities = [
+            act("f1", spaet, "Abmahnung: Firma F", "Firma F mahnt ab")]
+        self.clients.gemini = {"f1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma F GmbH", mails=["f@firma-f.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        cursor_dt = datetime.fromisoformat(self.cursor())
+        self.assertLessEqual(cursor_dt, datetime.now(timezone.utc) + timedelta(seconds=5))
 
 
 if __name__ == "__main__":

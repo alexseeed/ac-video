@@ -3,11 +3,12 @@
 
 Nur Standardbibliothek. Schlüsselwerte werden nie ausgegeben, geloggt oder
 protokolliert. Aufruf: run [--dry-run] [--since ISO] | queue-export |
-queue-report | verify | tick | sperren --datei <json> [--dry-run].
+queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run].
 Nahtstellen für Tests: run(), queue_export(), queue_report(), verify(),
-tick(), sperren() mit injizierten Clients; SQLite-Dateien echt.
+tick(), totmann(), sperren() mit injizierten Clients; SQLite-Dateien echt.
 """
 import base64
+import contextlib
 import csv
 import json
 import os
@@ -56,8 +57,14 @@ LEGAL_FORMS = re.compile(r"\b(gmbh|ug|e\.k\.|ek|haftungsbeschr.nkt|gbr|ohg|kg|ag
 RELEVANT_ARTEN = {"abmahnung", "unterlassung_werbung", "schadensersatz_spam"}
 MAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 CLAIM_TIMEOUT = timedelta(hours=2)
-STALE_AFTER = timedelta(hours=24)
+PITCHLANE_STALE_AFTER = timedelta(hours=6)
 ALERT_THROTTLE = timedelta(hours=1)
+TOTMANN_STUNDEN_DEFAULT = 2.5
+TOTMANN_TEXT = ("Der Abmahner-Wächter auf dem Server läuft seit über zwei Stunden nicht mehr. "
+                "Neue Abmahner werden gerade nicht automatisch gesperrt und ihre Videos nicht gelöscht. "
+                "Bitte schreib im Master-Chat: „Abmahner-Wächter prüfen“.")
+AIR_TEXT = ("Auf dem Air konnten seit über sechs Stunden keine Pitchlane-Videos von Abmahnern gelöscht werden. "
+            "Bitte öffne auf dem MacBook Air Chrome und melde dich bei Pitchlane an: https://app.pitchlane.com")
 
 
 def _now():
@@ -70,7 +77,7 @@ def _parse_time(value):
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
-        return None
+        return None  # kein Datum → Aufrufer werten als unbekannt (Floor/kein Stempel)
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
@@ -125,6 +132,21 @@ def set_cursor(con, value):
     con.commit()
 
 
+def _meta_get(con, key):
+    row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def _meta_set(con, key, value):
+    con.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value))
+    con.commit()
+
+
+def _mark_success(con):
+    _meta_set(con, "last_success_at", _iso(_now()))
+
+
 RETRY_PAUSES = (2, 6)
 
 
@@ -156,7 +178,7 @@ def _http_json(method, url, headers=None, body=None, timeout=30):
             try:
                 payload = json.loads(err.read().decode("utf-8", "replace") or "null")
             except ValueError:
-                payload = None
+                payload = None  # Fehlerbody kein JSON → nur der Status zählt weiter
             if err.code != 429 and not 500 <= (err.code or 0) <= 599:
                 return err.code, payload
             last = (err.code, payload)
@@ -203,6 +225,15 @@ class Clients:
             raise StepError("crm", f"CRM-Leadsuche: HTTP {status}")
         return data.get("data", [])
 
+    def crm_lead_set_status(self, lead_id, status_id):
+        base = self.cfg["CRM_API_BASE"].rstrip("/")
+        url = f"{base}/lead/{urllib.parse.quote(str(lead_id))}/"
+        token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
+        status, _ = _http_step("crm", "PUT", url, {"Authorization": f"Basic {token}"},
+                               {"status_id": status_id})
+        if status != 200:
+            raise StepError("crm", f"CRM-Statussperre: HTTP {status}")
+
     def gemini_classify(self, text):
         person = {"type": "OBJECT", "properties": {
             "name": {"type": "STRING"}, "firma": {"type": "STRING"},
@@ -245,7 +276,7 @@ class Clients:
         try:
             raw = data["candidates"][0]["content"]["parts"][0]["text"]
         except (KeyError, IndexError):
-            return []
+            raise StepError("gemini", "Gemini-Antwort ungültig")
         found = re.findall(r"(?:https?://)?(?:www\.)?([A-Za-z0-9.-]+\.[A-Za-z]{2,})", raw)
         return [d.lower() for d in found[:3]]
 
@@ -255,7 +286,7 @@ class Clients:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 return resp.read(800000).decode("utf-8", "ignore")
         except Exception:
-            return ""
+            return ""  # nur Impressum-Abruf: Fehler heißt „kein Beleg", nie Abbruch
 
     def http_head(self, url):
         req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "abmahner-check bot"})
@@ -263,9 +294,9 @@ class Clients:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 return resp.status
         except urllib.error.HTTPError as err:
-            return err.code
+            return err.code  # Status ist Datum: Aufrufer vergleichen gegen 404
         except Exception:
-            return None
+            return None  # Netzfehler: Aufrufer werten None als Fehler (ungleich 404)
 
     def instantly_block(self, value):
         status, data = _http_step("instantly", "POST", "https://api.instantly.ai/api/v2/block-lists-entries",
@@ -325,7 +356,7 @@ class Clients:
         try:
             data = json.loads((proc.stdout or b"").decode("utf-8", "replace"))
         except ValueError:
-            return None
+            return None  # altes Container-Skript ohne Zählung: Sperre gilt (Exit 0), Zahl fehlt
         if not isinstance(data, dict):
             return None
         counts = {key: data.get(key) for key in ("inserted", "upgraded", "unchanged")}
@@ -518,7 +549,7 @@ def _feeder_candidates(cfg, name, firma):
                 try:
                     data = json.loads(blob or "{}")
                 except ValueError:
-                    continue
+                    continue  # kaputte Feeder-Zeile: nur diese Kandidatenprüfung entfällt
                 if isinstance(data, dict):
                     fields += " ".join(str(data.get(k) or "") for k in
                                        ("imprint_geschaeftsfuehrer", "company_name", "email_final")).lower() + " "
@@ -602,7 +633,7 @@ def _host_of(value):
     try:
         host = urllib.parse.urlsplit(text if "://" in text else "//" + text).hostname or ""
     except ValueError:
-        return ""
+        return ""  # kein Host parsbar → kein Treffer
     host = host.lower().rstrip(".")
     return host[4:] if host.startswith("www.") else host
 
@@ -655,7 +686,7 @@ def find_ac_hits(cfg, mails, domains):
         try:
             doc = json.loads(data or "{}")
         except ValueError:
-            continue
+            continue  # kaputte Video-Zeile: nur dieser Treffervergleich entfällt
         match = _match_values(_row_strings(doc.get("variables"), doc.get("originalRow")), mails, domains)
         if match:
             hits.append({"system": "ac-video", "campaign": camp, "video": vid, "shortId": short,
@@ -757,10 +788,8 @@ def _ac_delete(cfg, clients, hit):
         status = clients.mux_delete(hit["muxAssetId"])
         if status not in (204, 404):
             raise StepError("mux", f"Mux-Löschung: HTTP {status}")
-    try:
+    with contextlib.suppress(FileNotFoundError):  # GIF schon weg (Wiederholung): wie Mux-404 Erfolg
         os.remove(os.path.join(cfg["AC_VIDEO_GIF_DIR"], hit["shortId"] + ".gif"))
-    except FileNotFoundError:
-        pass
     con = sqlite3.connect(cfg["AC_VIDEO_DB"])
     try:
         con.execute("DELETE FROM outbox WHERE event_id IN (SELECT id FROM events WHERE video_id=?)", (hit["video"],))
@@ -775,8 +804,25 @@ def _ac_delete(cfg, clients, hit):
         raise RuntimeError(f"ac-video-Link liefert HEAD {head} statt 404")
 
 
+def _crm_sperren(cfg, clients, record):
+    """CRM-Leads des Abmahners auf den Sperrstatus setzen; leer = aus."""
+    status_id = (cfg.get("CRM_BLOCK_STATUS_ID") or "").strip()
+    if not status_id:
+        return
+    kanzlei = str(cfg.get("KANZLEI_LEAD_ID") or "")
+    gesehen = set()
+    for abfrage in [f'email:"{m}"' for m in record["mails"]] + list(record["domains"]):
+        for lead in clients.crm_lead_search(abfrage) or []:
+            if not isinstance(lead, dict):
+                continue  # kaputte Lead-Zeile: nur diese Sperre entfällt
+            lid = str(lead.get("id") or "")
+            if not lid or lid == kanzlei or lid in gesehen:
+                continue
+            gesehen.add(lid)
+            clients.crm_lead_set_status(lid, status_id)
+
+
 def _sperren(cfg, clients, activity, record):
-    del cfg
     raw = json.dumps({"partei": _party(record), "datum": activity.get("date_created")}, ensure_ascii=False)
     suppress = getattr(clients, "agency_suppress", None) or clients.psql_suppress
     for mail in record["mails"]:
@@ -785,6 +831,7 @@ def _sperren(cfg, clients, activity, record):
     for domain in record["domains"]:
         clients.instantly_block(domain)
         suppress("domain", domain, raw)
+    _crm_sperren(cfg, clients, record)
 
 
 def _sperren_filter(entry):
@@ -823,8 +870,8 @@ def sperren(cfg, clients, path, dry_run=False):
         except Exception as err:
             try:
                 clients.alert(f"Abmahner-Wächter: Nachtrag-Sperre scheiterte bei {partei}: {err}")
-            except Exception:
-                pass
+            except Exception as alarm_err:  # Alarmfehler nicht still: ins Journal, Exit bleibt 1
+                print(f"abmahner-waechter: Alarm scheiterte: {alarm_err}", file=sys.stderr)
             print(f"abmahner-waechter: Sperre scheiterte bei {partei}", file=sys.stderr)
             return 1
     return 0
@@ -995,6 +1042,7 @@ def run(cfg, clients, dry_run=False, since=None):
             if dry_run:
                 return 0
             set_cursor(con, _iso(_now()))
+            _mark_success(con)
             return 0
         bound_dt = _parse_time(bound)
         activities = []
@@ -1059,6 +1107,7 @@ def run(cfg, clients, dry_run=False, since=None):
             old_dt = _parse_time(old) if old else None
             if old is None or (advanced_dt and (old_dt is None or advanced_dt > old_dt)):
                 set_cursor(con, advanced)
+        _mark_success(con)
         return 0
     finally:
         con.close()
@@ -1100,8 +1149,8 @@ def queue_report(cfg, clients, payload):
                             (_iso(_now()), entry["id"]))
                 try:
                     _protokoll_set(cfg["STATE_DIR"], "pitchlane", video, "gelöscht")
-                except FileNotFoundError:
-                    pass
+                except FileNotFoundError:  # Queue-Stand zählt, fehlendes Protokoll ins Journal
+                    print(f"abmahner-waechter: Protokoll fehlt für {video}", file=sys.stderr)
             else:
                 tries = (attempts or 0) + 1
                 if tries >= 5:
@@ -1110,12 +1159,12 @@ def queue_report(cfg, clients, payload):
                                 (tries, str(entry.get("body") or "")[:200], entry["id"]))
                     try:
                         _protokoll_set(cfg["STATE_DIR"], "pitchlane", video, "fehlgeschlagen")
-                    except FileNotFoundError:
-                        pass
+                    except FileNotFoundError:  # Queue-Stand zählt, fehlendes Protokoll ins Journal
+                        print(f"abmahner-waechter: Protokoll fehlt für {video}", file=sys.stderr)
                     try:
                         clients.alert(f"Abmahner-Wächter: Pitchlane-Löschung {video} nach {tries} Versuchen fehlgeschlagen.")
-                    except Exception:
-                        pass
+                    except Exception as alarm_err:  # Alarmfehler nicht still: ins Journal
+                        print(f"abmahner-waechter: Alarm scheiterte: {alarm_err}", file=sys.stderr)
                 else:
                     con.execute("""UPDATE pitchlane_queue SET status='error', attempts=?,
                         last_error=? WHERE id=?""",
@@ -1142,10 +1191,10 @@ def _pitchlane_still_there(clients, campaign, term, video_id):
 def verify(cfg, clients):
     con = open_state(cfg["STATE_DIR"])
     try:
-        stale_cutoff = _iso(_now() - STALE_AFTER)
-        stale = con.execute("SELECT video, status, created_at FROM pitchlane_queue WHERE status NOT IN ('done','failed') AND created_at < ? ORDER BY id",
-                            (stale_cutoff,)).fetchall()
-        problems = [f"{video} ({status} seit {created})" for video, status, created in stale]
+        stale_cutoff = _iso(_now() - PITCHLANE_STALE_AFTER)
+        stale = con.execute("SELECT COUNT(*) FROM pitchlane_queue WHERE status NOT IN ('done','failed') AND created_at < ?",
+                            (stale_cutoff,)).fetchone()[0]
+        problems = []
         for vid, video, campaign, short, value, video_url in con.execute(
                 "SELECT id, video, campaign, short_id, value, video_url FROM pitchlane_queue WHERE status='done' AND verified_at IS NULL ORDER BY id").fetchall():
             term = value or short or ""
@@ -1161,23 +1210,62 @@ def verify(cfg, clients):
             else:
                 con.execute("UPDATE pitchlane_queue SET verified_at=? WHERE id=?", (_iso(_now()), vid))
         con.commit()
+        rc = 0
+        if stale:
+            clients.alert(AIR_TEXT, handlung=True)  # ungedrosselt: ops-alert lässt gleichen Text 1×/24 h durch
+            rc = 1
         if problems:
             _throttled_alert(con, clients, "verify",
                              "Abmahner-Wächter: Löschung unvollständig – " + "; ".join(problems))
-            return 1
-        return 0
+            rc = 1
+        return rc
+    finally:
+        con.close()
+
+
+def _totmann_stunden(cfg):
+    try:
+        return float(cfg.get("TOTMANN_STUNDEN", TOTMANN_STUNDEN_DEFAULT))
+    except (TypeError, ValueError):
+        return TOTMANN_STUNDEN_DEFAULT  # ungültiger Wert → Standard statt Crash, Schutz bleibt an
+
+
+def totmann(cfg, clients):
+    con = open_state(cfg["STATE_DIR"])
+    try:
+        grenze = timedelta(hours=_totmann_stunden(cfg))
+        letzter = _parse_time(_meta_get(con, "last_success_at"))
+        if letzter is not None:
+            if _now() - letzter > grenze:
+                clients.alert(TOTMANN_TEXT, handlung=True)
+                return 1
+            return 0
+        installiert = _parse_time(_meta_get(con, "installed_at"))
+        if installiert is None or _now() - installiert <= grenze:
+            return 0  # Erstbetrieb: Timer läuft noch keine TOTMANN_STUNDEN
+        clients.alert(TOTMANN_TEXT, handlung=True)
+        return 1
     finally:
         con.close()
 
 
 def tick(cfg, clients, dry_run=False, since=None):
+    if not dry_run:
+        con = open_state(cfg["STATE_DIR"])
+        try:
+            if _meta_get(con, "installed_at") is None:
+                _meta_set(con, "installed_at", _iso(_now()))
+        finally:
+            con.close()
     try:
         rc1 = run(cfg, clients, dry_run, since)
-    except Exception:
+    except Exception as err:  # run darf verify nicht verhindern; Fehler zählt über rc1
+        print(f"Abmahner-Wächter: run abgebrochen: {err}", file=sys.stderr)
         rc1 = 1
     try:
         rc2 = verify(cfg, clients)
-    except Exception:
+    except Exception as err:  # traceback nie still: ins Journal, Fehler zählt über rc2
+        print(f"Abmahner-Wächter: verify abgebrochen: {err}", file=sys.stderr)
         rc2 = 1
     return 0 if rc1 == 0 and rc2 == 0 else 1
 
@@ -1205,11 +1293,11 @@ def _parse_sperren_flags(argv):
 def main(argv=None, env=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
-    if not argv or argv[0] not in ("run", "queue-export", "queue-report", "verify", "tick", "sperren"):
-        print("Aufruf: run [--dry-run] [--since ISO] | queue-export | queue-report | verify | tick | sperren --datei <json> [--dry-run]", file=sys.stderr)
+    if not argv or argv[0] not in ("run", "queue-export", "queue-report", "verify", "tick", "totmann", "sperren"):
+        print("Aufruf: run [--dry-run] [--since ISO] | queue-export | queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run]", file=sys.stderr)
         return 2
     command = argv[0]
-    need = ["STATE_DIR"] if command in ("queue-export", "queue-report") else REQUIRED_RUN
+    need = ["STATE_DIR"] if command in ("queue-export", "queue-report", "totmann") else REQUIRED_RUN
     if command == "verify":
         need = ["STATE_DIR", "PITCHLANE_API_KEY"]
     if command == "sperren":
@@ -1233,6 +1321,8 @@ def main(argv=None, env=None):
             print(f"abmahner-waechter: {flag_err}", file=sys.stderr)
             return 2
         return sperren(cfg, clients, path, "--dry-run" in argv)
+    if command == "totmann":
+        return totmann(cfg, clients)
     if command == "queue-export":
         return queue_export(cfg, clients)
     if command == "queue-report":

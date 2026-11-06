@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -47,6 +47,8 @@ class FakeClients:
         self.handlungen = []  # je alerts-Eintrag: handlung-Flag
         self.psql = []
         self.head_default = 404
+        self.crm_blocked = []  # (lead_id, status_id)
+        self.crm_fail = None
 
     def crm_activities(self, skip, limit=100, since=None):
         del since
@@ -55,6 +57,11 @@ class FakeClients:
 
     def crm_lead_search(self, query):
         return self.leads.get(query, [])
+
+    def crm_lead_set_status(self, lead_id, status_id):
+        if self.crm_fail:
+            raise RuntimeError(self.crm_fail)
+        self.crm_blocked.append((lead_id, status_id))
 
     def gemini_classify(self, text):
         for act_id, answer in self.gemini.items():
@@ -181,6 +188,25 @@ class Base(unittest.TestCase):
         con = w.open_state(self.state_dir)
         try:
             w.set_cursor(con, value)
+        finally:
+            con.close()
+
+    def meta(self, key):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        finally:
+            con.close()
+        return row[0] if row else None
+
+    def set_meta(self, key, value):
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (key, value))
+            con.commit()
         finally:
             con.close()
 
@@ -636,9 +662,11 @@ class Queue(Base):
         }
         code = w.verify(self.cfg, self.clients)
         self.assertNotEqual(code, 0)
-        self.assertEqual(len(self.clients.alerts), 1)
-        self.assertIn("vid-stale", self.clients.alerts[0])
-        self.assertIn("vid-da", self.clients.alerts[0])
+        # A1h: stale → Air-Handlungssatz, Wiedergefundenes → technischer Satz
+        self.assertEqual(self.clients.alerts[0], AIR_TEXT)
+        self.assertEqual(self.clients.handlungen, [True, False])
+        self.assertIn("vid-da", self.clients.alerts[1])
+        self.assertNotIn("vid-stale", self.clients.alerts[1])
 
     def test_verify_gruen_wenn_alles_weg(self):
         self._insert("vid-weg", status="done", short="shWeg1", value="weg.example")
@@ -1076,16 +1104,19 @@ class A1bThrottle(Base):
         self.clients.mux_status = 500
         self.assertNotEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(len(self.clients.alerts), 2)
-        # verify gedrosselt: zweimal hintereinander nur ein Alarm
+        # verify gedrosselt (A1h: nur technische Probleme; stale ist ungedrosselt):
+        # zweimal hintereinander nur ein Alarm
         con = w.open_state(self.state_dir)
         try:
-            old = "2020-01-01T00:00:00+00:00"
             con.execute("""INSERT INTO pitchlane_queue
                 (video,campaign,short_id,party,reason,value,status,created_at) VALUES(?,?,?,?,?,?,?,?)""",
-                ("vid-stale-2", "camp1", "sh1", "P", "domain", "d.example", "open", old))
+                ("vid-da-2", "camp1", "sh1", "P", "domain", "da2.example", "done",
+                 datetime.now(timezone.utc).isoformat()))
             con.commit()
         finally:
             con.close()
+        self.clients.pl_videos = {("camp1", "da2.example"): {
+            "count": 1, "videos": [pl_video("vid-da-2", "sh1", website="https://da2.example")]}}
         n0 = len(self.clients.alerts)
         self.assertNotEqual(w.verify(self.cfg, self.clients), 0)
         self.assertEqual(len(self.clients.alerts), n0 + 1)
@@ -1804,6 +1835,245 @@ class A1gMeldungen(Base):
         with open(log, encoding="utf-8") as fh:
             calls = [json.loads(line) for line in fh]
         self.assertEqual(calls, [["--handlung", "Hallo"], ["Hallo"], ["Hallo"], ["Hallo"]])
+
+
+TOTMANN_TEXT = ("Der Abmahner-Wächter auf dem Server läuft seit über zwei Stunden nicht mehr. "
+                "Neue Abmahner werden gerade nicht automatisch gesperrt und ihre Videos nicht gelöscht. "
+                "Bitte schreib im Master-Chat: „Abmahner-Wächter prüfen“.")
+
+AIR_TEXT = ("Auf dem Air konnten seit über sechs Stunden keine Pitchlane-Videos von Abmahnern gelöscht werden. "
+            "Bitte öffne auf dem MacBook Air Chrome und melde dich bei Pitchlane an: https://app.pitchlane.com")
+
+
+class A1hStempelTotmann(Base):
+    def _mail_case(self, act_id="a1"):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act(act_id, "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {act_id: gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+
+    def _stderr(self, fn):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = fn()
+        return code, buf.getvalue()
+
+    def test_fehlschlag_kein_stempel_totmann_alarmiert(self):
+        self._mail_case()
+        self.clients.block_fail = "Instantly down"
+        code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertNotEqual(code, 0)
+        self.assertIsNone(self.meta("last_success_at"))
+        # Uhr +3 h: Timer läuft seit 3 h, nie erfolgreich
+        alt = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+        self.set_meta("installed_at", alt)
+        self.clients.alerts.clear()
+        self.clients.handlungen.clear()
+        self.assertEqual(w.totmann(self.cfg, self.clients), 1)
+        self.assertEqual(self.clients.alerts, [TOTMANN_TEXT])
+        self.assertEqual(self.clients.handlungen, [True])
+
+    def test_abgelaufener_stempel_alarmiert_frischer_nicht(self):
+        alt = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+        self.set_meta("installed_at", alt)
+        self.set_meta("last_success_at", alt)
+        self.assertEqual(w.totmann(self.cfg, self.clients), 1)
+        self.assertEqual(self.clients.alerts, [TOTMANN_TEXT])
+        self.assertEqual(self.clients.handlungen, [True])
+        self.clients.alerts.clear()
+        self.clients.handlungen.clear()
+        self.set_meta("last_success_at", datetime.now(timezone.utc).isoformat())
+        self.assertEqual(w.totmann(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_erfolgreicher_lauf_stempelt_totmann_still(self):
+        self._mail_case()
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        stempel = self.meta("last_success_at")
+        self.assertIsNotNone(stempel)
+        alter = datetime.now(timezone.utc) - datetime.fromisoformat(stempel)
+        self.assertLess(alter.total_seconds(), 60)
+        self.assertEqual(w.totmann(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_erstbetrieb_gnadenfrist_bis_timer_alt_ist(self):
+        w.open_state(self.state_dir).close()
+        self.assertEqual(w.totmann(self.cfg, self.clients), 0)
+        self.set_meta("installed_at", datetime.now(timezone.utc).isoformat())
+        self.assertEqual(w.totmann(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+        alt = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+        self.set_meta("installed_at", alt)
+        self.assertEqual(w.totmann(self.cfg, self.clients), 1)
+        self.assertEqual(self.clients.alerts, [TOTMANN_TEXT])
+
+    def test_totmann_stunden_env_und_ungueltig(self):
+        self.set_meta("installed_at", "2020-01-01T00:00:00+00:00")
+        vor_einer_stunde = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        self.set_meta("last_success_at", vor_einer_stunde)
+        self.assertEqual(w.totmann(dict(self.cfg, TOTMANN_STUNDEN="0.05"), self.clients), 1)
+        self.assertEqual(w.totmann(dict(self.cfg, TOTMANN_STUNDEN="kaputt"), self.clients), 0)
+        self.assertEqual(self.clients.alerts, [TOTMANN_TEXT])
+
+    def test_tick_setzt_installed_at_einmal(self):
+        self._mail_case()
+        self.assertIsNone(self.meta("installed_at"))
+        self.assertEqual(w.tick(self.cfg, self.clients), 0)
+        first = self.meta("installed_at")
+        self.assertIsNotNone(first)
+        self.assertEqual(w.tick(self.cfg, self.clients), 0)
+        self.assertEqual(self.meta("installed_at"), first)
+
+    def test_dry_run_stempelt_nicht(self):
+        self._mail_case()
+        self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
+        self.assertIsNone(self.meta("last_success_at"))
+
+    def test_cli_totmann_verdrahtet(self):
+        env = {"STATE_DIR": self.state_dir}
+        self.assertEqual(w.main(["totmann"], env=env), 0)
+        alt = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+        self.set_meta("installed_at", alt)
+        with patch("abmahner_waechter.Clients", lambda cfg: self.clients):
+            self.assertEqual(w.main(["totmann"], env=env), 1)
+        self.assertEqual(self.clients.alerts, [TOTMANN_TEXT])
+        self.assertEqual(self.clients.handlungen, [True])
+
+
+class A1hAir(Base):
+    def _insert(self, video, status="open", created=None):
+        con = w.open_state(self.state_dir)
+        try:
+            cur = con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,created_at)
+                VALUES(?,?,?,?,?,?,?,?)""",
+                (video, "camp1", "sh1", "P", "domain", "d.example", status,
+                 created or "2026-11-06T10:00:00+00:00"))
+            con.commit()
+            return cur.lastrowid
+        finally:
+            con.close()
+
+    def test_auftrag_7h_air_text_und_wiederholt(self):
+        alt = (datetime.now(timezone.utc) - timedelta(hours=7)).isoformat()
+        self._insert("vid-air-1", created=alt)
+        self.assertEqual(w.verify(self.cfg, self.clients), 1)
+        self.assertEqual(self.clients.alerts, [AIR_TEXT])
+        self.assertEqual(self.clients.handlungen, [True])
+        self.assertEqual(w.verify(self.cfg, self.clients), 1)
+        self.assertEqual(self.clients.alerts, [AIR_TEXT, AIR_TEXT])
+        self.assertEqual(self.clients.handlungen, [True, True])
+
+    def test_auftrag_5h_noch_still(self):
+        jung = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
+        self._insert("vid-air-jung", created=jung)
+        self.assertEqual(w.verify(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+
+class A1hCrmSperre(Base):
+    SID = "status_gesperrt_fixture"
+
+    def _mail_case(self, act_id="a1"):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act(act_id, "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {act_id: gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+
+    def test_aus_standard_keine_crm_aenderung(self):
+        self._mail_case()
+        self.clients.leads = {'email:"x@firma-a.example"': [{"id": "lead_1"}]}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.crm_blocked, [])
+
+    def test_an_sperrt_leads_ohne_kanzlei_ohne_doppel(self):
+        self._mail_case()
+        self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
+        self.clients.leads = {
+            'email:"x@firma-a.example"': [{"id": "lead_1"}],
+            "firma-a.example": [{"id": "lead_2"}, {"id": "lead_fixture"},
+                                {"id": "lead_1"}, {"noid": True}],
+        }
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.crm_blocked, [("lead_1", self.SID), ("lead_2", self.SID)])
+
+    def test_crm_fehler_ist_lauffehler_cursor_steht(self):
+        import io
+        from contextlib import redirect_stderr
+        self._mail_case()
+        self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
+        self.clients.leads = {'email:"x@firma-a.example"': [{"id": "lead_1"}]}
+        self.clients.crm_fail = "CRM down"
+        with redirect_stderr(io.StringIO()):
+            code = w.run(self.cfg, self.clients)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.cursor(), "2026-01-01T00:00:00+00:00")
+
+    def test_put_vertrag_und_fehler(self):
+        gesehen = {}
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen.update(method=method, url=url, headers=headers, body=body)
+            return 200, {"id": "lead_1"}
+
+        with patch("abmahner_waechter._http_json", fake):
+            w.Clients(self.cfg).crm_lead_set_status("lead_1", self.SID)
+        self.assertEqual(gesehen["method"], "PUT")
+        self.assertTrue(gesehen["url"].endswith("/lead/lead_1/"))
+        self.assertEqual(gesehen["body"], {"status_id": self.SID})
+        self.assertTrue(gesehen["headers"]["Authorization"].startswith("Basic "))
+        self.assertNotIn("FIXTURE-CRM-KEY", gesehen["headers"]["Authorization"])
+
+        def kaputt(method, url, headers=None, body=None, timeout=30):
+            return 500, {}
+
+        with patch("abmahner_waechter._http_json", kaputt):
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(self.cfg).crm_lead_set_status("lead_1", self.SID)
+        self.assertEqual(ctx.exception.step, "crm")
+
+
+class A1hInstantlyFund(Base):
+    def test_sperrfehler_ist_fehler_cursor_steht_kein_stempel(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.clients.block_fail = "Instantly down"
+        with redirect_stderr(io.StringIO()):
+            code = w.run(self.cfg, self.clients)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.cursor(), "2026-01-01T00:00:00+00:00")
+        self.assertIsNone(self.meta("last_success_at"))
+        self.assertGreaterEqual(len(self.clients.alerts), 1)
+
+
+class A1hKeinVerschlucken(Base):
+    def test_kein_except_pass_im_code(self):
+        import re
+        src = os.path.join(os.path.dirname(__file__), "..", "abmahner_waechter.py")
+        with open(src, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIsNone(re.search(r"except[^\n]*:\s*\n\s*pass\b", text))
+
+    def test_grounding_ungueltig_wirft(self):
+        def fake(method, url, headers=None, body=None, timeout=30):
+            return 200, {"kaputt": True}
+
+        with patch("abmahner_waechter._http_json", fake):
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(self.cfg).gemini_ground_domains("Firma X")
+        self.assertEqual(ctx.exception.step, "gemini")
 
 
 if __name__ == "__main__":

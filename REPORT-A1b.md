@@ -181,3 +181,49 @@
   scheitert der Aufruf). Ungeprüft: echte neue `ops-alert`-Fassung
   (nur Fake-Binär). Restrisiko: bei mehreren Parteien in einer
   Aktivität nennt der Satz alle kommagetrennt.
+
+## Nachtrag A1h: Wächter fällt nie still aus (06.11.)
+
+- Erfolgsstempel: jeder vollständig erfolgreiche `run` (Echtbetrieb,
+  Exit 0) setzt `meta.last_success_at` (UTC); Dry-Run stempelt nie.
+  Ein Fund ohne bestätigte Sperre bleibt Fehler (Exit ≠ 0, Cursor
+  steht) — galt schon, jetzt zusätzlich per Test festgeschrieben.
+- Kein `except …: pass` mehr im Python-Code (per Test verboten):
+  GIF-fehlt→`suppress` mit Warum (wie Mux-404 Erfolg); Alarm- und
+  Protokollfehler in `sperren`/`queue-report`/`tick` gehen nach
+  stderr (Journal) statt ins Nichts; jede tolerierte Stelle trägt
+  einen Warum-Kommentar. `gemini_ground_domains` wirft bei
+  ungültiger Antwort jetzt `StepError` statt `[]`.
+- Neuer Befehl `totmann` (braucht nur `STATE_DIR`): `last_success_at`
+  älter als `TOTMANN_STUNDEN` (Standard 2,5) oder fehlend →
+  `ops-alert --handlung` mit dem Totmann-Satz, Exit 1; sonst Exit 0
+  ohne Meldung. Erstbetrieb: ohne Stempel erst Alarm, wenn
+  `meta.installed_at` (setzt der erste `tick`, nie Dry-Run) älter
+  als die Grenze ist.
+- `verify`: Pitchlane-Auftrag älter als 6 h (statt 24 h) →
+  Air-Handlungssatz, ungedrosselt (Drossel 1×/24 h übernimmt
+  `ops-alert`), keine Entwarnung. Wiedergefundene Videos bleiben
+  technisch + gedrosselt wie bisher.
+- systemd: Haupt-Unit mit `OnFailure=…-totmann.service`; neue
+  `…-totmann.service` (`totmann`, `OnFailure=…-notfall.service`) und
+  `…-totmann.timer` (`OnCalendar=*:30`); neue
+  `…-notfall.service` ohne Python (direkt `ops-alert --handlung`
+  mit demselben Totmann-Text, bytegleich geprüft).
+- CRM-Sperre vorbereitet, Standard aus: `CRM_BLOCK_STATUS_ID` leer =
+  aus; gesetzt sucht `_sperren` je eindeutigem Abmahner Leads per
+  `GET /lead/?query=email:"<mail>"` bzw. Domain und setzt per
+  `PUT /lead/<id>/ {"status_id": …}`; Fehler = Lauf-Fehler, der
+  Kanzlei-Lead wird nie angefasst (id-Vergleich, Duplikate
+  entdoppelt).
+- Tests: 17 neu (erst rot, dann grün), 2 an den neuen Vertrag
+  angepasst (stale→Air-Satz, Drossel nur noch für technische
+  Probleme):
+  `python3 -m unittest discover -s ops/abmahner/test` 102/102,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
+- Controller: Skript + alle vier Units deployen, beide Timer enablen;
+  `TOTMANN_STUNDEN` nur bei Bedarf setzen; `CRM_BLOCK_STATUS_ID`
+  vorerst leer lassen. Ungeprüft: echte Timer/`OnFailure`-Kette,
+  echte 24-h-Drossel in `ops-alert`, echte CRM-Suche/`PUT`
+  (nur Fakes). Restrisiken: Domain-Suche ohne URL-Filter kann
+  fachfremde Leads treffen (vor dem Einschalten prüfen); bei
+  kaputtem `ops-alert` selbst hilft nur externes Monitoring.

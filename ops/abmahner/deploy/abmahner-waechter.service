@@ -2,6 +2,7 @@
 Description=Abmahner-Wächter (neue Abmahner sperren, Videos löschen)
 Wants=network-online.target
 After=network-online.target
+OnFailure=abmahner-waechter-totmann.service
 
 [Service]
 Type=oneshot

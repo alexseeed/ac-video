@@ -4,3 +4,6 @@ node_modules/
 *.sqlite*
 dist/
 .DS_Store
+
+__pycache__/
+*.pyc

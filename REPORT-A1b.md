@@ -390,3 +390,28 @@ rot, dann grün), ein Commit auf `muse/abmahner-waechter`.
   „Werbe-Widerspruch“ mit Bindestrich treffen nicht). Restrisiko:
   echte Abmahnung ohne Stichwort im Text (nur im PDF) wird nur
   gefragt statt gesperrt — gewollt (lieber eine Frage zu viel).
+
+## A1l Review-Befunde (35c1c0c → HEAD)
+
+Schwer: Mehrparteien-Pending (alle belegten Parteien zuerst in
+`pending_blocks` + `pending_video_search`, eine Transaktion; Drain stellt
+Video-Suche sicher), Sperr-CRM als `crm_sperre` (nie Gift), Instantly mit
+`starting_after`/`next_starting_after` (kein `page`), Notizen via
+`GET /activity/note/?lead_id=…` (kein `notes` im Lead), Rechtsfeld flach
+(`custom.cf_…`), Air-Token-Check mit Reload + 30-s-Warte + 401→Loginmeldung,
+Chrome-zu→`air-chrome-fehlt`, Frage-Retry bei Alertfehler (unklar + Rückfall
+über `unklar_fragen`), `sperren` mit Pflicht-Env wie `run`.
+Falsche Sperren: Deckel 10 Kandidaten gesamt (CRM→Feeder→Instantly→Websuche),
+Rechtsberufe-Regex je Label (ra/rae/rechtsanw…/anwalt…/kanzlei…/inkasso…/
+justiz/gericht…/notar…), Aktivitäts-ID nie im Gemini/Stichwort-Text.
+Meldungen: Instantly-Lücke nur Journal, Pitchlane-Handsatz ohne IDs/Codes
+(failed + verify), `quittieren --partei/--video` (Claude nach Chat-Antwort),
+`KANZLEI_LEAD_URL` Pflicht ohne Fallback.
+Aufräumen: `_crm_req`, `_bl_wert`, `_ausstand`, gemeinsame Stichwortliste;
+`__pycache__`/`*.pyc` aus Git + `.gitignore`.
+Tests: `python3 -m unittest discover -s ops/abmahner/test` 179/179,
+`node --test ops/abmahner/test/pitchlane_delete.test.mjs` 17/17.
+Ungeprüft: Live-Formate (Instantly-Paging, Notiz-API, flaches Rechtsfeld,
+Auth0-`expiresAt`/Refresh) nur per Fake belegt; echter Reload/401/Chrome-zu
+auf dem Air; echte Quittier-Läufe. Restrisiko: <60-s-Token löst Reload auch
+bei gesundem Refresh aus (einmalig, dann Löschung).

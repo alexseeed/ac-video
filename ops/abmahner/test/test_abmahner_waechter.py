@@ -1335,6 +1335,7 @@ class A1dContentType(Base):
                 if length:
                     handler.rfile.read(length)
                 seen["content-type"] = handler.headers.get("Content-Type")
+                seen["user-agent"] = handler.headers.get("User-Agent")
                 body = b"{}"
                 handler.send_response(200)
                 handler.send_header("Content-Type", "application/json")
@@ -1361,6 +1362,7 @@ class A1dContentType(Base):
         status, _ = w._http_json("POST", url, {"X-Test": "1"}, {"k": 1})
         self.assertEqual(status, 200)
         self.assertEqual(seen["content-type"], "application/json")
+        self.assertEqual(seen["user-agent"], "abmahner-waechter/1.0")
 
     def test_eigener_content_type_bleibt(self):
         url, seen = self._server()

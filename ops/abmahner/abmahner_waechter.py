@@ -167,6 +167,8 @@ def _http_json(method, url, headers=None, body=None, timeout=30):
     merged = dict(headers or {})
     if data is not None and not any(k.lower() == "content-type" for k in merged):
         merged["Content-Type"] = "application/json"
+    if not any(k.lower() == "user-agent" for k in merged):
+        merged["User-Agent"] = "abmahner-waechter/1.0"  # Cloudflare (Instantly) blockt Python-urllib mit 1010
     req = urllib.request.Request(url, data=data, method=method, headers=merged)
     last = None
     for attempt in range(3):

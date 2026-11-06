@@ -15,16 +15,34 @@ import psycopg
 def main():
     try:
         payload = json.loads(sys.argv[1])
-        kind, value, raw = payload["kind"], payload["value"], payload["raw"]
-    except (IndexError, ValueError, KeyError):
-        print("suppress_pg: ungültige Nutzdaten", file=sys.stderr)
-        return 1
-    if kind not in ("email", "domain") or not value:
+        kind = payload["kind"]
+    except (IndexError, ValueError, KeyError, TypeError):
         print("suppress_pg: ungültige Nutzdaten", file=sys.stderr)
         return 1
     dsn = os.environ.get("SUPABASE_DB_URL")
     if not dsn:
         print("suppress_pg: SUPABASE_DB_URL fehlt", file=sys.stderr)
+        return 1
+    if kind == "list_legal":
+        try:
+            with psycopg.connect(dsn) as con:
+                with con.cursor() as cur:
+                    cur.execute("SELECT email FROM suppressed_emails WHERE source LIKE 'legal\\_%%'")
+                    mails = [row[0] for row in cur.fetchall()]
+                    cur.execute("SELECT normalized_domain FROM suppressed_domains WHERE source LIKE 'legal\\_%%'")
+                    domains = [row[0] for row in cur.fetchall()]
+        except Exception as err:
+            print(f"suppress_pg: DB-Fehler: {type(err).__name__}", file=sys.stderr)
+            return 1
+        print(json.dumps({"emails": mails, "domains": domains}))
+        return 0
+    try:
+        value, raw = payload["value"], payload["raw"]
+    except (ValueError, KeyError, TypeError):
+        print("suppress_pg: ungültige Nutzdaten", file=sys.stderr)
+        return 1
+    if kind not in ("email", "domain") or not value:
+        print("suppress_pg: ungültige Nutzdaten", file=sys.stderr)
         return 1
     try:
         with psycopg.connect(dsn) as con:

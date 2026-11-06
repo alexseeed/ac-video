@@ -66,6 +66,11 @@ TOTMANN_TEXT = ("Der Abmahner-Wächter auf dem Server läuft seit über zwei Stu
                 "Bitte schreib im Master-Chat: „Abmahner-Wächter prüfen“.")
 AIR_TEXT = ("Auf dem Air konnten seit über sechs Stunden keine Pitchlane-Videos von Abmahnern gelöscht werden. "
             "Bitte öffne auf dem MacBook Air Chrome und melde dich bei Pitchlane an: https://app.pitchlane.com")
+VERIFY_TOTMANN_TEXT = ("Der Abmahner-Wächter konnte seit über 26 Stunden nicht mehr prüfen, "
+                       "ob Sperren und Löschungen noch bestehen. "
+                       "Bitte schreib im Master-Chat: „Abmahner-Wächter prüfen“.")
+INSTANTLY_FEHLT_TEXT = ("Ein gesperrter Abmahner fehlte auf der Instantly-Sperrliste "
+                        "und wurde wieder eingetragen.")
 HTTP_FETCH_BUDGET = 25  # Gesamtfrist je Impressum-Abruf (http_get/http_head) in Sekunden
 HTTP_FETCH_MAX_BYTES = 800000  # höchstens 800 KB je Impressum-Abruf, Rest wird abgeschnitten
 HTTP_JSON_MAX_BYTES = 20000000  # höchstens 20 MB je _http_json-Versuch
@@ -381,10 +386,51 @@ class Clients:
                                   {"Authorization": f"Bearer {self.cfg['INSTANTLY_API_KEY']}"},
                                   {"bl_value": value})
         if status in (200, 201, 204, 409):
-            return
-        if status == 400 and "exist" in json.dumps(data).lower():
-            return
-        raise StepError("instantly", f"Instantly-Sperre: HTTP {status}")
+            pass
+        elif status == 400 and "exist" in json.dumps(data).lower():
+            pass
+        else:
+            raise StepError("instantly", f"Instantly-Sperre: HTTP {status}")
+        if not self.instantly_has(value):
+            raise StepError("instantly", "Instantly-Read-back: Wert fehlt")
+
+    def _instantly_entries(self, search=None):
+        """Alle Blocklist-Einträge (paginiert); search schränkt serverseitig ein."""
+        out = []
+        for seite in range(1, 5000):
+            url = "https://api.instantly.ai/api/v2/block-lists-entries?limit=100&page=" + str(seite)
+            if search:
+                url += "&search=" + urllib.parse.quote(search)
+            status, data = _http_step("instantly", "GET", url,
+                                      {"Authorization": f"Bearer {self.cfg['INSTANTLY_API_KEY']}"})
+            if status != 200:
+                raise StepError("instantly", f"Instantly-Blocklist: HTTP {status}")
+            eintraege = data if isinstance(data, list) else (data or {}).get("data") or \
+                (data or {}).get("items") or (data or {}).get("entries") or []
+            if not eintraege:
+                break
+            out.extend(eintraege)
+            if len(eintraege) < 100:
+                break
+        else:
+            raise StepError("instantly", "Instantly-Blocklist: zu viele Seiten")
+        return out
+
+    def instantly_has(self, value):
+        ziel = str(value).strip().lower()
+        for eintrag in self._instantly_entries(search=str(value)):
+            kandidat = eintrag.get("bl_value") or eintrag.get("value") if isinstance(eintrag, dict) else eintrag
+            if str(kandidat or "").strip().lower() == ziel:
+                return True
+        return False
+
+    def instantly_blocklist(self):
+        werte = []
+        for eintrag in self._instantly_entries():
+            kandidat = eintrag.get("bl_value") or eintrag.get("value") if isinstance(eintrag, dict) else eintrag
+            if kandidat:
+                werte.append(str(kandidat))
+        return werte
 
     def pitchlane_campaigns(self):
         status, data = _http_step("pitchlane_search", "GET", "https://api.pitchlane.com/api/public/v1/campaigns",
@@ -430,6 +476,9 @@ class Clients:
         except OSError:
             raise StepError("agency_db", "Agentur-DB-Sperre scheiterte")
         if proc.returncode != 0:
+            erste = (proc.stderr or b"").decode("utf-8", "replace").splitlines()
+            if erste:
+                print(f"abmahner-waechter: {erste[0][:200]}", file=sys.stderr)
             raise StepError("agency_db", "Agentur-DB-Sperre scheiterte")
         try:
             data = json.loads((proc.stdout or b"").decode("utf-8", "replace"))
@@ -443,6 +492,30 @@ class Clients:
         return counts
 
     psql_suppress = agency_suppress
+
+    def agency_legal_values(self):
+        cmd = self.cfg.get("AGENCY_PY_CMD")
+        if not cmd:
+            raise StepError("agency_db", "AGENCY_PY_CMD fehlt")
+        payload = json.dumps({"kind": "list_legal"})
+        argv = shlex.split(cmd) + ["-", payload]
+        src_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "suppress_pg.py")
+        with open(src_path, "rb") as handle:
+            script = handle.read()
+        try:
+            proc = subprocess.run(argv, input=script, capture_output=True)
+        except OSError:
+            raise StepError("agency_db", "Agentur-DB-Lesen scheiterte")
+        if proc.returncode != 0:
+            raise StepError("agency_db", "Agentur-DB-Lesen scheiterte")
+        try:
+            data = json.loads((proc.stdout or b"").decode("utf-8", "replace"))
+            mails = data.get("emails")
+            domains = data.get("domains")
+            assert isinstance(mails, list) and isinstance(domains, list)
+        except (ValueError, AttributeError, AssertionError):
+            raise StepError("agency_db", "Agentur-DB-Antwort ungültig")
+        return {"emails": [str(v) for v in mails], "domains": [str(v) for v in domains]}
 
 
 def activity_text(activity):
@@ -1501,11 +1574,11 @@ def queue_report(cfg, clients, payload):
         for entry in payload:
             if not isinstance(entry, dict) or entry.get("id") is None:
                 continue
-            row = con.execute("SELECT video, status, attempts FROM pitchlane_queue WHERE id=?",
+            row = con.execute("SELECT video, status, attempts, party, video_url FROM pitchlane_queue WHERE id=?",
                               (entry["id"],)).fetchone()
             if not row:
                 continue
-            video, _old_status, attempts = row
+            video, _old_status, attempts, party, video_url = row
             if entry.get("status") in (200, 404):
                 con.execute("UPDATE pitchlane_queue SET status='done', done_at=?, last_error=NULL WHERE id=?",
                             (_iso(_now()), entry["id"]))
@@ -1523,8 +1596,11 @@ def queue_report(cfg, clients, payload):
                         _protokoll_set(cfg["STATE_DIR"], "pitchlane", video, "fehlgeschlagen")
                     except FileNotFoundError:  # Queue-Stand zählt, fehlendes Protokoll ins Journal
                         print(f"abmahner-waechter: Protokoll fehlt für {video}", file=sys.stderr)
+                    link = video_url or "https://app.pitchlane.com"
                     try:
-                        clients.alert(f"Abmahner-Wächter: Pitchlane-Löschung {video} nach {tries} Versuchen fehlgeschlagen.")
+                        clients.alert(f"Das Pitchlane-Video {video} ({party}) konnte nach {tries} "
+                                      f"Versuchen nicht gelöscht werden. Bitte lösche es von Hand: {link}",
+                                      handlung=True)
                     except Exception as alarm_err:  # Alarmfehler nicht still: ins Journal
                         print(f"abmahner-waechter: Alarm scheiterte: {alarm_err}", file=sys.stderr)
                 else:
@@ -1550,12 +1626,33 @@ def _pitchlane_still_there(clients, campaign, term, video_id):
             return False
 
 
+def _instantly_recheck(clients, con):
+    last = _parse_time(_meta_get(con, "instantly_recheck_at"))
+    if last is not None and _now() - last <= timedelta(hours=24):
+        return
+    wanted = clients.agency_legal_values()
+    mails = wanted.get("emails") or []
+    domains = wanted.get("domains") or []
+    have = {str(v).strip().lower() for v in (clients.instantly_blocklist() or [])}
+    missing = [str(v).strip().lower() for v in list(mails) + list(domains)
+               if v and str(v).strip().lower() not in have]
+    for wert in missing:
+        clients.instantly_block(wert)
+    if missing:
+        clients.alert(INSTANTLY_FEHLT_TEXT, handlung=True)
+    _meta_set(con, "instantly_recheck_at", _iso(_now()))
+
+
 def verify(cfg, clients):
     con = open_state(cfg["STATE_DIR"])
     try:
         stale_cutoff = _iso(_now() - PITCHLANE_STALE_AFTER)
-        stale = con.execute("SELECT COUNT(*) FROM pitchlane_queue WHERE status NOT IN ('done','failed') AND created_at < ?",
+        stale = con.execute("SELECT COUNT(*) FROM pitchlane_queue WHERE status NOT IN ('done') AND created_at < ?",
                             (stale_cutoff,)).fetchone()[0]
+        rc = 0
+        if stale:
+            clients.alert(AIR_TEXT, handlung=True)  # ungedrosselt: ops-alert lässt gleichen Text 1×/24 h durch
+            rc = 1
         problems = []
         for vid, video, campaign, short, value, video_url in con.execute(
                 "SELECT id, video, campaign, short_id, value, video_url FROM pitchlane_queue WHERE status='done' AND verified_at IS NULL ORDER BY id").fetchall():
@@ -1572,14 +1669,17 @@ def verify(cfg, clients):
             else:
                 con.execute("UPDATE pitchlane_queue SET verified_at=? WHERE id=?", (_iso(_now()), vid))
         con.commit()
-        rc = 0
-        if stale:
-            clients.alert(AIR_TEXT, handlung=True)  # ungedrosselt: ops-alert lässt gleichen Text 1×/24 h durch
-            rc = 1
         if problems:
-            _throttled_alert(con, clients, "verify",
-                             "Abmahner-Wächter: Löschung unvollständig – " + "; ".join(problems))
+            clients.alert("Abmahner-Wächter: Löschung unvollständig – " + "; ".join(problems),
+                          handlung=True)
             rc = 1
+        try:
+            _instantly_recheck(clients, con)
+        except Exception as err:
+            _throttled_alert(con, clients, "verify",
+                             f"Abmahner-Wächter: Instantly-Nachprüfung scheiterte: {err}")
+            return 1
+        _meta_set(con, "verify_success_at", _iso(_now()))
         return rc
     finally:
         con.close()
@@ -1597,16 +1697,26 @@ def totmann(cfg, clients):
     try:
         grenze = timedelta(hours=_totmann_stunden(cfg))
         letzter = _parse_time(_meta_get(con, "last_success_at"))
-        if letzter is not None:
-            if _now() - letzter > grenze:
-                clients.alert(TOTMANN_TEXT, handlung=True)
+        if letzter is None:
+            installiert = _parse_time(_meta_get(con, "installed_at"))
+            if installiert is None or _now() - installiert <= grenze:
+                return 0  # Erstbetrieb: Timer läuft noch keine TOTMANN_STUNDEN
+            clients.alert(TOTMANN_TEXT, handlung=True)
+            return 1
+        if _now() - letzter > grenze:
+            clients.alert(TOTMANN_TEXT, handlung=True)
+            return 1
+        verify = _parse_time(_meta_get(con, "verify_success_at"))
+        if verify is None:
+            installiert = _parse_time(_meta_get(con, "installed_at"))
+            if installiert is not None and _now() - installiert > timedelta(hours=26):
+                clients.alert(VERIFY_TOTMANN_TEXT, handlung=True)
                 return 1
             return 0
-        installiert = _parse_time(_meta_get(con, "installed_at"))
-        if installiert is None or _now() - installiert <= grenze:
-            return 0  # Erstbetrieb: Timer läuft noch keine TOTMANN_STUNDEN
-        clients.alert(TOTMANN_TEXT, handlung=True)
-        return 1
+        if _now() - verify > timedelta(hours=26):
+            clients.alert(VERIFY_TOTMANN_TEXT, handlung=True)
+            return 1
+        return 0
     finally:
         con.close()
 
@@ -1661,7 +1771,7 @@ def main(argv=None, env=None):
     command = argv[0]
     need = ["STATE_DIR"] if command in ("queue-export", "queue-report", "totmann") else REQUIRED_RUN
     if command == "verify":
-        need = ["STATE_DIR", "PITCHLANE_API_KEY"]
+        need = ["STATE_DIR", "PITCHLANE_API_KEY", "INSTANTLY_API_KEY", "AGENCY_PY_CMD"]
     if command == "sperren":
         need = ["INSTANTLY_API_KEY"]
     cfg, missing = load_config(env, need)

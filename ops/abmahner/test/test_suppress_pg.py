@@ -16,11 +16,15 @@ REC = {}
 
 class _FakeCursor:
     def execute(self, sql, params=None):
+        REC.setdefault("statements", []).append(sql)
         REC["sql"] = sql
         REC["params"] = params
 
     def fetchone(self):
         return REC["row"]
+
+    def fetchall(self):
+        return REC["rows"].pop(0)
 
     def __enter__(self):
         return self
@@ -125,6 +129,25 @@ class Upsert(unittest.TestCase):
                 REC.pop("boom", None)
         self.assertNotIn("secret-wert@example.com", err.getvalue())
         self.assertEqual(out.getvalue(), "")
+
+
+class ListLegal(unittest.TestCase):
+    def test_listet_nur_legal_quellen(self):
+        REC.clear()
+        REC["rows"] = [[("Hart@Firma-Legal.example",)], [("firma-legal.example",)]]
+        out, err = io.StringIO(), io.StringIO()
+        payload = json.dumps({"kind": "list_legal"})
+        with patch.object(sys, "argv", ["suppress_pg.py", payload]), \
+                patch.dict(os.environ, {"SUPABASE_DB_URL": "postgresql://fake/db"}), \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(suppress_pg.main(), 0)
+        self.assertEqual(json.loads(out.getvalue()),
+                         {"emails": ["Hart@Firma-Legal.example"], "domains": ["firma-legal.example"]})
+        self.assertEqual(err.getvalue(), "")
+        text = " ".join(REC["statements"])
+        self.assertIn("suppressed_emails", text)
+        self.assertIn("suppressed_domains", text)
+        self.assertIn("legal", text)
 
 
 if __name__ == "__main__":

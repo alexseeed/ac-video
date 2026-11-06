@@ -78,6 +78,15 @@ class FakeClients:
     def crm_lead_add_note(self, lead_id, text):
         self.crm_notes.append((lead_id, text))
 
+    def instantly_has(self, value):
+        return value in self.blocked
+
+    def instantly_blocklist(self):
+        return list(self.blocked)
+
+    def agency_legal_values(self):
+        return json.loads(json.dumps(getattr(self, "legal_values", {"emails": [], "domains": []})))
+
     def gemini_classify(self, text):
         for act_id, answer in self.gemini.items():
             if act_id in text:
@@ -685,9 +694,9 @@ class Queue(Base):
         }
         code = w.verify(self.cfg, self.clients)
         self.assertNotEqual(code, 0)
-        # A1h: stale → Air-Handlungssatz, Wiedergefundenes → technischer Satz
+        # A1j: stale → Air-Handlungssatz, Wiedergefundenes → Handlungsmeldung
         self.assertEqual(self.clients.alerts[0], AIR_TEXT)
-        self.assertEqual(self.clients.handlungen, [True, False])
+        self.assertEqual(self.clients.handlungen, [True, True])
         self.assertIn("vid-da", self.clients.alerts[1])
         self.assertNotIn("vid-stale", self.clients.alerts[1])
 
@@ -1070,6 +1079,7 @@ class A1bQueueReport(Base):
             w.queue_export(self.cfg, self.clients)
         self.assertEqual(json.loads(buf.getvalue()), [])
         self.assertEqual(len(self.clients.alerts), 1)
+        self.assertEqual(self.clients.handlungen, [True])
         rows = self.protokoll()
         self.assertEqual([r for r in rows if r["video_id"] == "vid-fail"][0]["status"], "fehlgeschlagen")
 
@@ -1131,8 +1141,7 @@ class A1bThrottle(Base):
             "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))
         self.assertNotEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(len(self.clients.alerts), 2)
-        # verify gedrosselt (A1h: nur technische Probleme; stale ist ungedrosselt):
-        # zweimal hintereinander nur ein Alarm
+        # verify (A1j: Wiedergefundenes ist Handlungsmeldung, ungedrosselt):
         con = w.open_state(self.state_dir)
         try:
             con.execute("""INSERT INTO pitchlane_queue
@@ -1148,7 +1157,7 @@ class A1bThrottle(Base):
         self.assertNotEqual(w.verify(self.cfg, self.clients), 0)
         self.assertEqual(len(self.clients.alerts), n0 + 1)
         self.assertNotEqual(w.verify(self.cfg, self.clients), 0)
-        self.assertEqual(len(self.clients.alerts), n0 + 1)
+        self.assertEqual(len(self.clients.alerts), n0 + 2)
 
 
 class A1bUnklarPartei(Base):
@@ -1606,7 +1615,9 @@ class A1eNetz(Base):
             TimeoutError("timed out"),
             _Resp(200, envelope),
             _Resp(200, {}),
+            _Resp(200, {"data": [{"bl_value": "x@firma-a.example"}]}),
             _Resp(200, {}),
+            _Resp(200, {"data": [{"bl_value": "firma-a.example"}]}),
             _Resp(200, []),
         ]
         sleeps = self._ohne_schlaf()
@@ -1615,9 +1626,9 @@ class A1eNetz(Base):
         self.assertEqual(code, 0)
         self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
         self.assertEqual(sleeps, [2])
-        self.assertEqual(fake.call_count, 6)
+        self.assertEqual(fake.call_count, 8)
         self.assertEqual([c.kwargs["timeout"] for c in fake.call_args_list],
-                         [30, 120, 120, 30, 30, 30])
+                         [30, 120, 120, 30, 30, 30, 30, 30])
 
     def test_dreimal_503_fehler_mit_schritt_gemini(self):
         import io
@@ -1952,6 +1963,7 @@ class A1hStempelTotmann(Base):
         self.set_meta("installed_at", "2020-01-01T00:00:00+00:00")
         vor_einer_stunde = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
         self.set_meta("last_success_at", vor_einer_stunde)
+        self.set_meta("verify_success_at", vor_einer_stunde)
         self.assertEqual(w.totmann(dict(self.cfg, TOTMANN_STUNDEN="0.05"), self.clients), 1)
         self.assertEqual(w.totmann(dict(self.cfg, TOTMANN_STUNDEN="kaputt"), self.clients), 0)
         self.assertEqual(self.clients.alerts, [TOTMANN_TEXT])
@@ -2568,6 +2580,183 @@ class A1jCrmExakt(Base):
         with redirect_stderr(buf):
             self.assertEqual(w.main(["run"], env=env), 1)
         self.assertIn("AGENCY_PY_CMD", buf.getvalue())
+
+
+class A1jBestaetigung(Base):
+    HANDLUNG_FEHLT = ("Ein gesperrter Abmahner fehlte auf der Instantly-Sperrliste "
+                      "und wurde wieder eingetragen.")
+    VERIFY_TOTMANN = ("Der Abmahner-Wächter konnte seit über 26 Stunden nicht mehr prüfen, "
+                      "ob Sperren und Löschungen noch bestehen. "
+                      "Bitte schreib im Master-Chat: „Abmahner-Wächter prüfen“.")
+
+    def test_instantly_readback_fehlend_ist_fehler(self):
+        import urllib.parse
+        aufrufe = []
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            aufrufe.append((method, url, body))
+            if method == "POST":
+                return 200, {}
+            return 200, {"data": [{"bl_value": "anderer.example"}]}
+
+        with patch("abmahner_waechter._http_json", fake):
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(self.cfg).instantly_block("neu.example")
+        self.assertEqual(ctx.exception.step, "instantly")
+        get = [a for a in aufrufe if a[0] == "GET"]
+        self.assertEqual(len(get), 1)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(get[0][1]).query)
+        self.assertEqual(query["search"], ["neu.example"])
+
+        def gut(method, url, headers=None, body=None, timeout=30):
+            if method == "POST":
+                return 200, {}
+            return 200, {"data": [{"bl_value": "neu.example"}]}
+
+        with patch("abmahner_waechter._http_json", gut):
+            w.Clients(self.cfg).instantly_block("neu.example")
+
+    def test_agency_stderr_erste_zeile_ins_journal(self):
+        import io
+        import sys as _sys
+        import tempfile as _tf
+        from contextlib import redirect_stderr
+        with _tf.TemporaryDirectory() as tmp:
+            fake = os.path.join(tmp, "laut_agency.py")
+            with open(fake, "w", encoding="utf-8") as fh:
+                fh.write("import sys\n"
+                         "sys.stderr.write('suppress_pg: DB-Fehler: ReadOnlySqlTransaction\\n"
+                         "secret-wert@example.com\\n')\n"
+                         "sys.exit(3)\n")
+            cfg = dict(self.cfg)
+            cfg["AGENCY_PY_CMD"] = f"{_sys.executable} {fake}"
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                with self.assertRaises(w.StepError):
+                    w.Clients(cfg).agency_suppress("email", "secret-wert@example.com", "{}")
+        err = buf.getvalue()
+        self.assertIn("ReadOnlySqlTransaction", err)
+        self.assertNotIn("secret-wert@example.com", err)
+
+    def test_recheck_fehlend_nachtragen_mit_handlung(self):
+        self.clients.blocked = ["x@firma-a.example"]
+        self.clients.legal_values = {"emails": ["x@firma-a.example"],
+                                     "domains": ["fehlend.example"]}
+        self.assertEqual(w.verify(self.cfg, self.clients), 0)
+        self.assertIn("fehlend.example", self.clients.blocked)
+        self.assertEqual(self.clients.alerts, [self.HANDLUNG_FEHLT])
+        self.assertEqual(self.clients.handlungen, [True])
+        self.assertIsNotNone(self.meta("instantly_recheck_at"))
+        self.assertIsNotNone(self.meta("verify_success_at"))
+
+    def test_recheck_vollstaendig_still_und_nur_taeglich(self):
+        self.clients.blocked = ["x@firma-a.example"]
+        self.clients.legal_values = {"emails": ["x@firma-a.example"], "domains": []}
+        self.assertEqual(w.verify(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+        self.clients.legal_values = {"emails": ["x@firma-a.example"],
+                                     "domains": ["spaet.example"]}
+        self.assertEqual(w.verify(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+        con = w.open_state(self.state_dir)
+        try:
+            alt = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+            con.execute("UPDATE meta SET value=? WHERE key='instantly_recheck_at'", (alt,))
+            con.commit()
+        finally:
+            con.close()
+        self.assertEqual(w.verify(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [self.HANDLUNG_FEHLT])
+
+    def test_failed_handlung_und_zaehlt_stale(self):
+        con = w.open_state(self.state_dir)
+        try:
+            cur = con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,attempts,created_at,video_url)
+                VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                ("vid-fehler-1", "camp1", "sh1", "Firma F GmbH", "domain", "f.example",
+                 "claimed", 4, "2026-11-06T10:00:00+00:00", "https://app.pitchlane.com/v/1"))
+            vid = cur.lastrowid
+            con.commit()
+        finally:
+            con.close()
+        self.assertEqual(
+            w.queue_report(self.cfg, self.clients, [{"id": vid, "status": 500, "body": "boom"}]), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertEqual(self.clients.handlungen, [True])
+        self.assertIn("vid-fehler-1", self.clients.alerts[0])
+        self.assertIn("https://app.pitchlane.com/v/1", self.clients.alerts[0])
+        con = w.open_state(self.state_dir)
+        try:
+            alt = (datetime.now(timezone.utc) - timedelta(hours=7)).isoformat()
+            con.execute("UPDATE pitchlane_queue SET created_at=? WHERE id=?", (alt, vid))
+            con.commit()
+        finally:
+            con.close()
+        self.assertEqual(w.verify(self.cfg, self.clients), 1)
+        self.assertIn(AIR_TEXT, self.clients.alerts)
+
+    def test_stale_vor_verify_schleife(self):
+        alt = (datetime.now(timezone.utc) - timedelta(hours=7)).isoformat()
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                ("vid-stale-x", "camp1", "sh1", "P", "domain", "d.example", "open", alt))
+            con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                ("vid-done-x", "camp1", "sh2", "P", "domain", "d2.example", "done",
+                 datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        finally:
+            con.close()
+        self.clients.pl_fail = "Pitchlane down"
+        self.assertEqual(w.verify(self.cfg, self.clients), 1)
+        self.assertIn(AIR_TEXT, self.clients.alerts)
+
+    def test_verify_probleme_sind_handlung(self):
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                ("vid-da-9", "camp1", "sh9", "P", "domain", "da9.example", "done",
+                 datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        finally:
+            con.close()
+        self.clients.campaigns = [{"id": "camp1"}]
+        self.clients.pl_videos = {("camp1", "da9.example"): {
+            "count": 1, "videos": [pl_video("vid-da-9", "sh9", website="https://da9.example")]}}
+        self.assertEqual(w.verify(self.cfg, self.clients), 1)
+        self.assertEqual(self.clients.handlungen, [True])
+        self.assertIn("vid-da-9", self.clients.alerts[0])
+
+    def test_totmann_meldet_alten_verify_stempel(self):
+        frisch = datetime.now(timezone.utc).isoformat()
+        alt = (datetime.now(timezone.utc) - timedelta(hours=27)).isoformat()
+        self.set_meta("installed_at", alt)
+        self.set_meta("last_success_at", frisch)
+        self.set_meta("verify_success_at", alt)
+        self.assertEqual(w.totmann(self.cfg, self.clients), 1)
+        self.assertEqual(self.clients.alerts, [self.VERIFY_TOTMANN])
+        self.assertEqual(self.clients.handlungen, [True])
+        self.clients.alerts.clear()
+        self.clients.handlungen.clear()
+        self.set_meta("verify_success_at", frisch)
+        self.assertEqual(w.totmann(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_totmann_meldet_fehlenden_verify_stempel_nach_26h(self):
+        frisch = datetime.now(timezone.utc).isoformat()
+        alt = (datetime.now(timezone.utc) - timedelta(hours=27)).isoformat()
+        self.set_meta("installed_at", alt)
+        self.set_meta("last_success_at", frisch)
+        self.assertEqual(w.totmann(self.cfg, self.clients), 1)
+        self.assertEqual(self.clients.alerts, [self.VERIFY_TOTMANN])
+        self.clients.alerts.clear()
+        self.set_meta("installed_at", frisch)
+        self.assertEqual(w.totmann(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
 
 
 if __name__ == "__main__":

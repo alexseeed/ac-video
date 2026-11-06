@@ -1,8 +1,8 @@
 [Unit]
 Description=Abmahner-Wächter Totmann-Prüfung
+OnFailure=abmahner-waechter-notfall.service
 
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/abmahner-waechter.env
 ExecStart=/opt/abmahner-waechter/abmahner_waechter.py totmann
-OnFailure=abmahner-waechter-notfall.service

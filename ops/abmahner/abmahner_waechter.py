@@ -65,6 +65,10 @@ TOTMANN_TEXT = ("Der Abmahner-Wächter auf dem Server läuft seit über zwei Stu
                 "Bitte schreib im Master-Chat: „Abmahner-Wächter prüfen“.")
 AIR_TEXT = ("Auf dem Air konnten seit über sechs Stunden keine Pitchlane-Videos von Abmahnern gelöscht werden. "
             "Bitte öffne auf dem MacBook Air Chrome und melde dich bei Pitchlane an: https://app.pitchlane.com")
+HTTP_FETCH_BUDGET = 25  # Gesamtfrist je Impressum-Abruf (http_get/http_head) in Sekunden
+HTTP_FETCH_MAX_BYTES = 800000  # höchstens 800 KB je Impressum-Abruf, Rest wird abgeschnitten
+HTTP_JSON_MAX_BYTES = 20000000  # höchstens 20 MB je _http_json-Versuch
+HTTP_JSON_BUDGET_EXTRA = 10  # Gesamtfrist je _http_json-Versuch = timeout + 10 s
 
 
 def _now():
@@ -162,7 +166,24 @@ class StepError(RuntimeError):
         self.step = step
 
 
-def _http_json(method, url, headers=None, body=None, timeout=30):
+def _read_bounded(resp, deadline, limit):
+    """Höchstens limit Bytes in kleinen Blöcken; TimeoutError bei Fristablauf.
+
+    Kleine Blöcke, damit ein langsam tröpfelnder Server den Abruf nicht über
+    die Frist hinaus festhält (ein einziges read(limit) wartet bis limit).
+    """
+    out = bytearray()
+    while len(out) < limit:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Gesamtfrist überschritten")
+        block = resp.read(1)
+        if not block:
+            break
+        out += block
+    return bytes(out)
+
+
+def _http_json(method, url, headers=None, body=None, timeout=30, budget=None):
     data = json.dumps(body).encode() if body is not None else None
     merged = dict(headers or {})
     if data is not None and not any(k.lower() == "content-type" for k in merged):
@@ -170,15 +191,24 @@ def _http_json(method, url, headers=None, body=None, timeout=30):
     if not any(k.lower() == "user-agent" for k in merged):
         merged["User-Agent"] = "abmahner-waechter/1.0"  # Cloudflare (Instantly) blockt Python-urllib mit 1010
     req = urllib.request.Request(url, data=data, method=method, headers=merged)
+    if budget is None:
+        budget = timeout + HTTP_JSON_BUDGET_EXTRA
     last = None
     for attempt in range(3):
+        deadline = time.monotonic() + budget
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", "replace")
-                return resp.status, json.loads(raw) if raw else None
+                length = resp.getheader("Content-Length")
+                if length is not None and length.isdigit() and int(length) > HTTP_JSON_MAX_BYTES:
+                    raise TimeoutError("Antwort größer als 20 MB")
+                raw = _read_bounded(resp, deadline, HTTP_JSON_MAX_BYTES + 1)
+                if len(raw) > HTTP_JSON_MAX_BYTES:
+                    raise TimeoutError("Antwort größer als 20 MB")
+                text = raw.decode("utf-8", "replace")
+                return resp.status, json.loads(text) if text else None
         except urllib.error.HTTPError as err:
             try:
-                payload = json.loads(err.read().decode("utf-8", "replace") or "null")
+                payload = json.loads(_read_bounded(err, deadline, HTTP_JSON_MAX_BYTES + 1).decode("utf-8", "replace") or "null")
             except ValueError:
                 payload = None  # Fehlerbody kein JSON → nur der Status zählt weiter
             if err.code != 429 and not 500 <= (err.code or 0) <= 599:
@@ -282,18 +312,25 @@ class Clients:
         found = re.findall(r"(?:https?://)?(?:www\.)?([A-Za-z0-9.-]+\.[A-Za-z]{2,})", raw)
         return [d.lower() for d in found[:3]]
 
-    def http_get(self, url):
+    def http_get(self, url, timeout=HTTP_FETCH_BUDGET):
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 abmahner-waechter"})
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                return resp.read(800000).decode("utf-8", "ignore")
+            deadline = time.monotonic() + timeout
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                ctype = (resp.getheader("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype and ctype not in ("text/html", "text/plain"):
+                    return ""  # z.B. PDF: kein Impressum-Beleg
+                return _read_bounded(resp, deadline, HTTP_FETCH_MAX_BYTES).decode("utf-8", "ignore")
         except Exception:
             return ""  # nur Impressum-Abruf: Fehler heißt „kein Beleg", nie Abbruch
 
-    def http_head(self, url):
+    def http_head(self, url, timeout=HTTP_FETCH_BUDGET):
         req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "abmahner-check bot"})
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            start = time.monotonic()
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if time.monotonic() - start > timeout:
+                    return None  # über der Gesamtfrist: wie Netzfehler werten
                 return resp.status
         except urllib.error.HTTPError as err:
             return err.code  # Status ist Datum: Aufrufer vergleichen gegen 404

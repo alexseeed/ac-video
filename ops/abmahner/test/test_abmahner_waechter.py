@@ -1488,9 +1488,17 @@ class _Resp:
     def __init__(self, status, payload):
         self.status = status
         self._body = json.dumps(payload).encode()
+        self._pos = 0
 
     def read(self, n=-1):
-        return self._body
+        if n is None or n < 0:
+            n = len(self._body) - self._pos
+        chunk = self._body[self._pos:self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+    def getheader(self, name, default=None):
+        return default
 
     def __enter__(self):
         return self
@@ -2076,6 +2084,98 @@ class A1hKeinVerschlucken(Base):
             with self.assertRaises(w.StepError) as ctx:
                 w.Clients(self.cfg).gemini_ground_domains("Firma X")
         self.assertEqual(ctx.exception.step, "gemini")
+
+
+class A1iFristen(Base):
+    """Harte Fristen: kein Abruf hält den Wächter fest (tröpfelnd/riesig/fremd)."""
+
+    def _antwort_server(self, kopf, body):
+        """Lokaler Server: kopf = [(name, wert)], body = bytes oder b"" + tröpfeln."""
+        import http.server
+        import threading
+        import time as _time
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            hits = 0
+
+            def do_GET(self):
+                Handler.hits += 1
+                self.send_response(200)
+                for name, wert in kopf:
+                    self.send_header(name, wert)
+                self.end_headers()
+                try:
+                    if body == b"":
+                        for _ in range(300):
+                            self.wfile.write(b"x")
+                            self.wfile.flush()
+                            _time.sleep(0.1)
+                    else:
+                        self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # Abruf hat abgebrochen: Server beendet die Antwort
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}/x", Handler
+
+    def _ohne_schlaf(self):
+        sleeps = []
+        self.addCleanup(setattr, w, "_sleep", w._sleep)
+        w._sleep = sleeps.append
+        return sleeps
+
+    def test_standardwerte(self):
+        self.assertEqual((w.HTTP_FETCH_BUDGET, w.HTTP_FETCH_MAX_BYTES,
+                          w.HTTP_JSON_MAX_BYTES, w.HTTP_JSON_BUDGET_EXTRA),
+                         (25, 800000, 20000000, 10))
+
+    def test_troeftelndes_impressum_liefert_leer_nach_frist(self):
+        import time as _time
+        url, _ = self._antwort_server([("Content-Type", "text/html")], b"")
+        start = _time.monotonic()
+        self.assertEqual(w.Clients(self.cfg).http_get(url, timeout=1), "")
+        dauer = _time.monotonic() - start
+        self.assertGreaterEqual(dauer, 0.9)
+        self.assertLess(dauer, 3)
+
+    def test_riesiges_impressum_wird_abgeschnitten(self):
+        body = b"a" * 2000000
+        url, _ = self._antwort_server([("Content-Type", "text/html; charset=utf-8"),
+                                       ("Content-Length", str(len(body)))], body)
+        text = w.Clients(self.cfg).http_get(url, timeout=10)
+        self.assertEqual(len(text), w.HTTP_FETCH_MAX_BYTES)
+
+    def test_pdf_impressum_liefert_leer(self):
+        body = b"%PDF-1.4 Belegtext der nie gelesen werden darf"
+        url, _ = self._antwort_server([("Content-Type", "application/pdf"),
+                                       ("Content-Length", str(len(body)))], body)
+        self.assertEqual(w.Clients(self.cfg).http_get(url), "")
+
+    def test_troeftelndes_json_ist_zeitfehler_mit_retry(self):
+        url, handler = self._antwort_server([("Content-Type", "application/json")], b"")
+        sleeps = self._ohne_schlaf()
+        with self.assertRaises(TimeoutError):
+            w._http_json("GET", url, timeout=1, budget=1)
+        self.assertEqual(handler.hits, 3)
+        self.assertEqual(sleeps, [2, 6])
+
+    def test_riesiges_json_zaehlt_wie_zeitfehler(self):
+        url, handler = self._antwort_server(
+            [("Content-Type", "application/json"),
+             ("Content-Length", str(w.HTTP_JSON_MAX_BYTES + 1))], b"{}")
+        sleeps = self._ohne_schlaf()
+        with self.assertRaises(TimeoutError):
+            w._http_json("GET", url)
+        self.assertEqual(handler.hits, 3)
+        self.assertEqual(sleeps, [2, 6])
 
 
 if __name__ == "__main__":

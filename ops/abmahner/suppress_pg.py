@@ -32,20 +32,37 @@ def main():
                 if kind == "email":
                     cur.execute(
                         "INSERT INTO suppressed_emails(email,email_normalized,source,raw)"
-                        " VALUES(%s,lower(%s),'legal_abmahnung_auto',%s)"
-                        " ON CONFLICT DO NOTHING",
+                        " VALUES(%s,lower(%s),'legal_abmahnung_auto',%s::jsonb)"
+                        " ON CONFLICT (email_normalized) DO UPDATE SET"
+                        " source='legal_abmahnung_auto',"
+                        " raw=suppressed_emails.raw||jsonb_build_object('abmahnung',EXCLUDED.raw),"
+                        " updated_at=now()"
+                        " WHERE suppressed_emails.source NOT LIKE 'legal\\_%'"
+                        " RETURNING (xmax = 0) AS inserted",
                         (value, value, raw),
                     )
                 else:
                     cur.execute(
                         "INSERT INTO suppressed_domains(normalized_domain,source,raw)"
-                        " VALUES(lower(%s),'legal_abmahnung_auto',%s)"
-                        " ON CONFLICT DO NOTHING",
+                        " VALUES(lower(%s),'legal_abmahnung_auto',%s::jsonb)"
+                        " ON CONFLICT (normalized_domain) DO UPDATE SET"
+                        " source='legal_abmahnung_auto',"
+                        " raw=suppressed_domains.raw||jsonb_build_object('abmahnung',EXCLUDED.raw)"
+                        " WHERE suppressed_domains.source NOT LIKE 'legal\\_%'"
+                        " RETURNING (xmax = 0) AS inserted",
                         (value, raw),
                     )
+                row = cur.fetchone()
     except Exception as err:
         print(f"suppress_pg: DB-Fehler: {type(err).__name__}", file=sys.stderr)
         return 1
+    if row is None:
+        counts = {"inserted": 0, "upgraded": 0, "unchanged": 1}
+    elif row[0]:
+        counts = {"inserted": 1, "upgraded": 0, "unchanged": 0}
+    else:
+        counts = {"inserted": 0, "upgraded": 1, "unchanged": 0}
+    print(json.dumps(counts))
     return 0
 
 

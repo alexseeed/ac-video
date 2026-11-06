@@ -1158,6 +1158,114 @@ class A1bAgencyPy(Base):
             self.assertNotIn("secret-wert@example.com", str(ctx.exception))
 
 
+class A1cAgencyCounts(Base):
+    def test_upgraded_wird_zurueckgegeben(self):
+        import sys as _sys
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as tmp:
+            fake = os.path.join(tmp, "counts_agency.py")
+            with open(fake, "w", encoding="utf-8") as fh:
+                fh.write("print('{\"inserted\": 0, \"upgraded\": 1, \"unchanged\": 0}')\n")
+            cfg = dict(self.cfg)
+            cfg["AGENCY_PY_CMD"] = f"{_sys.executable} {fake}"
+            clients = w.Clients(cfg)
+            self.assertEqual(clients.agency_suppress("email", "weich@firma-soft.example", "{}"),
+                             {"inserted": 0, "upgraded": 1, "unchanged": 0})
+
+    def test_altes_skript_ohne_ausgabe_liefert_none(self):
+        import sys as _sys
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as tmp:
+            fake = os.path.join(tmp, "silent_agency.py")
+            with open(fake, "w", encoding="utf-8") as fh:
+                fh.write("pass\n")
+            cfg = dict(self.cfg)
+            cfg["AGENCY_PY_CMD"] = f"{_sys.executable} {fake}"
+            clients = w.Clients(cfg)
+            self.assertIsNone(clients.agency_suppress("domain", "firma-legal.example", "{}"))
+
+
+class A1cSperren(Base):
+    EINTRAG = {"partei": "Firma S GmbH", "mails": ["s@firma-s.example"],
+               "domains": ["firma-s.example"], "beleg": "Akt s9"}
+
+    def _datei(self, data):
+        path = os.path.join(self.tmp.name, "nachtrag.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        return path
+
+    def test_dict_format_mit_eindeutig_sperrt(self):
+        path = self._datei({"eindeutig": [self.EINTRAG]})
+        self.assertEqual(w.sperren(self.cfg, self.clients, path), 0)
+        self.assertEqual(sorted(self.clients.blocked), ["firma-s.example", "s@firma-s.example"])
+        self.assertEqual(sorted((k, v) for k, v, _ in self.clients.psql),
+                         [("domain", "firma-s.example"), ("email", "s@firma-s.example")])
+        raw = json.loads(self.clients.psql[0][2])
+        self.assertEqual(raw["partei"], "Firma S GmbH")
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_listen_format_sperrt(self):
+        path = self._datei([dict(self.EINTRAG)])
+        self.assertEqual(w.sperren(self.cfg, self.clients, path), 0)
+        self.assertEqual(sorted(self.clients.blocked), ["firma-s.example", "s@firma-s.example"])
+
+    def test_freemail_domain_wird_nicht_gesperrt(self):
+        path = self._datei([{"partei": "Gabi", "mails": ["gabi.qz84@gmail.com"],
+                             "domains": ["gmail.com"], "beleg": "Akt g1"}])
+        self.assertEqual(w.sperren(self.cfg, self.clients, path), 0)
+        self.assertEqual(self.clients.blocked, ["gabi.qz84@gmail.com"])
+        self.assertEqual([v for _, v, _ in self.clients.psql], ["gabi.qz84@gmail.com"])
+
+    def test_ausgeschlossene_und_plattform_domains_werden_nicht_gesperrt(self):
+        path = self._datei([{"partei": "P", "mails": [], "domains": ["instagram.com", "shop.wixsite.com"],
+                             "beleg": "Akt p1"}])
+        self.assertEqual(w.sperren(self.cfg, self.clients, path), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.psql, [])
+
+    def test_dry_run_zeigt_nur_anzahlen(self):
+        import io
+        from contextlib import redirect_stdout
+        path = self._datei({"eindeutig": [self.EINTRAG]})
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(w.sperren(self.cfg, self.clients, path, dry_run=True), 0)
+        self.assertEqual(json.loads(buf.getvalue()), {"eintraege": 1, "mails": 1, "domains": 1})
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.psql, [])
+
+    def test_fehler_alarmiert_und_stoppt(self):
+        path = self._datei([self.EINTRAG])
+        self.clients.block_fail = "Instantly down"
+        self.assertNotEqual(w.sperren(self.cfg, self.clients, path), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Firma S GmbH", self.clients.alerts[0])
+
+    def test_ungueltige_datei_exit_2_ohne_alarm(self):
+        import io
+        from contextlib import redirect_stderr
+        for path in (os.path.join(self.tmp.name, "fehlt.json"),
+                     self._datei({"falsch": []})):
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                self.assertEqual(w.sperren(self.cfg, self.clients, path), 2)
+        self.assertEqual(self.clients.alerts, [])
+        self.assertEqual(self.clients.blocked, [])
+
+    def test_cli_verdrahtet_datei_und_flags(self):
+        import io
+        from contextlib import redirect_stderr
+        env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.main(["sperren"], env=env), 2)
+        path = self._datei([dict(self.EINTRAG)])
+        with patch("abmahner_waechter.Clients", lambda cfg: self.clients):
+            self.assertEqual(w.main(["sperren", "--datei", path], env=env), 0)
+        self.assertEqual(sorted(self.clients.blocked), ["firma-s.example", "s@firma-s.example"])
+
+
 class A1bTick(Base):
     def test_tick_faehrt_verify_auch_bei_run_fehler(self):
         self.set_cursor()

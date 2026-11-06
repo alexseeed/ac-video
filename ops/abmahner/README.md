@@ -10,7 +10,8 @@ Unklares und Fehler gehen per `ops-alert` raus.
 
 - `abmahner_waechter.py` – Server-Job, nur Python-Stdlib. CLI: `run
   [--dry-run] [--since ISO]`, `queue-export`, `queue-report` (JSON auf
-  stdin), `verify`, `tick` (run, dann verify, Exit ≠ 0 wenn eins scheitert).
+  stdin), `verify`, `tick` (run, dann verify, Exit ≠ 0 wenn eins scheitert),
+  `sperren --datei <json> [--dry-run]` (Nachtrag aus `{"eindeutig": [...]}`).
 - `suppress_pg.py` – läuft im Container `agency-anreicherung-api` (dortiges
   `psycopg` + `SUPABASE_DB_URL`), parametrisierte Agentur-Sperre.
 - `air/pitchlane_delete.mjs` – Air-Job, nur Node-eingebaut. Holt die

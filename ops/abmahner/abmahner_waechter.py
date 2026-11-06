@@ -3,8 +3,9 @@
 
 Nur Standardbibliothek. Schlüsselwerte werden nie ausgegeben, geloggt oder
 protokolliert. Aufruf: run [--dry-run] [--since ISO] | queue-export |
-queue-report | verify | tick. Nahtstellen für Tests: run(), queue_export(),
-queue_report(), verify(), tick() mit injizierten Clients; SQLite-Dateien echt.
+queue-report | verify | tick | sperren --datei <json> [--dry-run].
+Nahtstellen für Tests: run(), queue_export(), queue_report(), verify(),
+tick(), sperren() mit injizierten Clients; SQLite-Dateien echt.
 """
 import base64
 import csv
@@ -269,6 +270,16 @@ class Clients:
             raise RuntimeError("Agentur-DB-Sperre scheiterte")
         if proc.returncode != 0:
             raise RuntimeError("Agentur-DB-Sperre scheiterte")
+        try:
+            data = json.loads((proc.stdout or b"").decode("utf-8", "replace"))
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        counts = {key: data.get(key) for key in ("inserted", "upgraded", "unchanged")}
+        if any(not isinstance(v, int) or isinstance(v, bool) for v in counts.values()):
+            return None
+        return counts
 
     psql_suppress = agency_suppress
 
@@ -724,6 +735,49 @@ def _sperren(cfg, clients, activity, record):
         suppress("domain", domain, raw)
 
 
+def _sperren_filter(entry):
+    mails = _clean_mails(entry.get("mails") if isinstance(entry.get("mails"), list) else [])
+    domains = []
+    raw_domains = entry.get("domains") if isinstance(entry.get("domains"), list) else []
+    for raw in raw_domains:
+        domain = _norm_domain(raw)
+        if _domain_usable(domain) and not _is_platform_host(domain) and domain not in domains:
+            domains.append(domain)
+    return mails, domains
+
+
+def sperren(cfg, clients, path, dry_run=False):
+    """Nachtrag-Sperre aus Datei: {"eindeutig": [...]} oder [...]; Einträge
+    wie {"partei": ..., "mails": [...], "domains": [...], "beleg": ...}."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        print("abmahner-waechter: Sperrdatei ungültig", file=sys.stderr)
+        return 2
+    entries = data.get("eindeutig") if isinstance(data, dict) else data
+    if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
+        print("abmahner-waechter: Sperrdatei ungültig", file=sys.stderr)
+        return 2
+    jobs = [(e.get("partei") or "Unbekannt", e.get("beleg") or "", *_sperren_filter(e)) for e in entries]
+    if dry_run:
+        print(json.dumps({"eintraege": len(jobs), "mails": sum(len(m) for _, _, m, _ in jobs),
+                          "domains": sum(len(d) for _, _, _, d in jobs)}))
+        return 0
+    for partei, beleg, mails, domains in jobs:
+        try:
+            _sperren(cfg, clients, {"date_created": beleg},
+                     {"firma": partei, "name": "", "mails": mails, "domains": domains})
+        except Exception as err:
+            try:
+                clients.alert(f"Abmahner-Wächter: Nachtrag-Sperre scheiterte bei {partei}: {err}")
+            except Exception:
+                pass
+            print(f"abmahner-waechter: Sperre scheiterte bei {partei}", file=sys.stderr)
+            return 1
+    return 0
+
+
 def _alerted(con, key):
     return con.execute("SELECT 1 FROM alerted_cases WHERE case_key=?", (key,)).fetchone() is not None
 
@@ -1045,16 +1099,26 @@ def _parse_run_flags(argv):
     return dry_run, since, None
 
 
+def _parse_sperren_flags(argv):
+    try:
+        path = argv[argv.index("--datei") + 1]
+    except (ValueError, IndexError):
+        return None, "--datei fehlt"
+    return path, None
+
+
 def main(argv=None, env=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
-    if not argv or argv[0] not in ("run", "queue-export", "queue-report", "verify", "tick"):
-        print("Aufruf: run [--dry-run] [--since ISO] | queue-export | queue-report | verify | tick", file=sys.stderr)
+    if not argv or argv[0] not in ("run", "queue-export", "queue-report", "verify", "tick", "sperren"):
+        print("Aufruf: run [--dry-run] [--since ISO] | queue-export | queue-report | verify | tick | sperren --datei <json> [--dry-run]", file=sys.stderr)
         return 2
     command = argv[0]
     need = ["STATE_DIR"] if command in ("queue-export", "queue-report") else REQUIRED_RUN
     if command == "verify":
         need = ["STATE_DIR", "PITCHLANE_API_KEY"]
+    if command == "sperren":
+        need = ["INSTANTLY_API_KEY"]
     cfg, missing = load_config(env, need)
     if missing:
         print(f"abmahner-waechter: {missing} fehlt", file=sys.stderr)
@@ -1068,6 +1132,12 @@ def main(argv=None, env=None):
         if command == "run":
             return run(cfg, clients, dry_run, since)
         return tick(cfg, clients, dry_run, since)
+    if command == "sperren":
+        path, flag_err = _parse_sperren_flags(argv)
+        if flag_err:
+            print(f"abmahner-waechter: {flag_err}", file=sys.stderr)
+            return 2
+        return sperren(cfg, clients, path, "--dry-run" in argv)
     if command == "queue-export":
         return queue_export(cfg, clients)
     if command == "queue-report":

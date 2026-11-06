@@ -55,3 +55,31 @@
    (z. B. `docker exec -i agency-anreicherung-api python3`).
 2. Einmal `tick --dry-run --since <alt>` prüfen, dann Timer laufen lassen.
 3. Air-Job aktualisieren (`ABMAHNER_SSH` als einfacher Befehl mit Leerzeichen).
+
+## Nachtrag A1c: rechtliche Sperre siegt + `sperren`-Befehl
+
+- `suppress_pg.py`: `ON CONFLICT (email_normalized)` /
+  `(normalized_domain) DO UPDATE` setzt weiche Quellen (`blacklist_sync`,
+  `close_blacklist_webhook`, `pitchlane_existing`, …) auf
+  `legal_abmahnung_auto` hoch und hängt den Abmahn-Beleg per
+  `raw || jsonb_build_object('abmahnung', EXCLUDED.raw)` an (Mails mit
+  `updated_at=now()`); bestehende `legal_*` bleiben per
+  `WHERE source NOT LIKE 'legal\_%'` unverändert. Stdout: eine Zeile
+  `{"inserted":n,"upgraded":n,"unchanged":n}` via
+  `RETURNING (xmax = 0)`, ohne Werte.
+- `abmahner_waechter.py`: `agency_suppress` gibt die Zählung als Dict
+  zurück (`None` bei altem Container-Skript ohne Ausgabe, tolerant gegen
+  kaputtes stdout); neuer Befehl `sperren --datei <json> [--dry-run]`
+  für `{"eindeutig": [...]}` oder reine Liste aus
+  `{"partei","mails","domains","beleg"}` — gleiche Sperre wie `run`
+  (`_sperren`: Instantly + Agentur-DB), gleiche Filter (Freemail nie als
+  Domain, Ausschlüsse, Plattform-Subdomains), kein Löschen, kein Alarm
+  außer bei Fehler (Exit 1), `--dry-run` zeigt nur Anzahlen.
+- Tests: 17 neu (7 `test_suppress_pg.py`, 10 Wächter), erst rot, dann
+  grün: `python3 -m unittest discover -s ops/abmahner/test` 59/59,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 10/10.
+- Controller: `suppress_pg.py` auf dem Server ersetzen, dann einmal
+  `sperren --datei abmahner-liste.json --dry-run` prüfen und ohne
+  `--dry-run` nachtragen. Ungeprüft: echtes Postgres-Verhalten des
+  Upserts (nur Fake-`psycopg`); Restrisiko: wiederholte Sperre
+  überschreibt `raw.abmahnung` (nur der jüngste Beleg bleibt).

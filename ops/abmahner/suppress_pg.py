@@ -29,17 +29,19 @@ def main():
     try:
         with psycopg.connect(dsn) as con:
             with con.cursor() as cur:
+                # Supabase-Pooler liefert teils Sitzungen mit default_transaction_read_only=on (06.11.: 13/30)
+                cur.execute("SET TRANSACTION READ WRITE")
                 if kind == "email":
                     cur.execute(
-                        "INSERT INTO suppressed_emails(email,email_normalized,source,raw)"
-                        " VALUES(%s,lower(%s),'legal_abmahnung_auto',%s::jsonb)"
+                        "INSERT INTO suppressed_emails(email,source,raw)"
+                        " VALUES(lower(%s),'legal_abmahnung_auto',%s::jsonb)"
                         " ON CONFLICT (email_normalized) DO UPDATE SET"
                         " source='legal_abmahnung_auto',"
                         " raw=suppressed_emails.raw||jsonb_build_object('abmahnung',EXCLUDED.raw),"
                         " updated_at=now()"
                         " WHERE suppressed_emails.source NOT LIKE 'legal\\_%%'"
                         " RETURNING (xmax = 0) AS inserted",
-                        (value, value, raw),
+                        (value, raw),
                     )
                 else:
                     cur.execute(

@@ -10,11 +10,17 @@ const script = path.resolve(import.meta.dirname, '../deploy/ac-video-waechter.py
 const key = 'waechter-fixture-key';
 const stalled = (n: number, m: number) => `ac-video steht: ${n} Videos warten, seit ${m} Minuten keine Bewegung. Bitte den Worker auf dem Air prüfen.`;
 const unreachable = 'ac-video antwortet nicht. Videos können gerade nicht erstellt werden. Bitte den Server prüfen.';
+const deferred = (n: number) => `ac-video: ${n} Videos warten seit über 24 Stunden auf einen freien Rechner. Bitte den Freigabe-Timer auf dem Air prüfen.`;
 const recovered = 'ac-video läuft wieder.';
 
 function ops(queued: number, rendering: number, claimAgoMin: number | null, completeAgoMin: number | null) {
   const stamp = (ago: number | null) => ago === null ? null : new Date(Date.now() - ago * 60_000).toISOString();
   return { queue: { queued, rendering }, worker: { lastClaimAt: stamp(claimAgoMin), lastCompleteAt: stamp(completeAgoMin) } };
+}
+function opsDeferred(queued: number, rendering: number, claimAgoMin: number | null, completeAgoMin: number | null, deferredCount: number, deferredAgoMin: number | null) {
+  const base = ops(queued, rendering, claimAgoMin, completeAgoMin);
+  const stamp = deferredAgoMin === null ? null : new Date(Date.now() - deferredAgoMin * 60_000).toISOString();
+  return { ...base, queue: { ...base.queue, deferred: deferredCount, oldestDeferredAt: stamp } };
 }
 
 async function setup(t: any) {
@@ -151,6 +157,33 @@ test('scheiternder Versand: Fehlercode, Zustand unverändert, nächster Lauf mel
   assert.equal(await readFile(app.statePath, 'utf8'), '{"sentinel":true}');
   assert.equal((await app.run()).code, 0);
   assert.deepEqual(await app.alerts(), [stalled(1, 20)]);
+});
+
+test('waechter meldet keinen Stillstand, wenn nur zurückgestellte Videos warten', async t => {
+  const app = await setup(t);
+  app.serve(opsDeferred(0, 0, 2880, 2880, 5, 60));
+  assert.equal((await app.run()).code, 0);
+  assert.deepEqual(await app.alerts(), []);
+});
+
+test('waechter meldet über 24 Stunden alte deferred-Videos einmal und entwarnt nach Freigabe', async t => {
+  const app = await setup(t);
+  app.serve(opsDeferred(0, 0, 1, 1, 2, 25 * 60));
+  assert.equal((await app.run()).code, 0);
+  assert.deepEqual(await app.alerts(), [deferred(2)]);
+  assert.equal((await app.run()).code, 0);
+  assert.deepEqual(await app.alerts(), [deferred(2)]);
+  app.serve(opsDeferred(0, 0, 1, 1, 0, null));
+  assert.equal((await app.run()).code, 0);
+  assert.deepEqual(await app.alerts(), [deferred(2), recovered]);
+});
+
+test('waechter wiederholt die deferred-Meldung nach 61 Minuten', async t => {
+  const app = await setup(t);
+  app.serve(opsDeferred(0, 0, 1, 1, 3, 30 * 60));
+  await writeFile(app.statePath, JSON.stringify({ active: 'deferred', alertedAt: Math.floor(Date.now() / 1000) - 61 * 60, failures: 0 }));
+  assert.equal((await app.run()).code, 0);
+  assert.deepEqual(await app.alerts(), [deferred(3)]);
 });
 
 test('AC_VIDEO_WAECHTER_MINUTEN überschreibt die Schwelle', async t => {

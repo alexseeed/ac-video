@@ -42,7 +42,7 @@ test('platform campaign projections contain exact safe fields and all status cou
   store.db.prepare("UPDATE videos SET status='failed' WHERE id=?").run(failed.id);
   const summary = store.platformCampaigns().find(row => row.id === id)!;
   assert.deepEqual(Object.keys(summary).sort(), ['id', 'name', 'createdAt', 'domain', 'durationSec', 'pageCount', 'counts'].sort());
-  assert.deepEqual(summary.counts, { total: 5, created: 1, queued: 1, rendering: 1, rendered: 1, failed: 1, cancelled: 0 });
+  assert.deepEqual(summary.counts, { total: 5, created: 1, queued: 1, rendering: 1, rendered: 1, failed: 1, cancelled: 0, deferred: 0 });
   assert.equal(summary.pageCount, 1); assert.equal(summary.domain, 'videos.example.invalid');
   const detail = store.platformCampaign(id); assert.deepEqual(detail.leadSchemaMapping, { website: 'capture_url' });
   assert.deepEqual(detail.variableSchema, store.schema(id, 'schema').variableSchema);
@@ -102,7 +102,7 @@ test('platform UTC statistics count accepted session events, unique videos and z
   state.store.track(two.shortId, 'VIEWED', 'second'); state.store.track(foreign.shortId, 'VIEWED', 'foreign');
   state.setTime('2026-10-16T00:00:00.000Z'); state.store.track(two.shortId, 'VIEWED', 'following-day');
   const oneDay = state.store.platformStats(state.id, { from: '2026-10-15', to: '2026-10-15' });
-  assert.deepEqual(oneDay, { from: '2026-10-15', to: '2026-10-15', videos: { total: 3, rendered: 2, cancelled: 0 },
+  assert.deepEqual(oneDay, { from: '2026-10-15', to: '2026-10-15', videos: { total: 3, rendered: 2, cancelled: 0, deferred: 0 },
     events: { VIDEO_VIEWED: 3, VIDEO_STARTED: 2, VIDEO_FINISHED: 2 }, uniqueVideos: { viewed: 2, started: 1, finished: 1 },
     daily: [{ date: '2026-10-15', views: 3, starts: 2, finishes: 2 }] });
   const range = state.store.platformStats(state.id, { from: '2026-10-15', to: '2026-10-17' });

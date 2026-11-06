@@ -156,3 +156,21 @@ Der Timer läuft alle 5 Minuten. Die drei Meldungen und ihre Bedeutung:
 - `ac-video läuft wieder.` — Einmalige Entwarnung, sobald nach einer Meldung wieder Bewegung stattfindet oder der Server wieder antwortet.
 
 Solange ein Zustand anhält, wiederholt sich die Meldung nach 60 Minuten. Wartet nichts, meldet der Wächter nie, egal wie alt die Zeitstempel sind. Schlägt ein Lauf selbst fehl (z. B. fehlende `.env` oder fehlgeschlagener Versand), meldet `ac-video-waechter-alarm.service` per `OnFailure`, dass der Wächter gerade nicht läuft. Pfade und Basis-URL sind per `AC_VIDEO_ENV_FILE`, `AC_VIDEO_URL`, `AC_VIDEO_WAECHTER_STATE` und `OPS_ALERT_BIN` überschreibbar.
+
+Der Wächter meldet zusätzlich `ac-video: <n> Videos warten seit über 24 Stunden auf einen freien Rechner. Bitte den Freigabe-Timer auf dem Air prüfen.`, sobald das älteste zurückgestellte Video (`ops`-Felder `queue.deferred`, `queue.oldestDeferredAt`) älter als 24 Stunden ist. Gleiche Entwarnung und Wiederholung wie oben. Zurückgestellte Videos zählen nicht als wartend für den Stillstands-Alarm.
+
+## Air: zurückgestellter Retry bei ruhigem Rechner
+
+Scheitert ein Video ausgewählter Kampagnen dreimal mit `render_failed`, wird es nicht `failed`, sondern `deferred` zurückgestellt. Nach außen (Public-API) meldet es `QUEUED`, damit der Feeder den Lead nicht verwirft; die Platform-API zeigt `deferred` als eigenen Status mit Zählung und Statusfilter. `website_unreachable` scheitert weiter endgültig. Die Auswahl steht in der Server-Umgebung als `DEFERRED_RETRY_CAMPAIGNS` (kommagetrennte Kampagnen-IDs, z. B. `geo-fallback-20261105`); leer oder fehlend schaltet die Funktion ab. Nicht in `campaign.json` eintragen, sonst meldet der Worker `campaign_template_mismatch`. Die Testkampagne `geo1000-test-20261105` bleibt draußen.
+
+`deploy/ac-video-retry-release.py` (nur Python-Standardbibliothek) gibt zurückgestellte Videos frei, wenn das Air ruhig ist. Es liest `SERVER_URL` und `API_KEY` aus `~/.config/ac-video/controller.env` (`--env-file` überschreibt den Pfad; der Schlüssel erscheint nie in Ausgabe oder Logs). Pro Lauf und Kampagne (`--campaign`, mehrfach erlaubt): Liegt die 5-Minuten-Last über `--max-load` (Standard 10), geschieht nichts. Wartet in der Kampagne noch etwas (`queued`/`rendering` in der Kampagnen-Zählung), geschieht nichts — neue Videos haben Vorrang. Sonst werden bis zu `--batch` (Standard 6) der ältesten zurückgestellten Videos freigegeben (`queued` mit genau einem verbleibenden Versuch); jede Kampagne schreibt eine JSON-Zeile mit Zeit, Last, freigegebenen und verbleibenden Videos nach stdout. Fehler liefern Exit-Code ungleich 0. Manuell prüfbar mit `python3 deploy/ac-video-retry-release.py --self-test` (ohne Netzzugriffe). Die Freigabe geht auch einzeln per `POST /api/platform/v1/campaigns/<id>/deferred/release` mit `{"limit": n}` (1–50, Antwort `{released, remaining}`) oder per vorhandenem Video-`retry`.
+
+Erst im später autorisierten Controllerlauf auf dem Air installieren (Vorlage `deploy/com.agentur-consulting.ac-video-retry-release.plist`, alle 10 Minuten, alles unter `~/ac-video-worker`, weil launchd nicht auf `/Volumes/Untitled` zugreifen darf):
+
+```sh
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/ac-video-worker/data/logs"
+cp deploy/com.agentur-consulting.ac-video-retry-release.plist "$HOME/Library/LaunchAgents/"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.agentur-consulting.ac-video-retry-release.plist"
+```
+
+Rückweg: `DEFERRED_RETRY_CAMPAIGNS` auf dem Server leeren (neue Videos scheitern dann wieder sofort endgültig), danach alle noch `deferred` liegenden Videos per Freigabe-Endpunkt oder `retry` abarbeiten, bis die Zählung 0 zeigt. Niemals `deferred` Videos liegen lassen — sie würden ewig als wartend gemeldet.

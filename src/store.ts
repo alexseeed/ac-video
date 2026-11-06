@@ -12,8 +12,9 @@ export type StoredVideo = Record<string, any> & { id: string; shortId: string; c
 const LEASE_MS = 30 * 60_000;
 const RETENTION_MS = 90 * 24 * 60 * 60_000;
 const RETRIES = [60_000, 300_000, 1_800_000, 7_200_000, 43_200_000];
-const VIDEO_STATUSES = ['created', 'queued', 'rendering', 'rendered', 'failed', 'cancelled'];
+const VIDEO_STATUSES = ['created', 'queued', 'rendering', 'rendered', 'failed', 'cancelled', 'deferred'];
 export const dispatchEnabled = () => process.env.DISPATCH_ENABLED !== '0';
+export const deferredRetryCampaigns = () => new Set((process.env.DEFERRED_RETRY_CAMPAIGNS ?? '').split(',').map(id => id.trim()).filter(Boolean));
 const DAY_MS = 24 * 60 * 60_000;
 const object = (value: any): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -123,7 +124,7 @@ export class Store {
   private platformCampaignRow(campaign: Campaign & { durationSec: number }) {
     const counts: any = this.db.prepare(`SELECT count(*) total,coalesce(sum(status='created'),0) created,coalesce(sum(status='queued'),0) queued,
       coalesce(sum(status='rendering'),0) rendering,coalesce(sum(status='rendered'),0) rendered,coalesce(sum(status='failed'),0) failed,
-      coalesce(sum(status='cancelled'),0) cancelled FROM videos WHERE campaign_id=?`).get(campaign.id);
+      coalesce(sum(status='cancelled'),0) cancelled,coalesce(sum(status='deferred'),0) deferred FROM videos WHERE campaign_id=?`).get(campaign.id);
     return { id: campaign.id, name: campaign.name, createdAt: campaign.createdAt, domain: campaign.domain ?? null, durationSec: campaign.durationSec, pageCount: campaign.pages.length, counts };
   }
   platformCampaigns() {
@@ -209,7 +210,7 @@ export class Store {
     };
     const end = day(to, Math.floor(this.now() / DAY_MS) * DAY_MS); const start = day(from, end - 29 * DAY_MS);
     if (start > end || (end - start) / DAY_MS + 1 > 366) throw new HttpError(400, { errors: ['Statistics window must contain 1 to 366 UTC days'] });
-    const videos: any = this.db.prepare("SELECT count(*) total,coalesce(sum(status='rendered'),0) rendered,coalesce(sum(status='cancelled'),0) cancelled FROM videos WHERE campaign_id=?").get(campaignId);
+    const videos: any = this.db.prepare("SELECT count(*) total,coalesce(sum(status='rendered'),0) rendered,coalesce(sum(status='cancelled'),0) cancelled,coalesce(sum(status='deferred'),0) deferred FROM videos WHERE campaign_id=?").get(campaignId);
     const rows = this.db.prepare(`SELECT e.trigger,strftime('%Y-%m-%d',e.event_at / 1000,'unixepoch') date,count(*) n
       FROM events e JOIN videos v ON v.id=e.video_id WHERE v.campaign_id=? AND e.event_at>=? AND e.event_at<?
       AND e.trigger IN ('VIDEO_VIEWED','VIDEO_STARTED','VIDEO_FINISHED') GROUP BY e.trigger,date ORDER BY date`).all(campaignId, start, end + DAY_MS) as any[];
@@ -230,9 +231,10 @@ export class Store {
       const video = this.rowVideo(row)!;
       if (row.lease_until > this.now()) throw new HttpError(409, { message: 'Video has an active lease' });
       if (row.status !== 'queued') {
-        if (row.status !== 'failed' && !(row.status === 'created' && !video.queuedAt)) throw new HttpError(409, { message: 'Only failed or unqueued created videos can be retried' });
+        if (row.status !== 'failed' && row.status !== 'deferred' && !(row.status === 'created' && !video.queuedAt)) throw new HttpError(409, { message: 'Only failed, deferred or unqueued created videos can be retried' });
         const at = new Date(this.now()).toISOString();
         Object.assign(video, { status: 'queued', attempts: 0, queuedAt: at, queuedForRenderingAt: at, failureReason: null });
+        delete video.deferredAt;
         this.db.prepare("UPDATE videos SET status='queued',attempts=0,lease_until=NULL,lease_token=NULL,data=? WHERE id=?").run(JSON.stringify(video), video.id);
       }
       return { id: video.id, status: video.status, attempts: video.attempts, queuedAt: video.queuedAt ?? null };
@@ -244,7 +246,7 @@ export class Store {
       const row: any = this.db.prepare('SELECT * FROM videos WHERE id=? AND campaign_id=?').get(videoId, campaignId);
       if (!row) throw new HttpError(404, { message: 'Video not found' });
       if (row.lease_until > this.now()) throw new HttpError(409, { message: 'Video has an active lease' });
-      if (!['created', 'queued', 'cancelled'].includes(row.status)) throw new HttpError(409, { message: 'Only created or queued videos can be cancelled' });
+      if (!['created', 'queued', 'deferred', 'cancelled'].includes(row.status)) throw new HttpError(409, { message: 'Only created, queued or deferred videos can be cancelled' });
       if (row.status !== 'cancelled') {
         const video = this.rowVideo(row)!; video.status = 'cancelled';
         this.db.prepare("UPDATE videos SET status='cancelled',data=?,lease_until=NULL,lease_token=NULL WHERE id=?").run(JSON.stringify(video), videoId);
@@ -252,11 +254,32 @@ export class Store {
       return { id: videoId, status: 'cancelled' };
     })();
   }
+  releaseDeferredVideos(campaignId: string, limit: number) {
+    this.campaign(campaignId);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400, { errors: ['limit must be between 1 and 50'] });
+    return this.db.transaction(() => {
+      const rows = this.db.prepare("SELECT * FROM videos WHERE campaign_id=? AND status='deferred' ORDER BY json_extract(data,'$.deferredAt'),created_ms,id LIMIT ?").all(campaignId, limit) as any[];
+      const at = new Date(this.now()).toISOString();
+      const update = this.db.prepare("UPDATE videos SET status='queued',attempts=2,lease_until=NULL,lease_token=NULL,data=? WHERE id=?");
+      for (const row of rows) {
+        const video = this.rowVideo(row)!;
+        Object.assign(video, { status: 'queued', attempts: 2, queuedAt: at, queuedForRenderingAt: at, deferredRetryAt: at });
+        update.run(JSON.stringify(video), row.id);
+      }
+      const remaining = (this.db.prepare("SELECT count(*) n FROM videos WHERE campaign_id=? AND status='deferred'").get(campaignId) as any).n;
+      return { released: rows.length, remaining };
+    })();
+  }
+  private shouldDefer(video: StoredVideo, reason: string): boolean {
+    return reason !== 'website_unreachable' && !video.deferredRetryAt && deferredRetryCampaigns().has(video.campaignId);
+  }
   platformOps() {
     const queue: any = this.db.prepare(`SELECT coalesce(sum(status='created'),0) created,coalesce(sum(status='queued'),0) queued,
       coalesce(sum(status='rendering'),0) rendering,coalesce(sum(status='failed'),0) failed,coalesce(sum(status='cancelled'),0) cancelled,
+      coalesce(sum(status='deferred'),0) deferred,
       min(CASE WHEN status='created' THEN json_extract(data,'$.createdAt') END) oldestCreatedAt,
-      min(CASE WHEN status='queued' THEN json_extract(data,'$.queuedAt') END) oldestQueuedAt FROM videos`).get();
+      min(CASE WHEN status='queued' THEN json_extract(data,'$.queuedAt') END) oldestQueuedAt,
+      min(CASE WHEN status='deferred' THEN json_extract(data,'$.deferredAt') END) oldestDeferredAt FROM videos`).get();
     const activity: any = this.db.prepare('SELECT last_claim_at lastClaimAt,last_complete_at lastCompleteAt FROM worker_activity WHERE id=1').get();
     const outbox: any = this.db.prepare(`SELECT coalesce(sum(o.state IN ('pending','sending')),0) pending,coalesce(sum(o.state='dead'),0) dead,
       coalesce(sum(o.state='rejected'),0) rejected,min(CASE WHEN o.state IN ('pending','sending') THEN e.event_at END) oldestPendingAt
@@ -461,7 +484,7 @@ export class Store {
     const thumbnailUrlPNG = ready ? `${base}/thumbnail/${video.shortId}.png` : null;
     const thumbnailStorageUrlPNG = ready ? `https://image.mux.com/${video.playbackId}/thumbnail.png?time=0&width=600` : null;
     const embed = (url: string | null) => videoUrl && url ? `<div><a target="_blank" href="${escapeHtml(videoUrl)}"><img style="margin:0px;box-sizing:border-box;padding:0px;width:100%;max-width:300px;height:auto" src="${escapeHtml(url)}" alt="${escapeHtml(video.title)}"></a><br /></div>` : null;
-    const renderingStatus = ({ created: 'CREATED', queued: 'QUEUED', rendering: 'RENDERING', rendered: 'RENDERED', failed: 'FAILED', cancelled: 'CANCELLED' } as any)[video.status];
+    const renderingStatus = ({ created: 'CREATED', queued: 'QUEUED', rendering: 'RENDERING', rendered: 'RENDERED', failed: 'FAILED', cancelled: 'CANCELLED', deferred: 'QUEUED' } as any)[video.status];
     // shortcut: legacy rows do not record explicit input provenance; expose schema fields until an audited migration can recover it.
     const backupVariables = withoutVideoMetadata(object(video.explicitVariables) ? clone(video.explicitVariables) : Object.fromEntries(Object.keys(deriveSchema(campaign)).filter(key => video.variables[key] !== undefined).map(key => [key, clone(video.variables[key])])));
     const overrideRow = Object.fromEntries(Object.entries(campaign.leadSchemaMapping ?? {})
@@ -514,8 +537,15 @@ export class Store {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new HttpError(400, { errors: ['limit must be between 1 and 100'] });
     return this.db.transaction(() => {
       const now = this.now();
+      for (const row of this.db.prepare("SELECT * FROM videos WHERE status='rendering' AND lease_until<=? AND attempts>=3").all(now) as any[]) {
+        const expired = this.rowVideo(row)!;
+        if (this.shouldDefer(expired, 'render_failed')) {
+          Object.assign(expired, { status: 'deferred', failureReason: 'render_failed', deferredAt: new Date(now).toISOString() });
+          this.db.prepare("UPDATE videos SET status='deferred',lease_until=NULL,lease_token=NULL,data=? WHERE id=?").run(JSON.stringify(expired), row.id);
+        }
+      }
       this.db.prepare("UPDATE videos SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,lease_until=NULL,lease_token=NULL WHERE status='rendering' AND lease_until<=?").run(now);
-      const rows = this.db.prepare("SELECT v.* FROM videos v JOIN campaigns c ON c.id=v.campaign_id WHERE v.status='queued' AND v.attempts<3 ORDER BY coalesce(json_extract(c.data,'$.priority'),0) DESC,v.created_ms,v.id LIMIT ?").all(limit) as any[];
+      const rows = this.db.prepare("SELECT v.* FROM videos v JOIN campaigns c ON c.id=v.campaign_id WHERE v.status='queued' AND v.attempts<3 ORDER BY coalesce(json_extract(c.data,'$.priority'),0) DESC,json_extract(v.data,'$.deferredRetryAt') IS NOT NULL,v.created_ms,v.id LIMIT ?").all(limit) as any[];
       if (rows.length) this.db.prepare('UPDATE worker_activity SET last_claim_at=? WHERE id=1').run(new Date(now).toISOString());
       return rows.map(row => {
         const video = this.rowVideo(row)!; const token = randomId(32); const at = new Date(now).toISOString();
@@ -607,9 +637,12 @@ export class Store {
   fail(id: string, reason: string, leaseToken?: string) {
     if (typeof reason !== 'string' || !reason.trim() || reason.length > 1000) throw new HttpError(400, { errors: ['Invalid failure reason'] });
     return this.db.transaction(() => {
-      const row = this.leased(id, leaseToken); const video = this.rowVideo(row)!; const status = row.attempts >= 3 ? 'failed' : 'queued';
+      const row = this.leased(id, leaseToken); const video = this.rowVideo(row)!;
       // Keep only reason codes: arbitrary worker errors can contain authenticated URLs.
-      video.failureReason = reason === 'website_unreachable' ? reason : 'render_failed'; video.status = status;
+      video.failureReason = reason === 'website_unreachable' ? reason : 'render_failed';
+      let status = row.attempts >= 3 ? 'failed' : 'queued';
+      if (status === 'failed' && this.shouldDefer(video, reason)) { status = 'deferred'; video.deferredAt = new Date(this.now()).toISOString(); }
+      video.status = status;
       this.db.prepare('UPDATE videos SET status=?,data=?,lease_until=NULL,lease_token=NULL WHERE id=?').run(status, JSON.stringify(video), id);
       if (reason === 'website_unreachable' && !this.db.prepare("SELECT 1 FROM events WHERE video_id=? AND trigger='VIDEO_UNRENDERABLE'").get(id)) this.emit(video, 'VIDEO_UNRENDERABLE');
       return { success: true, status };

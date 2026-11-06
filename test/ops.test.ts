@@ -74,7 +74,7 @@ test('ops exposes durable queue/worker/outbox metrics, oldest timestamps and dis
   const app = await setup(t);
   assert.equal((await app.request('/api/platform/v1/ops', 'GET', undefined, {})).status, 401);
   assert.deepEqual(await (await app.request('/api/platform/v1/ops')).json(), {
-    queue: { created: 0, queued: 0, rendering: 0, failed: 0, cancelled: 0, oldestCreatedAt: null, oldestQueuedAt: null },
+    queue: { created: 0, queued: 0, rendering: 0, failed: 0, cancelled: 0, deferred: 0, oldestCreatedAt: null, oldestQueuedAt: null, oldestDeferredAt: null },
     worker: { lastClaimAt: null, lastCompleteAt: null }, outbox: { pending: 0, dead: 0, rejected: 0, oldestPendingAt: null }, dispatchEnabled: true,
   });
   app.create(false); app.advance(1000); const ready = app.create();
@@ -86,7 +86,7 @@ test('ops exposes durable queue/worker/outbox metrics, oldest timestamps and dis
   const failed = app.create(false); app.store.db.prepare("UPDATE videos SET status='failed' WHERE id=?").run(failed.id);
   const response = await app.request('/api/platform/v1/ops'); assert.equal(response.headers.get('cache-control'), 'no-store');
   const ops = await response.json();
-  assert.deepEqual(ops.queue, { created: 1, queued: 1, rendering: 1, failed: 1, cancelled: 1, oldestCreatedAt: start, oldestQueuedAt: '2026-10-15T12:00:03.000Z' });
+  assert.deepEqual(ops.queue, { created: 1, queued: 1, rendering: 1, failed: 1, cancelled: 1, deferred: 0, oldestCreatedAt: start, oldestQueuedAt: '2026-10-15T12:00:03.000Z', oldestDeferredAt: null });
   assert.deepEqual(ops.worker, { lastClaimAt: '2026-10-15T12:00:03.000Z', lastCompleteAt: '2026-10-15T12:00:02.000Z' });
   assert.deepEqual(ops.outbox, { pending: 1, dead: 0, rejected: 0, oldestPendingAt: '2026-10-15T12:00:02.000Z' });
   assert.doesNotMatch(JSON.stringify(ops), /sensitive|token|private|payload|target|webhookUrl|originalRow/);

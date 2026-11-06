@@ -17,8 +17,11 @@ MSG_STALLED = ("ac-video steht: {n} Videos warten, seit {m} Minuten keine Bewegu
                "Bitte den Worker auf dem Air prüfen.")
 MSG_UNREACHABLE = ("ac-video antwortet nicht. Videos können gerade nicht erstellt werden. "
                    "Bitte den Server prüfen.")
+MSG_DEFERRED = ("ac-video: {n} Videos warten seit über 24 Stunden auf einen freien Rechner. "
+                "Bitte den Freigabe-Timer auf dem Air prüfen.")
 MSG_RECOVERED = "ac-video läuft wieder."
 REPEAT_SECONDS = 60 * 60
+DEFERRED_ALARM_SECONDS = 24 * 60 * 60
 
 
 def _parse_time(value):
@@ -44,6 +47,21 @@ def _waiting_and_idle(response, now):
     return waiting, None if latest is None else (now - latest) // 60
 
 
+def _deferred_overdue(response, now):
+    """(zurückgestellte Videos, ältestes über 24 h alt?) oder None ohne Beleg."""
+    try:
+        queue = response["queue"]
+        count = queue.get("deferred", 0)
+        oldest = _parse_time(queue.get("oldestDeferredAt"))
+    except (TypeError, KeyError, AttributeError, ValueError):
+        return None
+    if isinstance(count, bool) or not isinstance(count, (int, float)):
+        return None
+    if oldest is None:
+        return int(count), False
+    return int(count), now - oldest >= DEFERRED_ALARM_SECONDS
+
+
 def decide(response, now, state, threshold_minutes):
     """Reine Entscheidung aus Antwort, Zeit und gespeichertem Zustand.
 
@@ -53,12 +71,13 @@ def decide(response, now, state, threshold_minutes):
     if not isinstance(state, dict):
         state = {}
     failures = state.get("failures") if isinstance(state.get("failures"), int) else 0
-    active = state.get("active") if state.get("active") in ("stalled", "unreachable") else None
+    active = state.get("active") if state.get("active") in ("stalled", "unreachable", "deferred") else None
     alerted_at = state.get("alertedAt") if isinstance(state.get("alertedAt"), (int, float)) else None
     try:
         waiting, idle = _waiting_and_idle(response, now)
     except (TypeError, KeyError, ValueError):
         waiting, idle = None, None
+    deferred = _deferred_overdue(response, now)
     if waiting is None:
         failures += 1
         if failures >= 2 and (active != "unreachable" or alerted_at is None or now - alerted_at >= REPEAT_SECONDS):
@@ -69,6 +88,10 @@ def decide(response, now, state, threshold_minutes):
         minutes = threshold_minutes if idle is None else idle
         if active != "stalled" or alerted_at is None or now - alerted_at >= REPEAT_SECONDS:
             return MSG_STALLED.format(n=int(waiting), m=minutes), {"active": "stalled", "alertedAt": now, "failures": 0}
+        return None, {"active": active, "alertedAt": alerted_at, "failures": 0}
+    if deferred is not None and deferred[1]:
+        if active != "deferred" or alerted_at is None or now - alerted_at >= REPEAT_SECONDS:
+            return MSG_DEFERRED.format(n=deferred[0]), {"active": "deferred", "alertedAt": now, "failures": 0}
         return None, {"active": active, "alertedAt": alerted_at, "failures": 0}
     if active is not None:
         return MSG_RECOVERED, {"active": None, "alertedAt": None, "failures": 0}

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.agentur-consulting.ac-video-retry-release</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/alexanderheeg/ac-video-worker/deploy/ac-video-retry-release.py</string>
+    <string>--campaign</string>
+    <string>geo-fallback-20261105</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/alexanderheeg/ac-video-worker</string>
+  <key>RunAtLoad</key><false/>
+  <key>StartInterval</key><integer>600</integer>
+  <key>StandardOutPath</key><string>/Users/alexanderheeg/ac-video-worker/data/logs/retry-release.log</string>
+  <key>StandardErrorPath</key><string>/Users/alexanderheeg/ac-video-worker/data/logs/retry-release.log</string>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>

@@ -38,7 +38,7 @@ test('every platform operation requires a header key and returns no-store JSON; 
   const operations: [string, string][] = [
     ['/api/platform/v1/campaigns', 'GET'], [route(), 'GET'], [route('/videos'), 'GET'], [route(`/videos/${video.id}`), 'GET'],
     [route('/stats'), 'GET'], [route(`/videos/${video.id}/preview-ticket`), 'POST'], [route(`/videos/${video.id}/retry`), 'POST'],
-    [route('/import'), 'POST'], ['/api/platform/v1/webhooks', 'GET'], ['/api/platform/v1/webhooks', 'POST'], ['/api/platform/v1/webhooks?id=fixture', 'DELETE'],
+    [route('/import'), 'POST'], [route('/deferred/release'), 'POST'], ['/api/platform/v1/webhooks', 'GET'], ['/api/platform/v1/webhooks', 'POST'], ['/api/platform/v1/webhooks?id=fixture', 'DELETE'],
   ];
   for (const [path, method] of operations) {
     for (const headers of [{}, { 'X-Api-Key': 'wrong-key' }] as Record<string, string>[]) {
@@ -65,7 +65,7 @@ test('campaign/video endpoints project safe contract fields, filter and paginate
   app.store.db.prepare('UPDATE videos SET data=? WHERE id=?').run(JSON.stringify(stored), video.id);
   const list = await (await app.request('/api/platform/v1/campaigns')).json();
   const campaign = list.find((c: any) => c.id === campaignId);
-  assert.deepEqual(campaign.counts, { total: 2, created: 1, queued: 0, rendering: 0, rendered: 1, failed: 0, cancelled: 0 });
+  assert.deepEqual(campaign.counts, { total: 2, created: 1, queued: 0, rendering: 0, rendered: 1, failed: 0, cancelled: 0, deferred: 0 });
   assert.equal(campaign.pageCount, 3); assert.equal(campaign.durationSec, 12);
   assert.equal(campaign.domain, null);
   assert.doesNotMatch(JSON.stringify(list), /base\.mp4|page2\.png|private/);
@@ -96,7 +96,7 @@ test('stats use UTC calendar dates, event session dedupe, campaign joins and uni
   }
   const response = await app.request(route('/stats?from=2026-10-15&to=2026-10-15'));
   assert.equal(response.status, 200); const stats = await response.json();
-  assert.deepEqual(stats.videos, { total: 1, rendered: 1, cancelled: 0 });
+  assert.deepEqual(stats.videos, { total: 1, rendered: 1, cancelled: 0, deferred: 0 });
   assert.deepEqual(stats.events, { VIDEO_VIEWED: 1, VIDEO_STARTED: 1, VIDEO_FINISHED: 1 });
   assert.deepEqual(stats.uniqueVideos, { viewed: 1, started: 1, finished: 1 });
   assert.deepEqual(stats.daily, [{ date: '2026-10-15', views: 1, starts: 1, finishes: 1 }]);

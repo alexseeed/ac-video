@@ -90,6 +90,8 @@ export function createApp(options: AppOptions) {
         if (route === '/ops' && method === 'GET') return respond(store.platformOps());
         const requeue = route.match(/^\/webhooks\/([A-Za-z0-9_-]+)\/requeue$/);
         if (requeue && method === 'POST') return respond(store.requeueWebhook(requeue[1], await body(req)));
+        const release = route.match(/^\/campaigns\/([A-Za-z0-9_-]+)\/deferred\/release$/);
+        if (release && method === 'POST') return respond(store.releaseDeferredVideos(release[1], (await body(req)).limit));
         if (route === '/campaigns' && method === 'GET') return respond(store.platformCampaigns());
         if (route === '/webhooks') {
           if (method === 'GET') return respond(store.platformWebhooks());

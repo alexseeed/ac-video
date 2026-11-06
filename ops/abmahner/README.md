@@ -10,14 +10,17 @@ Unklares und Fehler gehen per `ops-alert` raus.
 
 - `abmahner_waechter.py` – Server-Job, nur Python-Stdlib. CLI: `run
   [--dry-run] [--since ISO]`, `queue-export`, `queue-report` (JSON auf
-  stdin), `verify`.
+  stdin), `verify`, `tick` (run, dann verify, Exit ≠ 0 wenn eins scheitert).
+- `suppress_pg.py` – läuft im Container `agency-anreicherung-api` (dortiges
+  `psycopg` + `SUPABASE_DB_URL`), parametrisierte Agentur-Sperre.
 - `air/pitchlane_delete.mjs` – Air-Job, nur Node-eingebaut. Holt die
-  Warteschlange per ssh, löscht im eigenen Chrome-Tab je Video einzeln per
+  Warteschlange per ssh (ohne Shell, argv), wartet auf Pitchlane-Origin +
+  `readyState`, löscht im eigenen Chrome-Tab je Video einzeln per
   `DELETE /api/videos/<id>`, meldet zurück.
 - `air/com.agentur-consulting.abmahner-pitchlane.plist` – LaunchAgent-Vorlage
   (15 Min, nur Vorlage, nicht installiert).
 - `deploy/abmahner-waechter.service`, `deploy/abmahner-waechter.timer` –
-  systemd, stündlich, `run && verify`.
+  systemd, stündlich, `tick`.
 - `test/` – `test_abmahner_waechter.py` (unittest), `pitchlane_delete.test.mjs`
   (`node --test`), Fixtures unter `test/fixtures/` (anonymisiert, `.example`).
 
@@ -27,7 +30,8 @@ Pflicht für `run`: `CRM_API_BASE`, `CRM_API_KEY`, `KANZLEI_LEAD_ID`,
 `GEMINI_API_KEY`, `INSTANTLY_API_KEY`, `PITCHLANE_API_KEY`, `MUX_TOKEN_ID`,
 `MUX_TOKEN_SECRET`, `AC_VIDEO_DB`, `AC_VIDEO_GIF_DIR`. Optional:
 `GEMINI_MODEL` (Standard `gemini-3.8-flash`), `AC_VIDEO_PUBLIC_BASE`,
-`FEEDER_STATE_DBS` (kommagetrennt, nur lesend), `AGENCY_PSQL_CMD`,
+`FEEDER_STATE_DBS` (kommagetrennt, nur lesend), `AGENCY_PY_CMD` (z. B.
+`docker exec -i agency-anreicherung-api python3`),
 `STATE_DIR` (Standard `/var/lib/abmahner-waechter`), `OPS_ALERT_BIN`.
 Air-Job: `ABMAHNER_SSH` (ssh-Basisbefehl bis zum Skript), `ABMAHNER_CDP`
 (Standard `http://127.0.0.1:9222`). Fehlt eine Pflichtvariable: Exit 1 mit
@@ -35,8 +39,9 @@ Namen, nie Werten.
 
 ## Betrieb
 
-1. Skript nach `/opt/abmahner-waechter/abmahner_waechter.py`, Units nach
-   `/etc/systemd/system/`, `systemctl daemon-reload`, Timer enablen.
+1. Skripte nach `/opt/abmahner-waechter/` (`abmahner_waechter.py`,
+   `suppress_pg.py`), Units nach `/etc/systemd/system/`,
+   `systemctl daemon-reload`, Timer enablen.
 2. Erstlauf setzt nur den Cursor (Altfälle sind erledigt). Trockenlauf für
    alte Fälle: `run --dry-run --since 2026-01-01T00:00:00+00:00`.
 3. Air: Chrome mit Remote-Debugging (`--remote-debugging-port=9222`) und
@@ -65,12 +70,15 @@ Namen, nie Werten.
 - PDF-Anhänge werden nicht gelesen (`shortcut` im Code); meldet Gemini
   nichts, bleibt der Fall unklar und geht per Alarm raus.
 - `cal.meetergo.com` u. ä. Plattform-Subdomains zählen nie als Treffer der
-  Hauptdomain; Freemail-Domains werden nie als Domain gesperrt/gesucht.
-- `verify` läuft im Timer nach `run`; scheitert `run`, entfällt `verify`
-  diese Stunde (Fehleralarm kommt trotzdem).
+  Hauptdomain und nie als belegte Domain; Freemail-Domains werden nie als
+  Domain gesperrt/gesucht (bei Freemail-Mail nur die Mail, keine Kandidaten).
+- `tick` läuft im Timer: `verify` läuft auch, wenn `run` scheitert.
+- Pitchlane-404 beim Löschen gilt als erledigt (danach `verify` per Suche);
+  nach 5 Fehlern Status `failed` mit einmaligem Alarm, kein weiterer Export.
+- `verify` prüft erledigte Pitchlane-Löschungen per Suche + HEAD auf den
+  gespeicherten Pitchlane-Link (nur HEAD, kein Viewer-Ereignis).
 
 ## Tests
 
-`python3 -m unittest discover -s ops/abmahner/test` und im
-`ops/abmahner/test/`-Ordner `node --test` (bzw. die Testdatei direkt;
-`node --test <verzeichnis>/` expandiert auf diesem Node nicht).
+`python3 -m unittest discover -s ops/abmahner/test` und
+`node --test ops/abmahner/test/pitchlane_delete.test.mjs`.

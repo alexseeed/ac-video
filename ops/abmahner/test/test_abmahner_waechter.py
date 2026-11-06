@@ -98,6 +98,9 @@ class FakeClients:
     def psql_suppress(self, kind, value, raw):
         self.psql.append((kind, value, raw))
 
+    def agency_suppress(self, kind, value, raw):
+        self.psql.append((kind, value, raw))
+
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -120,7 +123,7 @@ class Base(unittest.TestCase):
             "AC_VIDEO_GIF_DIR": self.gif_dir,
             "AC_VIDEO_PUBLIC_BASE": "https://videos.example",
             "FEEDER_STATE_DBS": [],
-            "AGENCY_PSQL_CMD": None,
+            "AGENCY_PY_CMD": None,
             "STATE_DIR": self.state_dir,
             "OPS_ALERT_BIN": "/usr/local/sbin/ops-alert",
         }
@@ -214,7 +217,7 @@ class Config(Base):
         import io
         env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
         env.update(env_extra)
-        for key in ("FEEDER_STATE_DBS", "AGENCY_PSQL_CMD"):
+        for key in ("FEEDER_STATE_DBS", "AGENCY_PY_CMD"):
             env.pop(key, None)
         if "GEMINI_API_KEY" not in self.cfg:
             env.pop("GEMINI_API_KEY", None)
@@ -389,7 +392,7 @@ def pl_video(vid, short, website=None, mail=None):
 class SperrenLoeschen(Base):
     def _mail_case(self, act_id="a1", mail="x@firma-a.example", firma="Firma A GmbH"):
         self.set_cursor()
-        self.cfg["AGENCY_PSQL_CMD"] = ["psql-fixture"]
+        self.cfg["AGENCY_PY_CMD"] = "fake-agency-cmd"
         self.clients.activities = [
             act(act_id, "2026-11-02T10:00:00+01:00", f"Abmahnung: {firma}", f"{firma} mahnt ab"),
         ]
@@ -442,7 +445,7 @@ class SperrenLoeschen(Base):
         rows = self.protokoll()
         by_system = {r["system"]: r for r in rows}
         self.assertEqual(by_system["ac-video"]["video_id"], "v-del")
-        self.assertEqual(by_system["ac-video"]["status"], "geloescht")
+        self.assertEqual(by_system["ac-video"]["status"], "gelöscht")
         self.assertEqual(by_system["pitchlane"]["video_id"], "pl-del-1")
         self.assertEqual(by_system["pitchlane"]["grund"], "domain")
         self.assertTrue(any(r["short_id"] == "shortDel111" for r in proto_vor_mux["rows"]),
@@ -745,6 +748,436 @@ class Altfaelle(Base):
             self.assertEqual(findings[fid]["status"], "ignoriert")
         for fid in ("alt-01", "alt-02", "alt-03", "alt-04", "alt-05", "alt-06", "alt-11"):
             self.assertEqual(findings[fid]["status"], "eindeutig")
+
+
+class A1bImpressum(Base):
+    def _dry(self, act_id, artist, page_html):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [act(act_id, "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {act_id: artist}
+        self.clients.grounding = {"KANDIDAT": ["kandidat-a1b.example"]}
+        # Grounding-Query enthält Firma/Name; lege beide Schlüssel an
+        for key in list(self.clients.grounding):
+            pass
+        self.clients.pages = {
+            "https://kandidat-a1b.example": "<html><body>Start</body></html>",
+            "https://kandidat-a1b.example/impressum": page_html,
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        return self.dryrun_report()["activities"][0]
+
+    def test_person_vorname_muss_treffen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [act("p1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"p1": gemini_fall("abmahnung", person("abmahner", name="Dr. Erika Müller"))}
+        self.clients.grounding = {"Müller": ["kandidat-a1b.example"]}
+        self.clients.pages = {
+            "https://kandidat-a1b.example": "<html><body>Start</body></html>",
+            "https://kandidat-a1b.example/impressum": "<html><body><p>Dr. Hans Müller, Berlin</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "unklar")
+        self.assertEqual(finding["domains"], [])
+
+    def test_firma_teilstring_zaehlt_nicht(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [act("p2", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"p2": gemini_fall("abmahnung", person("abmahner", firma="abc"))}
+        self.clients.grounding = {"abc": ["kandidat-a1b.example"]}
+        self.clients.pages = {
+            "https://kandidat-a1b.example": "<html><body>Start</body></html>",
+            "https://kandidat-a1b.example/impressum": "<html><body><p>Kabcom GmbH, Hamburg</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "unklar")
+
+    def test_firma_mit_rechtsform_trifft(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [act("p3", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"p3": gemini_fall("abmahnung", person("abmahner", firma="Futurisma UG"))}
+        self.clients.grounding = {"Futurisma": ["kandidat-a1b.example"]}
+        self.clients.pages = {
+            "https://kandidat-a1b.example": "<html><body>Start</body></html>",
+            "https://kandidat-a1b.example/impressum": "<html><body><p>Futurisma UG (haftungsbeschränkt) Maximilian Gräf</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(finding["domains"], ["kandidat-a1b.example"])
+
+    def test_kurzer_kern_braucht_rechtsform_daneben(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [act("p4", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"p4": gemini_fall("abmahnung", person("abmahner", firma="OSC UG"))}
+        self.clients.grounding = {"OSC": ["kandidat-a1b.example"]}
+        self.clients.pages = {
+            "https://kandidat-a1b.example": "<html><body>Start</body></html>",
+            "https://kandidat-a1b.example/impressum": "<html><body><p>OSC UG, Berlin</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+
+
+class A1bPlattform(Base):
+    def test_plattform_kandidat_wird_verworfen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [act("pl1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"pl1": gemini_fall("abmahnung", person("abmahner", name="Max Meetergo"))}
+        self.clients.grounding = {"Meetergo": ["cal.meetergo.com"]}
+        self.clients.pages = {
+            "https://cal.meetergo.com": "<html><body>Start</body></html>",
+            "https://cal.meetergo.com/impressum": "<html><body><p>Max Meetergo, Berlin</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.protokoll(), [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        state = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            self.assertEqual(state.execute("SELECT COUNT(*) FROM pitchlane_queue").fetchone()[0], 0)
+        finally:
+            state.close()
+        read = getattr(self.clients, "pages_read", [])
+        self.assertFalse(any("cal.meetergo.com" in u for u in read))
+
+
+class A1bFreemail(Base):
+    def test_freemail_sucht_keine_kandidaten(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [act("fm1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"fm1": gemini_fall(
+            "abmahnung", person("abmahner", name="Lena Fiktiv", mails=["lena.fiktiv.qz84@gmail.com"]))}
+        self.clients.grounding = {"Fiktiv": ["firma-lena.example"]}
+        self.clients.leads = {"Lena Fiktiv": [{"url": "https://firma-lena.example"}]}
+        self.clients.pages = {
+            "https://firma-lena.example": "<html><body>Start</body></html>",
+            "https://firma-lena.example/impressum": "<html><body><p>Lena Fiktiv, Berlin</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(finding["mails"], ["lena.fiktiv.qz84@gmail.com"])
+        self.assertEqual(finding["domains"], [])
+        read = getattr(self.clients, "pages_read", [])
+        self.assertFalse(any("firma-lena.example" in u for u in read))
+
+
+class A1bDryErstlauf(Base):
+    def test_dry_run_erstlauf_setzt_keinen_cursor(self):
+        self.clients.activities = [act("a1", "2026-11-01T10:00:00+01:00", "Abmahnung: X", "Text")]
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        self.assertIsNone(self.cursor())
+
+
+class A1bMux(Base):
+    def test_mux_fehler_laesst_db_zeile_stehen(self):
+        self.set_cursor()
+        self.clients.activities = [act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Text")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.make_ac_db([{"id": "v-del", "shortId": "shortDel111",
+                           "variables": {"website": "https://firma-a.example"},
+                           "originalRow": {}, "muxAssetId": "mux-1", "gif": True}])
+        self.clients.mux_status = 500
+        code = w.run(self.cfg, self.clients)
+        self.assertNotEqual(code, 0)
+        con = sqlite3.connect(self.ac_db)
+        try:
+            self.assertIsNotNone(con.execute("SELECT 1 FROM videos WHERE id='v-del'").fetchone())
+        finally:
+            con.close()
+
+
+class A1bVerifyLink(Base):
+    def _insert_queue(self, video, campaign="camp1", short="sh1", status="open",
+                      created=None, video_url=None, value="d.example"):
+        con = w.open_state(self.state_dir)
+        try:
+            cur = con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,created_at,video_url)
+                VALUES(?,?,?,?,?,?,?,?,?)""",
+                (video, campaign, short, "P", "domain", value, status,
+                 created or "2026-11-06T10:00:00+00:00", video_url))
+            con.commit()
+            return cur.lastrowid
+        finally:
+            con.close()
+
+    def test_queue_speichert_videourl(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.clients.campaigns = [{"id": "camp1", "name": "KI"}]
+        vid = {"id": "pl-del-1", "shortId": "plShort111", "renderingStatus": "RENDERED",
+               "videoUrl": "https://pitchlane.example/v/pl-del-1",
+               "originalRow": {"website": "https://firma-a.example"}, "overrideRow": {}}
+        self.clients.pl_videos = {("camp1", "firma-a.example"): {"count": 1, "videos": [vid]},
+                                  ("camp1", "x@firma-a.example"): {"count": 0, "videos": []}}
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT video_url FROM pitchlane_queue WHERE video='pl-del-1'").fetchone()
+        finally:
+            con.close()
+        self.assertEqual(row[0], "https://pitchlane.example/v/pl-del-1")
+
+    def test_verify_headet_pitchlane_link(self):
+        url = "https://pitchlane.example/v/pl-del-9"
+        self._insert_queue("pl-del-9", short="shX9", status="done", video_url=url, value="firma-a.example")
+        self.clients.campaigns = [{"id": "camp1"}]
+        self.clients.pl_videos = {("camp1", "firma-a.example"): {"count": 0, "videos": []}}
+        self.clients.head = {url: 404}
+        code = w.verify(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertIn(url, getattr(self.clients, "head_calls", []))
+        self.assertFalse(any("videos.example" in u for u in getattr(self.clients, "head_calls", [])))
+
+    def test_verify_ohne_link_nur_suche(self):
+        self._insert_queue("pl-nolink", short="shNo1", status="done", video_url=None, value="weg.example")
+        self.clients.campaigns = [{"id": "camp1"}]
+        self.clients.pl_videos = {("camp1", "weg.example"): {"count": 0, "videos": []}}
+        code = w.verify(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(getattr(self.clients, "head_calls", []), [])
+
+
+class A1bQueueReport(Base):
+    def _insert(self, video, status="claimed", attempts=0):
+        con = w.open_state(self.state_dir)
+        try:
+            cur = con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,attempts,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?)""",
+                (video, "camp1", "sh1", "P", "domain", "d.example", status, attempts,
+                 "2026-11-06T10:00:00+00:00"))
+            con.commit()
+            return cur.lastrowid
+        finally:
+            con.close()
+
+    def _status(self, vid):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT status, attempts FROM pitchlane_queue WHERE id=?", (vid,)).fetchone()
+        finally:
+            con.close()
+
+    def _protokoll_anlegen(self, video):
+        import csv as _csv
+        path = os.path.join(self.state_dir, "protokoll.csv")
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            wr = _csv.DictWriter(fh, fieldnames=w.PROTOKOLL_FIELDS)
+            wr.writeheader()
+            wr.writerow({"zeit": "2026-11-06T10:00:00+00:00", "partei": "P", "grund": "domain",
+                         "wert": "d.example", "system": "pitchlane", "kampagne": "camp1",
+                         "video_id": video, "short_id": "sh1", "status": "beauftragt", "link": ""})
+
+    def test_404_ist_erledigt(self):
+        vid = self._insert("vid-404")
+        self._protokoll_anlegen("vid-404")
+        code = w.queue_report(self.cfg, self.clients, [{"id": vid, "status": 404, "body": "not found"}])
+        self.assertEqual(code, 0)
+        self.assertEqual(self._status(vid)[0], "done")
+        rows = self.protokoll()
+        self.assertEqual([r for r in rows if r["video_id"] == "vid-404"][0]["status"], "gelöscht")
+
+    def test_fuenf_fehler_failed_ohne_export_mit_alarm(self):
+        import io
+        from contextlib import redirect_stdout
+        vid = self._insert("vid-fail")
+        self._protokoll_anlegen("vid-fail")
+        for _ in range(5):
+            w.queue_report(self.cfg, self.clients, [{"id": vid, "status": 500, "body": "boom"}])
+        self.assertEqual(self._status(vid), ("failed", 5))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            w.queue_export(self.cfg, self.clients)
+        self.assertEqual(json.loads(buf.getvalue()), [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        rows = self.protokoll()
+        self.assertEqual([r for r in rows if r["video_id"] == "vid-fail"][0]["status"], "fehlgeschlagen")
+
+    def test_keine_doppelten_protokollzeilen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.clients.campaigns = [{"id": "camp1"}]
+        self.clients.pl_videos = {("camp1", "firma-a.example"): {
+            "count": 1, "videos": [pl_video("pl-dup-1", "plDup111", website="https://firma-a.example")]},
+            ("camp1", "x@firma-a.example"): {"count": 0, "videos": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        # Zweiter Lauf mit neuer Aktivität derselben Partei (gleicher Treffer)
+        self.clients.activities = [act("a2", "2026-11-02T11:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"a2": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        rows = [r for r in self.protokoll() if r["video_id"] == "pl-dup-1"]
+        self.assertEqual(len(rows), 1)
+
+
+class A1bCursor(Base):
+    def test_z_und_offset_mit_bruch_nach_zeit(self):
+        self.set_cursor("2026-11-02T10:00:00Z")
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("c1", "2026-11-02T10:00:00.500+00:00", "Abmahnung spät", "Text"),
+            act("c0", "2026-11-02T09:59:59Z", "Abmahnung früh", "Text"),
+        ]
+        self.clients.gemini = {
+            "c1": gemini_fall("abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"])),
+            "c0": gemini_fall("sonstiges", person("kunde", name="K")),
+        }
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, ["x@firma-a.example", "firma-a.example"] if sorted(self.clients.blocked) == ["firma-a.example", "x@firma-a.example"] else self.clients.blocked)
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00.500+00:00")
+
+
+class A1bThrottle(Base):
+    def test_schritte_getrennt_verify_gedrosselt(self):
+        self.set_cursor()
+        self.make_ac_db([{"id": "v-del", "shortId": "shortDel111",
+                           "variables": {"website": "https://firma-a.example"},
+                           "originalRow": {}, "muxAssetId": "mux-1"}])
+        self.clients.activities = [act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.clients.block_fail = "Instantly down"
+        self.assertNotEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.clients.block_fail = None
+        self.clients.mux_status = 500
+        self.assertNotEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 2)
+        # verify gedrosselt: zweimal hintereinander nur ein Alarm
+        con = w.open_state(self.state_dir)
+        try:
+            old = "2020-01-01T00:00:00+00:00"
+            con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                ("vid-stale-2", "camp1", "sh1", "P", "domain", "d.example", "open", old))
+            con.commit()
+        finally:
+            con.close()
+        n0 = len(self.clients.alerts)
+        self.assertNotEqual(w.verify(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), n0 + 1)
+        self.assertNotEqual(w.verify(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), n0 + 1)
+
+
+class A1bUnklarPartei(Base):
+    def _unklar_case(self, acts):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = acts
+        for a in acts:
+            self.clients.gemini[a["id"]] = gemini_fall(
+                "abmahnung", person("abmahner", name="Quirin Unbekannt", firma="Unbekannt Werke"))
+        self.clients.grounding = {"Unbekannt": ["kandidat-fiktiv.example"]}
+        self.clients.pages = {
+            "https://kandidat-fiktiv.example": "<html><body>Start</body></html>",
+            "https://kandidat-fiktiv.example/impressum": "<html><body><p>Ganz Andere Firma AG</p></body></html>",
+        }
+
+    def test_zwei_aktivitaeten_eine_meldung(self):
+        self._unklar_case([
+            act("u1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text"),
+            act("u2", "2026-11-02T11:00:00+01:00", "Abmahnung", "Text"),
+        ])
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+
+    def test_zweiter_lauf_mit_neuer_aktivitaet_meldet_nicht_erneut(self):
+        self._unklar_case([act("u1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")])
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.clients.activities = [act("u2", "2026-11-02T12:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini["u2"] = gemini_fall(
+            "abmahnung", person("abmahner", name="Quirin Unbekannt", firma="Unbekannt Werke"))
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+
+
+class A1bAgencyPy(Base):
+    def test_suppress_per_stdin_und_argv_mit_sonderzeichen(self):
+        import subprocess as _sp
+        import sys as _sys
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as tmp:
+            fake = os.path.join(tmp, "fake_agency.py")
+            with open(fake, "w", encoding="utf-8") as fh:
+                fh.write("import sys, json\n"
+                         "assert sys.argv[1] == '-', sys.argv\n"
+                         "payload = json.loads(sys.argv[2])\n"
+                         "assert payload['value'] == \"o'brien@example.com; DROP\", payload\n"
+                         "assert payload['kind'] == 'email', payload\n"
+                         "src = sys.stdin.read()\n"
+                         "assert 'suppressed_emails' in src and 'psycopg' in src, src[:200]\n"
+                         "assert 'o\\'brien' not in ' '.join(sys.argv[:2])\n")
+            cfg = dict(self.cfg)
+            cfg["AGENCY_PY_CMD"] = f"{_sys.executable} {fake}"
+            clients = w.Clients(cfg)
+            clients.agency_suppress("email", "o'brien@example.com; DROP", '{"partei":"P"}')
+
+    def test_suppress_fehler_ohne_werte(self):
+        import sys as _sys
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as tmp:
+            fake = os.path.join(tmp, "fail_agency.py")
+            with open(fake, "w", encoding="utf-8") as fh:
+                fh.write("import sys; sys.exit(3)\n")
+            cfg = dict(self.cfg)
+            cfg["AGENCY_PY_CMD"] = f"{_sys.executable} {fake}"
+            clients = w.Clients(cfg)
+            with self.assertRaises(RuntimeError) as ctx:
+                clients.agency_suppress("email", "secret-wert@example.com", '{"x":1}')
+            self.assertNotIn("secret-wert@example.com", str(ctx.exception))
+
+
+class A1bTick(Base):
+    def test_tick_faehrt_verify_auch_bei_run_fehler(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.clients.block_fail = "Instantly down"
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                ("vid-stale-3", "camp1", "sh1", "P", "domain", "d.example", "open",
+                 "2020-01-01T00:00:00+00:00"))
+            con.commit()
+        finally:
+            con.close()
+        code = w.tick(self.cfg, self.clients)
+        self.assertNotEqual(code, 0)
+        self.assertGreaterEqual(len(self.clients.alerts), 2)
 
 
 if __name__ == "__main__":

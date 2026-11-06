@@ -1,19 +1,21 @@
 #!/usr/bin/env node
 // Löscht Pitchlane-Videos aus einem eigenen Chrome-Tab mit der Dashboard-Sitzung.
-// Ablauf: queue-export per ssh holen, eigenen Tab öffnen, jedes Video einzeln per
-// DELETE /api/videos/<id> löschen (Token bleibt in der Seite), Tab schließen,
-// Ergebnisse per queue-report melden. Nur Runtime.evaluate, kein Fetch.enable
-// (crasht Chrome 155+). Nie DELETE /api/campaigns/<id>/videos.
+// Ablauf: queue-export per ssh holen, eigenen Tab öffnen, auf Pitchlane-Origin +
+// readyState warten, jedes Video einzeln per DELETE /api/videos/<id> löschen
+// (Token bleibt in der Seite), Tab schließen, Ergebnisse per queue-report
+// melden. Nur Runtime.evaluate, kein Fetch.enable (crasht Chrome 155+).
+// Nie DELETE /api/campaigns/<id>/videos.
 import { execFile } from 'node:child_process';
 
 export const ID_RE = /^[A-Za-z0-9_-]{10,40}$/;
 const CAMPAIGNS_URL = 'https://app.pitchlane.com/campaigns';
+const READY_ORIGIN = 'https://app.pitchlane.com';
 const DELETE_GAP_MS = 250;
 
-function defaultExec(cmd, { input } = {}) {
+function defaultExec(argv, { input } = {}) {
   return new Promise((resolve) => {
-    const child = execFile('/bin/sh', ['-c', cmd], (error, stdout, stderr) => {
-      resolve({ stdout: stdout ?? '', stderr: stderr ?? '', code: error?.code ?? 0 });
+    const child = execFile(argv[0], argv.slice(1), (error, stdout, stderr) => {
+      resolve({ stdout: stdout ?? '', stderr: stderr ?? '', code: error ? (error.code ?? 1) : 0 });
     });
     if (input) child.stdin.write(input);
     child.stdin.end();
@@ -36,6 +38,8 @@ function deleteExpression(videos) {
 })()`;
 }
 
+const READY_EXPR = `JSON.stringify({ origin: location.origin, ready: document.readyState })`;
+
 async function evaluateTab(WSClass, debuggerUrl, expression) {
   const ws = new WSClass(debuggerUrl);
   await new Promise((resolve, reject) => {
@@ -56,12 +60,23 @@ async function evaluateTab(WSClass, debuggerUrl, expression) {
   }
 }
 
-export async function runJobs({ ssh, cdp = 'http://127.0.0.1:9222', execFn = defaultExec, fetchFn = fetch, WS = WebSocket, log = console.log, err = console.error }) {
+async function waitForReady(WSClass, debuggerUrl, waitMs, pollMs) {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const state = await evaluateTab(WSClass, debuggerUrl, READY_EXPR);
+    if (state?.origin === READY_ORIGIN && state?.ready === 'complete') return;
+    if (Date.now() >= deadline) throw new Error('Tab wurde nicht bereit');
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
+export async function runJobs({ ssh, cdp = 'http://127.0.0.1:9222', execFn = defaultExec, fetchFn = fetch, WS = WebSocket, log = console.log, err = console.error, waitMs = 30000, pollMs = 500 }) {
   if (!ssh) {
     err('pitchlane_delete: ABMAHNER_SSH fehlt');
     return 1;
   }
-  const exported = await execFn(`${ssh} queue-export`);
+  const parts = String(ssh).split(' ').filter(Boolean);
+  const exported = await execFn([...parts, 'queue-export']);
   if (exported.code !== 0) {
     err(`pitchlane_delete: queue-export scheiterte (Code ${exported.code})`);
     return 1;
@@ -89,7 +104,7 @@ export async function runJobs({ ssh, cdp = 'http://127.0.0.1:9222', execFn = def
   }
   if (valid.length === 0) {
     if (report.length > 0) {
-      const done = await execFn(`${ssh} queue-report`, { input: JSON.stringify(report) });
+      const done = await execFn([...parts, 'queue-report'], { input: JSON.stringify(report) });
       if (done.code !== 0) {
         err(`pitchlane_delete: queue-report scheiterte (Code ${done.code})`);
         return 1;
@@ -102,12 +117,25 @@ export async function runJobs({ ssh, cdp = 'http://127.0.0.1:9222', execFn = def
   try {
     const opened = await fetchFn(`${cdp}/json/new?${encodeURIComponent(CAMPAIGNS_URL)}`, { method: 'PUT' });
     tab = await opened.json();
-    if (!tab?.id || !tab?.webSocketDebuggerUrl) throw new Error('kein Tab');
   } catch {
     err('pitchlane_delete: Chrome (CDP) nicht erreichbar – nichts gelöscht');
     return 1;
   }
+  if (!tab?.id) {
+    err('pitchlane_delete: Chrome (CDP) nicht erreichbar – nichts gelöscht');
+    return 1;
+  }
+  if (!tab?.webSocketDebuggerUrl) {
+    try {
+      await fetchFn(`${cdp}/json/close/${tab.id}`);
+    } catch {
+      err('pitchlane_delete: Tab ließ sich nicht schließen');
+    }
+    err('pitchlane_delete: Chrome-Tab ohne Debugger – nichts gelöscht');
+    return 1;
+  }
   try {
+    await waitForReady(WS, tab.webSocketDebuggerUrl, waitMs, pollMs);
     const byVideo = new Map(valid.map((job) => [job.video, job.id]));
     const answer = await evaluateTab(WS, tab.webSocketDebuggerUrl, deleteExpression(valid.map((job) => job.video)));
     if (answer?.error === 'not-logged-in') {
@@ -133,7 +161,7 @@ export async function runJobs({ ssh, cdp = 'http://127.0.0.1:9222', execFn = def
       err('pitchlane_delete: Tab ließ sich nicht schließen');
     }
   }
-  const done = await execFn(`${ssh} queue-report`, { input: JSON.stringify(report) });
+  const done = await execFn([...parts, 'queue-report'], { input: JSON.stringify(report) });
   if (done.code !== 0) {
     err(`pitchlane_delete: queue-report scheiterte (Code ${done.code})`);
     return 1;

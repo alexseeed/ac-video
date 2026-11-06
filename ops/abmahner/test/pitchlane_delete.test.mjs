@@ -8,11 +8,16 @@ function fakeExec({ exported, failReport = false }) {
   const calls = [];
   const execFn = async (cmd, opts = {}) => {
     calls.push({ cmd, input: opts.input ?? null });
-    if (cmd.endsWith('queue-export')) return { stdout: JSON.stringify(exported), code: 0 };
-    if (cmd.endsWith('queue-report')) return { stdout: '', code: failReport ? 1 : 0 };
-    throw new Error(`unerwarteter Befehl: ${cmd}`);
+    const last = Array.isArray(cmd) ? cmd[cmd.length - 1] : String(cmd).split(' ').pop();
+    if (last === 'queue-export') return { stdout: JSON.stringify(exported), code: 0 };
+    if (last === 'queue-report') return { stdout: '', code: failReport ? 1 : 0 };
+    throw new Error(`unerwarteter Befehl: ${JSON.stringify(cmd)}`);
   };
   return { execFn, calls };
+}
+
+function lastCmd(call) {
+  return Array.isArray(call.cmd) ? call.cmd[call.cmd.length - 1] : String(call.cmd).split(' ').pop();
 }
 
 function fakeFetch({ tabId = 'tab-1', failAll = false } = {}) {
@@ -43,7 +48,9 @@ function fakeWSClass({ page = null, failConnect = false } = {}) {
       sent.push(msg);
       const expr = msg.params?.expression ?? '';
       let value;
-      if (!page) {
+      if (expr.includes('location.origin')) {
+        value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
+      } else if (!page) {
         value = JSON.stringify({ error: 'not-logged-in' });
       } else if (page.throw) {
         queueMicrotask(() => this.onerror?.(new Error('Tab abgestürzt')));
@@ -82,7 +89,7 @@ test('löscht jedes Video einzeln über /api/videos/<id> und meldet zurück', as
   assert.match(expr, /250/);
   assert.ok(WS.sent.every((m) => m.method === 'Runtime.evaluate'));
   assert.ok(web.some((c) => c.url.includes('/json/close/tab-1')));
-  const report = calls.find((c) => c.cmd.endsWith('queue-report'));
+  const report = calls.find((c) => lastCmd(c) === 'queue-report');
   assert.ok(report);
   assert.deepEqual(JSON.parse(report.input), [
     { id: 1, status: 200, body: 'OK' },
@@ -105,7 +112,7 @@ test('weist ungültige IDs hart ab und löscht sie nicht', async () => {
   const code = await runJobs({ ssh: 'ssh fake queue', execFn, fetchFn, WS, ...out });
   assert.equal(code, 0);
   assert.deepEqual(seen, ['GuteID-1234567890']);
-  const report = JSON.parse(calls.find((c) => c.cmd.endsWith('queue-report')).input);
+  const report = JSON.parse(calls.find((c) => lastCmd(c) === 'queue-report').input);
   assert.deepEqual(report.map((r) => r.id).sort(), [1, 2, 3, 4]);
   assert.ok(report.filter((r) => r.id !== 4).every((r) => r.status !== 200));
 });
@@ -144,7 +151,7 @@ test('bei unerreichbarem CDP keine Löschung und Exit ungleich 0', async () => {
   const code = await runJobs({ ssh: 'ssh fake queue', execFn, fetchFn, WS, ...out });
   assert.notEqual(code, 0);
   assert.equal(WS.sent.length, 0);
-  assert.ok(!calls.some((c) => c.cmd.endsWith('queue-report')));
+  assert.ok(!calls.some((c) => lastCmd(c) === 'queue-report'));
 });
 
 test('ohne Login nichts löschen und Exit ungleich 0', async () => {
@@ -156,5 +163,116 @@ test('ohne Login nichts löschen und Exit ungleich 0', async () => {
   const code = await runJobs({ ssh: 'ssh fake queue', execFn, fetchFn, WS, ...out });
   assert.notEqual(code, 0);
   assert.ok(web.some((c) => c.url.includes('/json/close/tab-1')));
-  assert.ok(!calls.some((c) => c.cmd.endsWith('queue-report')));
+  assert.ok(!calls.some((c) => lastCmd(c) === 'queue-report'));
+});
+
+// A1b: ssh wird ohne Shell in argv zerlegt, Signal-Abbruch ist Fehler,
+// nach /json/new auf Pitchlane-Origin + readyState warten, Tab immer schließen.
+
+function fakeExecArgv({ exported, code = 0 } = {}) {
+  const calls = [];
+  const execFn = async (argv, opts = {}) => {
+    calls.push({ argv, input: opts.input ?? null });
+    const last = Array.isArray(argv) ? argv[argv.length - 1] : String(argv).split(' ').pop();
+    if (last === 'queue-export') return { stdout: JSON.stringify(exported), code };
+    if (last === 'queue-report') return { stdout: '', code: 0 };
+    throw new Error(`unerwarteter Befehl: ${JSON.stringify(argv)}`);
+  };
+  return { execFn, calls };
+}
+
+function fakeWSReady({ readyAfter = 1, neverReady = false, page = null } = {}) {
+  const sent = [];
+  let polls = 0;
+  return class FakeWS {
+    static sent = sent;
+    constructor(url) {
+      this.url = url;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      sent.push(msg);
+      const expr = msg.params?.expression ?? '';
+      let value;
+      if (expr.includes('location.origin')) {
+        polls += 1;
+        const ready = !neverReady && polls >= readyAfter;
+        value = JSON.stringify(ready
+          ? { origin: 'https://app.pitchlane.com', ready: 'complete' }
+          : { origin: 'https://app.pitchlane.com', ready: 'loading' });
+      } else if (!page) {
+        value = JSON.stringify({ error: 'not-logged-in' });
+      } else {
+        const ids = JSON.parse(expr.match(/for \(const id of (\[.*?\])\)/s)[1]);
+        value = JSON.stringify({ results: page(ids) });
+      }
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: msg.id, result: { result: { value } } }) }));
+    }
+    close() {}
+  };
+}
+
+test('A1b: ssh ohne Shell als argv, Signal-Abbruch ist Fehler', async () => {
+  const jobs = [];
+  const { execFn, calls } = fakeExecArgv({ exported: jobs });
+  const { fetchFn } = fakeFetch();
+  const WS = fakeWSReady({ page: (ids) => [] });
+  const out = logger();
+  const code = await runJobs({ ssh: 'ssh -p 2222 host /opt/abmahner-waechter/abmahner_waechter.py', execFn, fetchFn, WS, ...out });
+  assert.equal(code, 0);
+  assert.ok(calls.length >= 1);
+  assert.ok(Array.isArray(calls[0].argv));
+  assert.deepEqual(calls[0].argv.slice(0, 4), ['ssh', '-p', '2222', 'host']);
+  assert.equal(calls[0].argv[calls[0].argv.length - 1], 'queue-export');
+  // Signal-Abbruch (code null) ist Fehler
+  const bad = fakeExecArgv({ exported: jobs, code: null });
+  const code2 = await runJobs({ ssh: 'ssh host /opt/x.py', execFn: bad.execFn, fetchFn, WS, log: () => {}, err: () => {} });
+  assert.notEqual(code2, 0);
+});
+
+test('A1b: wartet auf Pitchlane-Origin und complete vor dem Löschen', async () => {
+  const jobs = [{ id: 1, video: 'AbC1234567-_XY', campaign: 'c1', shortId: 's1' }];
+  const { execFn } = fakeExecArgv({ exported: jobs });
+  const { fetchFn } = fakeFetch();
+  const WS = fakeWSReady({ readyAfter: 2, page: (ids) => ids.map((video) => ({ video, status: 200, body: 'OK' })) });
+  const out = logger();
+  const code = await runJobs({ ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, ...out });
+  assert.equal(code, 0);
+  const exprs = WS.sent.map((m) => m.params.expression);
+  const firstDelete = exprs.findIndex((e) => e.includes('/api/videos/'));
+  const waits = exprs.filter((e) => e.includes('location.origin'));
+  assert.ok(waits.length >= 2);
+  assert.ok(firstDelete > 0);
+  assert.ok(exprs.slice(0, firstDelete).every((e) => e.includes('location.origin')));
+});
+
+test('A1b: Timeout beim Warten löscht nichts', async () => {
+  const jobs = [{ id: 1, video: 'AbC1234567-_XY', campaign: 'c1', shortId: 's1' }];
+  const { execFn, calls } = fakeExecArgv({ exported: jobs });
+  const { fetchFn, calls: web } = fakeFetch();
+  const WS = fakeWSReady({ neverReady: true, page: (ids) => ids.map((video) => ({ video, status: 200, body: 'OK' })) });
+  const out = logger();
+  const code = await runJobs({ ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, waitMs: 50, pollMs: 5, ...out });
+  assert.notEqual(code, 0);
+  assert.ok(WS.sent.every((m) => !m.params.expression.includes('/api/videos/')));
+  assert.ok(!calls.some((c) => (Array.isArray(c.argv) ? c.argv[c.argv.length - 1] : '') === 'queue-report'));
+  assert.ok(web.some((c) => c.url.includes('/json/close/')));
+});
+
+test('A1b: Tab ohne debuggerUrl trotzdem schließen', async () => {
+  const jobs = [{ id: 1, video: 'AbC1234567-_XY', campaign: 'c1', shortId: 's1' }];
+  const { execFn } = fakeExecArgv({ exported: jobs });
+  const web = [];
+  const fetchFn = async (url, opts = {}) => {
+    web.push({ url });
+    if (url.includes('/json/new?')) return { json: async () => ({ id: 'tab-9' }) };
+    if (url.includes('/json/close/')) return { json: async () => ({}) };
+    throw new Error(`unerwartet: ${url}`);
+  };
+  const WS = fakeWSReady({ page: (ids) => [] });
+  const out = logger();
+  const code = await runJobs({ ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, ...out });
+  assert.notEqual(code, 0);
+  assert.ok(web.some((c) => c.url.includes('/json/close/tab-9')));
 });

@@ -931,38 +931,73 @@ def _instantly_candidates(clients, name, firma, cfg=None):
     return found
 
 
-def _bekannt_schluessel(name, firma):
-    """Normierte Partei plus Namens-/Firmen-Alias derselben Person."""
-    schluessel = set()
-    for text in ((firma or "").strip(), (name or "").strip()):
-        if text:
-            norm = _norm_party({"firma": text})
-            if norm and norm != "unbekannt":
-                schluessel.add(norm)
-    return schluessel
+def _bekannt_tokens(text):
+    """Vergleichs-Tokens: ohne Klammern/Rechtsformen/Titel, gefaltet, „Nachname, Vorname“ gedreht."""
+    ohne_klammern = re.sub(r"\([^)]*\)", " ", text or "")
+    if "," in ohne_klammern:
+        links, _, rechts = ohne_klammern.partition(",")
+        worte_links, worte_rechts = links.split(), rechts.split()
+        if worte_links and worte_rechts:
+            # nur der Nachname wandert hinter den Vornamenteil
+            ohne_klammern = " ".join(worte_links[:-1] + worte_rechts + worte_links[-1:])
+    gefaltet = _falte(LEGAL_FORMS.sub(" ", ohne_klammern))
+    tokens = []
+    for wort in _words(gefaltet):
+        if len(wort) > 1 and wort in TITLE_TOKENS:
+            continue  # Titel; Einzelbuchstaben (Initialen) bleiben
+        tokens.append(wort)
+    return tokens
+
+
+def _bekannt_treffer(tokens, zeilen):
+    """Genau eine bekannte Partei: voller Schlüssel enthalten (a) oder Nachname (+Vorname) eindeutig (b)."""
+    if not tokens:
+        return []
+    schluessel = []
+    for norm, mails, domains in zeilen:
+        if norm == "unbekannt":
+            continue
+        kandidaten = _bekannt_tokens(norm)
+        if kandidaten:
+            schluessel.append((kandidaten, mails, domains))
+    voll = list(dict.fromkeys((m, d) for k, m, d in schluessel
+                              if _contains_sequence(tokens, k)))
+    if len(voll) == 1:
+        return voll
+    if len(voll) > 1:
+        return []  # mehrdeutig
+    nachname = tokens[-1]
+    vorname = tokens[-2] if len(tokens) > 1 else None
+    parteien, kandidat = set(), None
+    for k, m, d in schluessel:
+        if nachname not in k:
+            continue
+        parteien.add((m, d))
+        if vorname is None or len(vorname) == 1 or vorname in k:
+            kandidat = (m, d)
+    if len(parteien) == 1 and kandidat is not None:
+        return [kandidat]
+    return []
 
 
 def _bekannte_werte(cfg, name, firma, con=None):
-    """Belegte Werte bekannter Parteien (Alias eingeschlossen), sonst leer."""
-    schluessel = _bekannt_schluessel(name, firma)
-    if not schluessel:
-        return [], []
+    """Belegte Werte bekannter Parteien (a/b-Abgleich über Firma und Name) plus Treffer-Kennzeichen."""
     conn = con if con is not None else open_state(cfg["STATE_DIR"])
     try:
-        mails, domains = [], []
-        for key in schluessel:
-            row = conn.execute("SELECT mails_json, domains_json FROM known_parties"
-                               " WHERE norm_partei=?", (key,)).fetchone()
-            if row:
-                mails += json.loads(row[0])
-                domains += json.loads(row[1])
+        zeilen = conn.execute("SELECT norm_partei, mails_json, domains_json FROM known_parties").fetchall()
     finally:
         if con is None:
             conn.close()
+    mails, domains, gefunden = [], [], False
+    for text in (firma, name):
+        for treffer_m, treffer_d in _bekannt_treffer(_bekannt_tokens(text), zeilen):
+            gefunden = True
+            mails += json.loads(treffer_m)
+            domains += json.loads(treffer_d)
     mails = _clean_mails(mails, cfg)
     domains = [d for d in dict.fromkeys(_norm_domain(d) for d in domains)
                if _domain_usable(d, cfg)]
-    return mails, domains
+    return mails, domains, gefunden
 
 
 def _bekannt_speichern(con, norm, mails, domains, quelle):
@@ -988,10 +1023,11 @@ def prove_person(cfg, clients, person, con=None):
     """Belegte Mails/Domains einer Gemini-Person plus Kandidaten-Nachweis."""
     name, firma = person.get("name") or "", person.get("firma") or ""
     if (not name.strip() and not firma.strip()) or _ist_wir(name, firma):
-        return {"name": name, "firma": firma, "mails": [], "domains": [], "candidates": []}
+        return {"name": name, "firma": firma, "mails": [], "domains": [],
+                "candidates": [], "bekannt": False}
     mails = _clean_mails(person.get("mails"), cfg)
-    bekannt_mails, bekannt_domains = _bekannte_werte(cfg, name, firma, con)
-    if bekannt_mails or bekannt_domains:
+    bekannt_mails, bekannt_domains, bekannt = _bekannte_werte(cfg, name, firma, con)
+    if bekannt:
         mails = sorted(set(mails) | set(bekannt_mails))
         domains = set(bekannt_domains)
         for mail in mails:
@@ -999,7 +1035,7 @@ def prove_person(cfg, clients, person, con=None):
             if _domain_usable(dom, cfg):
                 domains.add(dom)
         return {"name": name, "firma": firma, "mails": mails,
-                "domains": sorted(domains), "candidates": []}
+                "domains": sorted(domains), "candidates": [], "bekannt": True}
     domains = set()
     for mail in mails:
         dom = _norm_domain(mail.rsplit("@", 1)[1])
@@ -1007,7 +1043,7 @@ def prove_person(cfg, clients, person, con=None):
             domains.add(dom)
     if any(m.rsplit("@", 1)[1] in FREEMAIL for m in mails):
         return {"name": name, "firma": firma, "mails": mails,
-                "domains": sorted(domains), "candidates": []}
+                "domains": sorted(domains), "candidates": [], "bekannt": False}
     candidates = []
     for raw in person.get("domains") or []:
         norm = _norm_domain(raw)
@@ -1052,7 +1088,7 @@ def prove_person(cfg, clients, person, con=None):
         if ok:
             domains.add(domain)
     return {"name": name, "firma": firma, "mails": mails,
-            "domains": sorted(domains), "candidates": checked}
+            "domains": sorted(domains), "candidates": checked, "bekannt": False}
 
 
 def _falte(text):
@@ -1537,9 +1573,7 @@ def _throttled_alert(con, clients, kind, text):
 
 def _norm_party(record):
     raw = record.get("firma") or record.get("name") or ""
-    cleaned = LEGAL_FORMS.sub(" ", raw.lower())
-    tokens = [t for t in _words(cleaned) if t not in TITLE_TOKENS]
-    return " ".join(tokens) or "unbekannt"
+    return " ".join(_bekannt_tokens(raw)) or "unbekannt"
 
 
 def _error_step(err):
@@ -1607,6 +1641,8 @@ ZWEI_SCHLUESSEL_RE = re.compile("|".join(_STICHWORTE_GEMEINSAM + [
     "zedent", "entschadigung wegen", "sperrliste", "werbewiderspruch"]))
 RUECKFALL_STOPP_RE = re.compile("ruckforderung|rueckforderung|forderung|mahnbescheid|"
                                 "rechnung|zahlung|vergleich|insolvenz|trustpilot")
+_BETREFF_PRAEFIX_RE = re.compile(r"^(?:\s*(?:aw|wg|re|fwd)\s*:)+", re.I)
+_URHEBER_RE = re.compile("geschutzter materialien|urheberrecht|bildrechte|lizenz")
 
 
 def _zwei_schluessel(text):
@@ -1614,23 +1650,33 @@ def _zwei_schluessel(text):
     return ZWEI_SCHLUESSEL_RE.search(_falte(text)) is not None
 
 
+def _betreff_kern(subject):
+    """Betreff ohne AW:/WG:/Re:/Fwd:-Ketten."""
+    return _BETREFF_PRAEFIX_RE.sub("", str(subject or "")).strip()
+
+
+def _auto_schluessel(activity):
+    """Auto-Sperre nur bei Stichwort im Betreffkern; Urheber-Hinweis nie."""
+    kern = _falte(_betreff_kern(activity.get("subject")))
+    if _URHEBER_RE.search(kern):
+        return False
+    return ZWEI_SCHLUESSEL_RE.search(kern) is not None
+
+
 def _bekannte_partei_im_betreff(cfg, betreff, con=None):
-    """True, wenn eine bekannte Partei im (gefalteten) Betreff vorkommt."""
+    """True, wenn genau eine bekannte Partei zum Betreff passt (a/b-Abgleich)."""
     if cfg is None:
+        return False
+    tokens = _bekannt_tokens(betreff)
+    if not tokens:
         return False
     conn = con if con is not None else open_state(cfg["STATE_DIR"])
     try:
-        zeilen = conn.execute("SELECT norm_partei FROM known_parties").fetchall()
+        zeilen = conn.execute("SELECT norm_partei, mails_json, domains_json FROM known_parties").fetchall()
     finally:
         if con is None:
             conn.close()
-    text = betreff.replace("-", " ")
-    for (norm,) in zeilen:
-        if not norm or norm == "unbekannt" or len(norm) < 4:
-            continue
-        if _falte(norm) in text:
-            return True
-    return False
+    return bool(_bekannt_treffer(tokens, zeilen))
 
 
 def _rueckfall_anlass(activity, cfg=None, con=None):
@@ -1640,7 +1686,7 @@ def _rueckfall_anlass(activity, cfg=None, con=None):
     betreff = _falte(str(activity.get("subject") or ""))
     if RUECKFALL_STOPP_RE.search(betreff):
         return False
-    return not _bekannte_partei_im_betreff(cfg, betreff, con)
+    return not _bekannte_partei_im_betreff(cfg, str(activity.get("subject") or ""), con)
 
 
 def _rueckfall_text(cfg, activity):
@@ -1844,8 +1890,8 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     records = [prove_person(cfg, clients, p, con) for p in persons]
     proven = [r for r in records if r["mails"] or r["domains"]]
     offen = [r for r in records if not (r["mails"] or r["domains"])]
-    if proven and not _zwei_schluessel(text):
-        offen = proven + offen  # nur Gemini, kein Stichwort: höchstens fragen
+    if proven and not _auto_schluessel(activity):
+        offen = proven + offen  # Stichwort nur im Text: höchstens fragen
         proven = []
     if proven:
         beleg = str(activity.get("date_created") or "")
@@ -1903,17 +1949,26 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
                                                      "reason", "value", "link")} for h in hits]})
         if not offen:
             return "eindeutig"
-    if offen and not dry_run:
-        keys = [f"unklar:{_norm_party(r)}" for r in offen]
+    fraglich = [r for r in offen if not r.get("bekannt")]
+    if fraglich and not dry_run:
+        keys = [f"unklar:{_norm_party(r)}" for r in fraglich]
         if any(_frage_faellig(con, key) for key in keys):
-            _frage_stellen(con, clients, keys, _unklar_text(cfg, offen))
-    if offen:
+            _frage_stellen(con, clients, keys, _unklar_text(cfg, fraglich))
+    if fraglich:
         findings.append({**base, "status": "unklar",
+                         "parteien": [_party(r) for r in fraglich],
+                         "mails": sorted({m for r in fraglich for m in r["mails"]}),
+                         "domains": sorted({d for r in fraglich for d in r["domains"]}),
+                         "candidates": [c for r in fraglich for c in r["candidates"]]})
+        return "unklar"
+    if proven:
+        return "eindeutig"
+    if offen:
+        findings.append({**base, "status": "ignoriert",
                          "parteien": [_party(r) for r in offen],
                          "mails": sorted({m for r in offen for m in r["mails"]}),
-                         "domains": sorted({d for r in offen for d in r["domains"]}),
-                         "candidates": [c for r in offen for c in r["candidates"]]})
-        return "unklar"
+                         "domains": sorted({d for r in offen for d in r["domains"]})})
+        return "ignoriert"
     return "eindeutig"
 
 
@@ -2263,7 +2318,10 @@ def quittieren(cfg, partei=None, video=None):
     try:
         if partei:
             key = f"unklar:{_norm_party({'firma': partei})}"
-            cur = con.execute("DELETE FROM unklar_fragen WHERE party_key=?", (key,))
+            # A1o-Übergang: vor A1o gespeicherte Schlüssel (ungefaltet) mit löschen
+            alt = LEGAL_FORMS.sub(" ", partei.lower())
+            alt = "unklar:" + (" ".join(t for t in _words(alt) if t not in TITLE_TOKENS) or "unbekannt")
+            cur = con.execute("DELETE FROM unklar_fragen WHERE party_key IN (?,?)", (key, alt))
             con.commit()
             if cur.rowcount == 0:
                 print(f"abmahner-waechter: keine offene Frage für {partei}", file=sys.stderr)

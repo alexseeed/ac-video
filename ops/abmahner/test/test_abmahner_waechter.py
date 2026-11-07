@@ -850,7 +850,9 @@ class Altfaelle(Base):
             self.assertEqual(findings[fid]["status"], "ignoriert")
         # alt-09 nennt „Abmahnung“ im Text → Rückfallnetz fragt einmal nach
         self.assertEqual(findings["alt-09"]["status"], "rueckfall")
-        for fid in ("alt-01", "alt-02", "alt-03", "alt-04", "alt-05", "alt-06", "alt-11"):
+        # A1o: alt-03 („Unser Zeichen: …“) nennt das Stichwort nur im Text → Frage statt Sperre
+        self.assertEqual(findings["alt-03"]["status"], "unklar")
+        for fid in ("alt-01", "alt-02", "alt-04", "alt-05", "alt-06", "alt-11"):
             self.assertEqual(findings[fid]["status"], "eindeutig")
 
 
@@ -2467,7 +2469,8 @@ class A1jCursorUeberlappung(Base):
     def test_spaete_mail_unter_cursor_wird_trotzdem_verarbeitet(self):
         self.set_cursor("2026-11-02T10:00:00+01:00")
         self.make_ac_db([])
-        thread = act("thread-1", "2026-11-02T10:00:00.001+01:00", "Thread", "Thread mit Abmahnung")
+        # A1o: Stichwort im Betreff (ohne wäre es nur eine Frage, kein Beleg für „verarbeitet“)
+        thread = act("thread-1", "2026-11-02T10:00:00.001+01:00", "Thread: Abmahnung", "Thread mit Abmahnung")
         self.clients.activities = [thread]
         self.clients.gemini = {"thread-1": gemini_fall(
             "abmahnung", person("abmahner", firma="Firma T GmbH", mails=["t@firma-t.example"]))}

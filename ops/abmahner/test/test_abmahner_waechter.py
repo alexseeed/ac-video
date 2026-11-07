@@ -3991,5 +3991,96 @@ class A1mGeminiDeterministisch(Base):
         self.assertEqual(config["thinkingConfig"], {"thinkingBudget": 0})
 
 
+class A1mBekannteAbmahner(Base):
+    def _import_datei(self, data):
+        path = os.path.join(self.tmp.name, "bekannt.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        return path
+
+    def test_reiner_bekannt_eindeutig_ohne_frage_ohne_suche(self):
+        import io
+        from contextlib import redirect_stdout
+        path = self._import_datei({"eindeutig": [
+            {"partei": "Reiner IT-Systems GmbH", "mails": [],
+             "domains": ["reiner-itsystems.de"], "beleg": "Akt R"}]})
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(w.known_import(self.cfg, path), 0)
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("r1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Reiner IT-Systems", "Reiner IT-Systems GmbH mahnt ab.")]
+        self.clients.gemini = {"r1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Reiner IT-Systems GmbH"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertIn("reiner-itsystems.de", self.clients.blocked)
+        self.assertEqual(self.clients.alerts, [])
+        self.assertEqual(getattr(self.clients, "pages_read", []), [])
+
+    def test_namens_alias_findet_bekannte_partei(self):
+        import io
+        from contextlib import redirect_stdout
+        path = self._import_datei([
+            {"partei": "Reiner IT-Systems GmbH", "mails": ["info@reiner-itsystems.de"],
+             "domains": ["reiner-itsystems.de"], "beleg": "Akt R"}])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(w.known_import(self.cfg, path), 0)
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "Reiner IT-Systems", "firma": "",
+             "mails": [], "domains": []})
+        self.assertEqual(record["domains"], ["reiner-itsystems.de"])
+        self.assertEqual(record["candidates"], [])
+
+    def test_erfolgreiche_sperre_merkt_sich_partei(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("b1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Firma B", "Firma B GmbH mahnt ab.")]
+        self.clients.gemini = {"b1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma B GmbH",
+                                mails=["y@firma-b.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT mails_json, domains_json, quelle FROM known_parties"
+                              " WHERE norm_partei=?", ("firma b",)).fetchone()
+        finally:
+            con.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(json.loads(row[0]), ["y@firma-b.example"])
+        self.assertEqual(json.loads(row[1]), ["firma-b.example"])
+        self.assertEqual(row[2], "sperre")
+        # zweite Nachricht ohne Werte: aus bekannt eindeutig, keine Frage
+        self.clients.activities = [
+            act("b2", "2026-11-02T12:00:00+01:00",
+                "Abmahnung: Firma B", "Firma B GmbH mahnt erneut ab.")]
+        self.clients.gemini["b2"] = gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma B GmbH"))
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+        self.assertGreaterEqual(self.clients.blocked.count("firma-b.example"), 2)
+
+    def test_known_import_cli(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        path = self._import_datei([{"partei": "Firma K GmbH", "mails": ["k@firma-k.example"],
+                                    "domains": [], "beleg": "Akt K"}])
+        env = {"STATE_DIR": self.state_dir, "OWN_DOMAINS": "eigene-firma.example"}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(w.main(["known-import", "--datei", path], env=env), 0)
+        self.assertEqual(json.loads(buf.getvalue()), {"parteien": 1})
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.main(["known-import"], env=env), 2)
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.main(["known-import", "--datei",
+                                     os.path.join(self.tmp.name, "fehlt.json")], env=env), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

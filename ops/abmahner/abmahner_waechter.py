@@ -4,9 +4,10 @@
 Nur Standardbibliothek. Schlüsselwerte werden nie ausgegeben, geloggt oder
 protokolliert. Aufruf: run [--dry-run] [--since ISO] | queue-export |
 queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run] |
-air-login-fehlt.
+known-import --datei <json> | air-login-fehlt.
 Nahtstellen für Tests: run(), queue_export(), queue_report(), verify(),
-tick(), totmann(), sperren() mit injizierten Clients; SQLite-Dateien echt.
+tick(), totmann(), sperren(), known_import() mit injizierten Clients;
+SQLite-Dateien echt.
 """
 import base64
 import contextlib
@@ -904,12 +905,75 @@ def _instantly_candidates(clients, name, firma, cfg=None):
     return found
 
 
+def _bekannt_schluessel(name, firma):
+    """Normierte Partei plus Namens-/Firmen-Alias derselben Person."""
+    schluessel = set()
+    for text in ((firma or "").strip(), (name or "").strip()):
+        if text:
+            norm = _norm_party({"firma": text})
+            if norm and norm != "unbekannt":
+                schluessel.add(norm)
+    return schluessel
+
+
+def _bekannte_werte(cfg, name, firma, con=None):
+    """Belegte Werte bekannter Parteien (Alias eingeschlossen), sonst leer."""
+    schluessel = _bekannt_schluessel(name, firma)
+    if not schluessel:
+        return [], []
+    conn = con if con is not None else open_state(cfg["STATE_DIR"])
+    try:
+        mails, domains = [], []
+        for key in schluessel:
+            row = conn.execute("SELECT mails_json, domains_json FROM known_parties"
+                               " WHERE norm_partei=?", (key,)).fetchone()
+            if row:
+                mails += json.loads(row[0])
+                domains += json.loads(row[1])
+    finally:
+        if con is None:
+            conn.close()
+    mails = _clean_mails(mails, cfg)
+    domains = [d for d in dict.fromkeys(_norm_domain(d) for d in domains)
+               if _domain_usable(d, cfg)]
+    return mails, domains
+
+
+def _bekannt_speichern(con, norm, mails, domains, quelle):
+    """Merkt belegte Werte; wiederholte Sperren vereinen sich."""
+    if not norm or norm == "unbekannt":
+        return
+    row = con.execute("SELECT mails_json, domains_json FROM known_parties WHERE norm_partei=?",
+                      (norm,)).fetchone()
+    alte_m, alte_d = (json.loads(row[0]), json.loads(row[1])) if row else ([], [])
+    neu_m = sorted(set(alte_m) | set(mails or []))
+    neu_d = sorted(set(alte_d) | set(domains or []))
+    if row:
+        con.execute("UPDATE known_parties SET mails_json=?, domains_json=? WHERE norm_partei=?",
+                    (json.dumps(neu_m), json.dumps(neu_d), norm))
+    else:
+        con.execute("INSERT INTO known_parties(norm_partei,mails_json,domains_json,quelle,since)"
+                    " VALUES(?,?,?,?,?)",
+                    (norm, json.dumps(neu_m), json.dumps(neu_d), quelle, _iso(_now())))
+    con.commit()
+
+
 def prove_person(cfg, clients, person, con=None):
     """Belegte Mails/Domains einer Gemini-Person plus Kandidaten-Nachweis."""
     name, firma = person.get("name") or "", person.get("firma") or ""
     if (not name.strip() and not firma.strip()) or _ist_wir(name, firma):
         return {"name": name, "firma": firma, "mails": [], "domains": [], "candidates": []}
     mails = _clean_mails(person.get("mails"), cfg)
+    bekannt_mails, bekannt_domains = _bekannte_werte(cfg, name, firma, con)
+    if bekannt_mails or bekannt_domains:
+        mails = sorted(set(mails) | set(bekannt_mails))
+        domains = set(bekannt_domains)
+        for mail in mails:
+            dom = _norm_domain(mail.rsplit("@", 1)[1])
+            if _domain_usable(dom, cfg):
+                domains.add(dom)
+        return {"name": name, "firma": firma, "mails": mails,
+                "domains": sorted(domains), "candidates": []}
     domains = set()
     for mail in mails:
         dom = _norm_domain(mail.rsplit("@", 1)[1])
@@ -1351,17 +1415,50 @@ def sperren(cfg, clients, path, dry_run=False):
         print(json.dumps({"eintraege": len(jobs), "mails": sum(len(m) for _, _, m, _ in jobs),
                           "domains": sum(len(d) for _, _, _, d in jobs)}))
         return 0
-    for partei, beleg, mails, domains in jobs:
-        try:
-            _sperren(cfg, clients, {"date_created": beleg},
-                     {"firma": partei, "name": "", "mails": mails, "domains": domains})
-        except Exception as err:
+    con = open_state(cfg["STATE_DIR"])
+    try:
+        for partei, beleg, mails, domains in jobs:
             try:
-                clients.alert(f"Abmahner-Wächter: Nachtrag-Sperre scheiterte bei {partei}: {err}")
-            except Exception as alarm_err:  # Alarmfehler nicht still: ins Journal, Exit bleibt 1
-                print(f"abmahner-waechter: Alarm scheiterte: {alarm_err}", file=sys.stderr)
-            print(f"abmahner-waechter: Sperre scheiterte bei {partei}", file=sys.stderr)
-            return 1
+                _sperren(cfg, clients, {"date_created": beleg},
+                         {"firma": partei, "name": "", "mails": mails, "domains": domains})
+            except Exception as err:
+                try:
+                    clients.alert(f"Abmahner-Wächter: Nachtrag-Sperre scheiterte bei {partei}: {err}")
+                except Exception as alarm_err:  # Alarmfehler nicht still: ins Journal, Exit bleibt 1
+                    print(f"abmahner-waechter: Alarm scheiterte: {alarm_err}", file=sys.stderr)
+                print(f"abmahner-waechter: Sperre scheiterte bei {partei}", file=sys.stderr)
+                return 1
+            _bekannt_speichern(con, _norm_party({"firma": partei}), mails, domains, "sperre")
+        return 0
+    finally:
+        con.close()
+
+
+def known_import(cfg, path):
+    """Einmal-Import bekannter Abmahner; Format wie sperren --datei."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        print("abmahner-waechter: Importdatei ungültig", file=sys.stderr)
+        return 2
+    entries = data.get("eindeutig") if isinstance(data, dict) else data
+    if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
+        print("abmahner-waechter: Importdatei ungültig", file=sys.stderr)
+        return 2
+    con = open_state(cfg["STATE_DIR"])
+    try:
+        count = 0
+        for entry in entries:
+            partei = entry.get("partei") or "Unbekannt"
+            mails, domains = _sperren_filter(entry, cfg)
+            if not mails and not domains:
+                continue
+            _bekannt_speichern(con, _norm_party({"firma": partei}), mails, domains, "import")
+            count += 1
+    finally:
+        con.close()
+    print(json.dumps({"parteien": count}))
     return 0
 
 
@@ -1593,6 +1690,8 @@ def _drain_pending_blocks(cfg, clients, con):
             if first is not None and _now() - first > timedelta(hours=2):
                 clients.alert(_sperre_fehlt_text(partei), handlung=True)
             continue
+        _bekannt_speichern(con, _norm_party(record),
+                           record["mails"], record["domains"], "sperre")
         con.execute("INSERT OR IGNORE INTO pending_video_search"
                     "(partei, mails_json, domains_json, beleg, activity_id, first_at, attempts)"
                     " VALUES(?,?,?,?,?,?,0)",
@@ -1725,6 +1824,8 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
                 except Exception as err:
                     _pending_fail(con, "pending_blocks", partei, act_id, err)
                     raise
+                _bekannt_speichern(con, _norm_party(record),
+                                   record["mails"], record["domains"], "sperre")
                 _pending_done(con, "pending_blocks", partei, act_id)
         hits = []
         for record in proven:
@@ -2139,8 +2240,8 @@ def quittieren(cfg, partei=None, video=None):
 def main(argv=None, env=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
-    if not argv or argv[0] not in ("run", "queue-export", "queue-report", "verify", "tick", "totmann", "sperren", "air-login-fehlt", "air-chrome-fehlt", "quittieren"):
-        print("Aufruf: run [--dry-run] [--since ISO] | queue-export | queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run] | air-login-fehlt | air-chrome-fehlt | quittieren --partei <Name> | quittieren --video <id>", file=sys.stderr)
+    if not argv or argv[0] not in ("run", "queue-export", "queue-report", "verify", "tick", "totmann", "sperren", "known-import", "air-login-fehlt", "air-chrome-fehlt", "quittieren"):
+        print("Aufruf: run [--dry-run] [--since ISO] | queue-export | queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run] | known-import --datei <json> | air-login-fehlt | air-chrome-fehlt | quittieren --partei <Name> | quittieren --video <id>", file=sys.stderr)
         return 2
     command = argv[0]
     need = ["STATE_DIR"] if command in ("queue-export", "queue-report", "totmann", "air-login-fehlt", "air-chrome-fehlt", "quittieren") else REQUIRED_RUN
@@ -2151,6 +2252,8 @@ def main(argv=None, env=None):
         if env.get("CRM_BLOCK_STATUS_ID"):
             need += ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID"]
         need += ["OWN_DOMAINS"]
+    if command == "known-import":
+        need = ["OWN_DOMAINS"]
     cfg, missing = load_config(env, need)
     if missing:
         print(f"abmahner-waechter: {missing} fehlt", file=sys.stderr)
@@ -2170,6 +2273,12 @@ def main(argv=None, env=None):
             print(f"abmahner-waechter: {flag_err}", file=sys.stderr)
             return 2
         return sperren(cfg, clients, path, "--dry-run" in argv)
+    if command == "known-import":
+        path, flag_err = _parse_sperren_flags(argv)
+        if flag_err:
+            print(f"abmahner-waechter: {flag_err}", file=sys.stderr)
+            return 2
+        return known_import(cfg, path)
     if command == "totmann":
         return totmann(cfg, clients)
     if command == "air-login-fehlt":

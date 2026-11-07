@@ -65,6 +65,7 @@ Pflicht für `run`/`tick`: `CRM_API_BASE`, `CRM_API_KEY`, `KANZLEI_LEAD_ID`,
 `LEADCORE_PSQL_CMD` (z. B. `docker exec -i -u postgres leadcore-pg psql
 -X -q -v ON_ERROR_STOP=1 -d leadcore`), `OWN_DOMAINS` (kommagetrennt,
 eigene Domains, z. B. `agentur-consulting.de,kunden-auf-knopfdruck.de`).
+Nach neuen Versanddomains aktualisieren (Quelle: Instantly-Konten).
 Pflicht für `verify`:
 `STATE_DIR`, `PITCHLANE_API_KEY`, `INSTANTLY_API_KEY`, `AGENCY_PY_CMD`.
 Pflicht für `sperren`: `INSTANTLY_API_KEY`, `AGENCY_PY_CMD`,

@@ -4274,5 +4274,184 @@ class A1mTrockenlaufDryRun6(Base):
                     self.assertNotIn(verboten, wert, finding["id"])
 
 
+def own_domains_fixture():
+    with open(os.path.join(FIXTURES, "own_domains.txt"), encoding="utf-8") as fh:
+        return [zeile.strip() for zeile in fh if zeile.strip()]
+
+
+class A1nEigeneDomains(Base):
+    """Jede eigene Versanddomain: nie Beleg, nie Sperre, nie Löschung."""
+
+    FIRMA = "Fremdversand GmbH"
+
+    def _eigen_cfg(self):
+        self.cfg["OWN_DOMAINS"] = ",".join(own_domains_fixture())
+        return self.cfg
+
+    def _treffer_seiten(self, domains):
+        # Impressum nennt den Abmahner: würde belegen, wäre die Domain nicht eigen.
+        return {f"https://{dom}/impressum":
+                f"<html><body><h1>Impressum</h1><p>{self.FIRMA}, Berlin</p></body></html>"
+                for dom in domains}
+
+    def test_fixture_ist_eindeutig_und_gueltig(self):
+        domains = own_domains_fixture()
+        self.assertGreater(len(domains), 40)
+        self.assertEqual(len(set(domains)), len(domains))
+        for dom in domains:
+            self.assertEqual(w._norm_domain(dom), dom)
+        self.assertIn("kunden-auf-knopfdruck.de", domains)
+        self.assertIn("agentur-consulting.de", domains)
+
+    def test_gemini_domain_nie_belegt(self):
+        cfg = self._eigen_cfg()
+        domains = own_domains_fixture()
+        self.clients.pages = self._treffer_seiten(domains)
+        for dom in domains:
+            with self.subTest(domain=dom):
+                record = w.prove_person(
+                    cfg, self.clients,
+                    {"name": "", "firma": self.FIRMA, "mails": [], "domains": [dom]})
+                self.assertEqual(record["mails"], [])
+                self.assertEqual(record["domains"], [])
+                self.assertEqual(record["candidates"], [])
+
+    def test_mail_domain_nie_belegt(self):
+        cfg = self._eigen_cfg()
+        domains = own_domains_fixture()
+        record = w.prove_person(
+            cfg, self.clients,
+            {"name": "", "firma": self.FIRMA,
+             "mails": [f"info@{dom}" for dom in domains], "domains": []})
+        self.assertEqual(record["mails"], [])
+        self.assertEqual(record["domains"], [])
+
+    def test_kandidaten_quellen_nie_belegt(self):
+        cfg = self._eigen_cfg()
+        domains = own_domains_fixture()
+        self.clients.pages = self._treffer_seiten(domains)
+        self.clients.leads = {self.FIRMA: [{"url": f"https://{dom}"} for dom in domains]}
+        record = w.prove_person(
+            cfg, self.clients, {"name": "", "firma": self.FIRMA, "mails": [], "domains": []})
+        self.assertEqual(record["domains"], [], "CRM")
+        self.assertEqual(record["candidates"], [], "CRM")
+        self.clients.leads = {}
+        self.clients.instantly_leads = {self.FIRMA: [
+            {"email": f"info@{dom}", "website": f"https://{dom}"} for dom in domains]}
+        record = w.prove_person(
+            cfg, self.clients, {"name": "", "firma": self.FIRMA, "mails": [], "domains": []})
+        self.assertEqual(record["domains"], [], "Instantly")
+        self.assertEqual(record["candidates"], [], "Instantly")
+        self.clients.instantly_leads = {}
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for dom in domains:
+            con.execute("INSERT INTO candidates VALUES(?,?,?)", (
+                dom, json.dumps({"company_name": self.FIRMA}), json.dumps({})))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+        record = w.prove_person(
+            cfg, self.clients, {"name": "", "firma": self.FIRMA, "mails": [], "domains": []})
+        self.assertEqual(record["domains"], [], "Feeder")
+        self.assertEqual(record["candidates"], [], "Feeder")
+
+    def test_lauf_sperrt_und_loescht_nie(self):
+        cfg = self._eigen_cfg()
+        domains = own_domains_fixture()
+        self.set_cursor()
+        self.make_ac_db([{"id": "vid-eigen", "shortId": "eigen1", "gif": True,
+                           "variables": {"website": f"https://{domains[0]}",
+                                         "email": f"info@{domains[1]}"}}])
+        self.clients.activities = [
+            act("n1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Fremdversand", f"{self.FIRMA} mahnt ab.")]
+        self.clients.gemini = {"n1": gemini_fall(
+            "abmahnung", person("abmahner", firma=self.FIRMA,
+                                mails=[f"info@{dom}" for dom in domains],
+                                domains=list(domains)))}
+        self.clients.leads = {self.FIRMA: [{"url": f"https://{dom}"} for dom in domains]}
+        self.clients.instantly_leads = {self.FIRMA: [
+            {"email": f"info@{dom}"} for dom in domains]}
+        self.clients.pages = self._treffer_seiten(domains)
+        self.assertEqual(w.run(cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.crm_blocked, [])
+        self.assertEqual(self.clients.psql, [])
+        self.assertEqual(getattr(self.clients, "leadcore", []), [])
+        self.assertEqual(self.clients.mux_deleted, [])
+        con = sqlite3.connect(self.ac_db)
+        try:
+            row = con.execute("SELECT status FROM videos WHERE id=?", ("vid-eigen",)).fetchone()
+        finally:
+            con.close()
+        self.assertEqual(row[0], "rendered")
+        self.assertTrue(os.path.exists(os.path.join(self.gif_dir, "eigen1.gif")))
+        for alarm in self.clients.alerts:
+            text = alarm.replace(self.cfg["KANZLEI_LEAD_URL"], "")
+            for dom in domains:
+                self.assertNotIn(dom, text)
+
+    def test_sperren_datei_filtert_eigene(self):
+        cfg = self._eigen_cfg()
+        domains = own_domains_fixture()
+        path = os.path.join(self.tmp.name, "sperre.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"eindeutig": [
+                {"partei": self.FIRMA, "mails": [f"info@{dom}" for dom in domains],
+                 "domains": list(domains), "beleg": "Akt N"}]}, fh)
+        self.assertEqual(w.sperren(cfg, self.clients, path), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.psql, [])
+
+    def test_ohne_env_mit_heeg_impressum_nie_belegt(self):
+        self.assertNotIn("OWN_DOMAINS", self.cfg)
+        domain = next(dom for dom in own_domains_fixture() if dom not in w.OWN_DOMAINS)
+        self.clients.pages = {
+            f"https://{domain}/impressum":
+                f"<html><body><h1>Impressum</h1><p>{self.FIRMA}, Berlin. "
+                "Betrieben von der Heeg Consulting GmbH.</p></body></html>",
+        }
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "", "firma": self.FIRMA, "mails": [], "domains": [domain]})
+        self.assertEqual(record["domains"], [])
+        self.assertEqual(record["candidates"], [])
+
+
+class A1nHelaDdsGegenprobe(Base):
+    FIRMA = "Kantaut GmbH"
+
+    def _record(self, impressum):
+        cfg = dict(self.cfg)
+        cfg["OWN_DOMAINS"] = ",".join(own_domains_fixture())
+        self.clients.pages = {
+            "https://hela.com/impressum": impressum["hela.com"],
+            "https://dds-produktion.de/impressum": impressum["dds-produktion.de"],
+        }
+        return w.prove_person(
+            cfg, self.clients,
+            {"name": "", "firma": self.FIRMA, "mails": [],
+             "domains": ["hela.com", "dds-produktion.de"]})
+
+    def test_ohne_namen_nicht_belegt(self):
+        record = self._record({
+            "hela.com": "<html><body><h1>Impressum</h1><p>HELLA GmbH, Lippstadt</p></body></html>",
+            "dds-produktion.de": "<html><body><h1>Impressum</h1><p>DDS Produktion GmbH, München</p></body></html>",
+        })
+        self.assertEqual(record["domains"], [])
+        self.assertEqual({c["domain"] for c in record["candidates"]},
+                         {"hela.com", "dds-produktion.de"})
+        self.assertTrue(all(not c["belegt"] for c in record["candidates"]))
+
+    def test_mit_namen_belegt(self):
+        record = self._record({
+            "hela.com": f"<html><body><h1>Impressum</h1><p>{self.FIRMA}, Berlin</p></body></html>",
+            "dds-produktion.de": f"<html><body><h1>Impressum</h1><p>{self.FIRMA}, Berlin</p></body></html>",
+        })
+        self.assertEqual(record["domains"], ["dds-produktion.de", "hela.com"])
+
+
 if __name__ == "__main__":
     unittest.main()

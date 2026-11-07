@@ -92,14 +92,16 @@ class FakeClients:
         return {"kind": kind, "value": value, "source": source,
                 "blocked": 1 if neu else 0}
 
-    def crm_legal_blocks(self):
+    def crm_legal_blocks(self, kind, value):
         self.legal_gets += 1
         if self.legal_list_fail:
             raise w.StepError("crm_sperre", self.legal_list_fail)
         if self.legal_list_override is not None:
             return json.loads(json.dumps(self.legal_list_override))
+        norm = str(value).strip().lower()
         return [{"kind": e["kind"], "value": e["value"]}
-                for e in self.legal_store.values()]
+                for e in self.legal_store.values()
+                if e["kind"] == kind and str(e["value"]).strip().lower() == norm]
 
     def instantly_has(self, value):
         return value in self.blocked
@@ -1701,8 +1703,10 @@ class A1eNetz(Base):
                         "source": quelle, "blocked": 1}),
             _Resp(200, {"kind": "domain", "value": "firma-a.example",
                         "source": quelle, "blocked": 1}),
-            _Resp(200, [{"kind": "email", "value": "x@firma-a.example"},
-                        {"kind": "domain", "value": "firma-a.example"}]),
+            _Resp(200, {"data": [{"kind": "email", "value": "x@firma-a.example",
+                                  "source": quelle}], "has_more": False}),
+            _Resp(200, {"data": [{"kind": "domain", "value": "firma-a.example",
+                                  "source": quelle}], "has_more": False}),
             _Resp(200, []),
         ]
         sleeps = self._ohne_schlaf()
@@ -1711,9 +1715,14 @@ class A1eNetz(Base):
         self.assertEqual(code, 0)
         self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
         self.assertEqual(sleeps, [2])
-        self.assertEqual(fake.call_count, 15)
+        self.assertEqual(fake.call_count, 16)
         self.assertEqual([c.kwargs["timeout"] for c in fake.call_args_list],
-                         [30, 120, 120, 25, 25, 25, 25, 30, 30, 30, 30, 120, 120, 120, 30])
+                         [30, 120, 120, 25, 25, 25, 25, 30, 30, 30, 30, 120, 120, 120, 120, 30])
+        gets = [c.args[0].full_url for c in fake.call_args_list
+                if "/legal_block/?" in c.args[0].full_url]
+        self.assertEqual(gets, [
+            "https://crm.example/legal_block/?kind=email&value=x%40firma-a.example",
+            "https://crm.example/legal_block/?kind=domain&value=firma-a.example"])
 
     def test_dreimal_503_fehler_mit_schritt_gemini(self):
         import io
@@ -4935,7 +4944,7 @@ class A1sLegalBlock(Base):
         self.assertEqual(self.clients.legal_posts,
                          [{"kind": "email", "value": "x@firma-a.example", "source": self.QUELLE},
                           {"kind": "domain", "value": "firma-a.example", "source": self.QUELLE}])
-        self.assertEqual(self.clients.legal_gets, 1)
+        self.assertEqual(self.clients.legal_gets, 2)
 
     def test_http_vertrag_post_get_timeout_auth(self):
         gesehen = []
@@ -4950,7 +4959,7 @@ class A1sLegalBlock(Base):
         with patch("abmahner_waechter._http_json", fake):
             w.Clients(self.cfg).crm_legal_block("email", "x@firma-a.example", self.QUELLE)
             w.Clients(self.cfg).crm_legal_block("domain", "firma-a.example", self.QUELLE)
-            w.Clients(self.cfg).crm_legal_blocks()
+            w.Clients(self.cfg).crm_legal_blocks("email", "x@firma-a.example")
         post_mail, post_domain, get = gesehen
         self.assertEqual(post_mail[0], "POST")
         self.assertTrue(post_mail[1].endswith("/legal_block/"))
@@ -4960,7 +4969,8 @@ class A1sLegalBlock(Base):
                                           "source": self.QUELLE})
         self.assertEqual((post_mail[3], post_domain[3], get[3]), (120, 120, 120))
         self.assertEqual(get[0], "GET")
-        self.assertTrue(get[1].endswith("/legal_block/"))
+        self.assertTrue(get[1].endswith("/legal_block/?kind=email&value=x%40firma-a.example"),
+                        get[1])
         for _, _, _, _, headers in gesehen:
             self.assertTrue(headers["Authorization"].startswith("Basic "))
             self.assertNotIn("FIXTURE-CRM-KEY", headers["Authorization"])
@@ -5063,6 +5073,50 @@ class A1sLegalBlock(Base):
         self.clients.crm_store["lead_1"] = {"id": "lead_1"}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(self.clients.crm_notes, [])
+
+
+class A1vLegalBlockFilter(Base):
+    """A1v: Read-back je Wert über exakten kind/value-Filter."""
+
+    QUELLE = "abmahner-waechter 02.11.2026"
+
+    def test_wert_hinter_platz_1000_wird_bestaetigt(self):
+        for i in range(1200):
+            wert = f"a{i:04d}.example"
+            self.clients.legal_store[("domain", wert)] = {
+                "kind": "domain", "value": wert, "source": "altnachtrag"}
+        # Wie live: ungefiltert kämen nur die ersten 1.000 alphabetisch.
+        alle = sorted(e["value"] for e in self.clients.legal_store.values())
+        self.assertNotIn("zz-abmahner.example", alle[:1000])
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("v1", "2026-11-02T10:00:00+01:00", "Abmahnung: ZZ", "ZZ mahnt ab")]
+        self.clients.gemini = {"v1": gemini_fall(
+            "abmahnung", person("abmahner", firma="ZZ Abmahner GmbH",
+                                mails=["x@zz-abmahner.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.legal_gets, 2)
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = con.execute("SELECT COUNT(*) FROM pending_blocks").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(n, 0)
+        self.assertIsNotNone(self.meta("last_success_at"))
+
+    def test_falsches_kind_oder_falscher_wert_ist_kein_treffer(self):
+        for treffer in ({"kind": "domain", "value": "x@firma-a.example"},
+                        {"kind": "email", "value": "anders@firma-a.example"}):
+            with self.subTest(treffer=treffer):
+                self.clients.legal_list_override = [treffer]
+                with self.assertRaises(w.StepError) as ctx:
+                    w._crm_sperren(
+                        self.cfg, self.clients,
+                        {"date_created": "2026-11-02T10:00:00+01:00"},
+                        {"mails": ["x@firma-a.example"], "domains": []})
+                self.assertEqual(ctx.exception.step, "crm_sperre")
+                self.assertEqual(str(ctx.exception), "CRM-Read-back: Wert fehlt")
 
 
 class A1uZweitdomains(Base):

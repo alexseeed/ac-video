@@ -338,8 +338,10 @@ class Clients:
             raise StepError("crm_sperre", f"CRM-Sperre: HTTP {status}")
         return data
 
-    def crm_legal_blocks(self):
-        url, headers = _crm_req(self.cfg, "/legal_block/")
+    def crm_legal_blocks(self, kind, value):
+        query = (f"/legal_block/?kind={urllib.parse.quote(kind, safe='')}"
+                 f"&value={urllib.parse.quote(str(value), safe='')}")
+        url, headers = _crm_req(self.cfg, query)
         status, data = _http_step("crm_sperre", "GET", url, headers, timeout=120)
         if status != 200:
             raise StepError("crm_sperre", f"CRM-Sperre: HTTP {status}")
@@ -1607,7 +1609,7 @@ def _crm_notizen(cfg, clients, activity, mails, domains):
 
 
 def _crm_sperren(cfg, clients, activity, record, con=None):
-    """Je ein POST /legal_block/ pro Mail/Domain, danach ein GET-Read-back.
+    """Je ein POST /legal_block/ pro Mail/Domain, danach je Wert ein gefilterter GET-Read-back.
 
     Freemail-Domains und Rolle eigen/recht gehen nie an die Route (gleiche
     Prüfung wie überall); Freemail-Mails als kind=email bleiben erlaubt.
@@ -1637,8 +1639,8 @@ def _crm_sperren(cfg, clients, activity, record, con=None):
     for domain in domains:
         clients.crm_legal_block("domain", domain, quelle)
         gesendet.append(("domain", domain))
-    if gesendet:
-        eintraege = clients.crm_legal_blocks() or []
+    for kind, wert in gesendet:
+        eintraege = clients.crm_legal_blocks(kind, wert) or []
         if isinstance(eintraege, dict):
             for key in ("data", "items", "entries", "results", "blocks"):
                 if isinstance(eintraege.get(key), list):
@@ -1646,11 +1648,11 @@ def _crm_sperren(cfg, clients, activity, record, con=None):
                     break
             else:
                 eintraege = []
-        vorhanden = {(str(e.get("kind") or ""), str(e.get("value") or "").strip().lower())
-                     for e in eintraege if isinstance(e, dict)}
-        for kind, wert in gesendet:
-            if (kind, wert.lower()) not in vorhanden:
-                raise StepError("crm_sperre", "CRM-Read-back: Wert fehlt")
+        gefunden = any(isinstance(e, dict) and str(e.get("kind") or "") == kind
+                       and str(e.get("value") or "").strip().lower() == wert.lower()
+                       for e in eintraege)
+        if not gefunden:
+            raise StepError("crm_sperre", "CRM-Read-back: Wert fehlt")
     if str(cfg.get("CRM_ANWALTSFALL_NOTIZ") or "") == "1" and (mails or domains):
         _crm_notizen(cfg, clients, activity, mails, domains)
 

@@ -1653,6 +1653,13 @@ class A1eNetz(Base):
         from unittest.mock import patch as _patch
         self.set_cursor()
         self.make_ac_db([])
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("INSERT INTO domain_owner_cache(domain,is_own,rolle,checked_at) VALUES(?,?,?,?)",
+                        ("firma-a.example", 0, "", datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        finally:
+            con.close()
         fake_psql = os.path.join(self.tmp.name, "ok_psql.py")
         with open(fake_psql, "w", encoding="utf-8") as fh:
             fh.write("import sys; sys.stdin.read(); print('INSERT 0 1\\n 1')\n")
@@ -4014,6 +4021,13 @@ class A1mBekannteAbmahner(Base):
             self.assertEqual(w.known_import(self.cfg, path), 0)
         self.set_cursor()
         self.make_ac_db([])
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("INSERT INTO domain_owner_cache(domain,is_own,rolle,checked_at) VALUES(?,?,?,?)",
+                        ("reiner-itsystems.de", 0, "", datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        finally:
+            con.close()
         self.clients.activities = [
             act("r1", "2026-11-02T10:00:00+01:00",
                 "Abmahnung: Reiner IT-Systems", "Reiner IT-Systems GmbH mahnt ab.")]
@@ -4963,6 +4977,93 @@ class A1qPersonenNachname(Base):
         self.clients.gemini = {"q3": {"faelle": []}}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(self.clients.alerts, [])
+
+
+class A1rMailDomainRolle(Base):
+    """Befund Trockenlauf 10: Mail-Domain läuft durch dieselbe Rollenprüfung."""
+
+    CERTA = ("<html><body><h1>Impressum</h1><p>CERTA LEGE Rechtsanwälte PartG mbB, Köln. "
+             "Die Rechtsanwälte sind zugelassen bei der Rechtsanwaltskammer Köln.</p></body></html>")
+
+    def test_mail_an_rechtsberuf_domain_nicht_belegt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("r1", "2026-11-02T10:00:00+01:00",
+                "AW: Unvollständige Abmahnung - Seiten 4 bis 6 fehlen",
+                "Anbei die Abmahnung zur Prüfung."),
+        ]
+        self.clients.gemini = {"r1": gemini_fall(
+            "abmahnung", person("abmahner", name="Henkel", mails=["henkel@certalege.eu"]))}
+        self.clients.pages = {"https://certalege.eu/impressum": self.CERTA}
+        self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "unklar")
+        self.assertEqual(finding["mails"], [])
+        self.assertEqual(finding["domains"], [])
+        self.assertEqual(finding["candidates"], [])
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT is_own, rolle FROM domain_owner_cache WHERE domain=?",
+                              ("certalege.eu",)).fetchone()
+        finally:
+            con.close()
+        self.assertEqual(tuple(row), (0, "recht"))
+
+    def test_normale_firmenmail_bleibt_belegt(self):
+        self.clients.pages = {
+            "https://firma-normal.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Firma Normal GmbH, Berlin</p></body></html>",
+        }
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "", "firma": "Firma Normal GmbH",
+             "mails": ["info@firma-normal.example"], "domains": []})
+        self.assertEqual(record["mails"], ["info@firma-normal.example"])
+        self.assertEqual(record["domains"], ["firma-normal.example"])
+
+    def test_mail_an_eigene_domain_verworfen(self):
+        self.cfg["OWN_DOMAINS"] = "eigene-firma.example"
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "", "firma": "Fremd GmbH",
+             "mails": ["info@eigene-firma.example"], "domains": []})
+        self.assertEqual(record["mails"], [])
+        self.assertEqual(record["domains"], [])
+        self.assertEqual(getattr(self.clients, "pages_read", []), [])
+
+    def test_sperren_verwirft_rolle_und_meldet_nur_anzahl(self):
+        import io
+        from contextlib import redirect_stderr
+        self.clients.pages = {"https://certalege.eu/impressum": self.CERTA}
+        path = os.path.join(self.tmp.name, "sperre.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([{"partei": "Henkel", "mails": ["henkel@certalege.eu"],
+                        "domains": ["certalege.eu"], "beleg": "Akt R"}], fh)
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.sperren(self.cfg, self.clients, path), 0)
+        self.assertEqual(self.clients.blocked, [])
+        err = buf.getvalue()
+        self.assertIn("2", err)
+        self.assertNotIn("henkel@certalege.eu", err)
+        self.assertNotIn("certalege.eu", err)
+
+    def test_known_import_verwirft_rolle_und_meldet_nur_anzahl(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        self.clients.pages = {"https://certalege.eu/impressum": self.CERTA}
+        path = os.path.join(self.tmp.name, "bekannt.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([{"partei": "Henkel", "mails": ["henkel@certalege.eu"],
+                        "domains": ["certalege.eu"], "beleg": "Akt R"}], fh)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(w.known_import(self.cfg, path, self.clients), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"parteien": 0})
+        self.assertIn("2", err.getvalue())
+        self.assertNotIn("henkel@certalege.eu", err.getvalue())
+        self.assertNotIn("certalege.eu", err.getvalue())
 
 
 if __name__ == "__main__":

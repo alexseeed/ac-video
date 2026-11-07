@@ -473,3 +473,47 @@ kleinste Korrektur (TDD, 10 Commits, nur Stdlib).
   erkannt; Stoppwort im Betreff unterdrückt die Rückfallfrage auch
   bei echter Abmahnung im Thread (gewollt: lieber still als
   sinnlos — unklare Personen fragen weiterhin).
+
+## A1o Befunde aus Trockenlauf 7 (db31627 → HEAD)
+
+- Befund 1 (falsche Sperre): „Fwd: Pilotprojekt
+  (erfolgsbasiert)“ sperrte eine Geschäftspartner-Domain,
+  „Unser Zeichen: 26/08196“ (Urheberhinweis „unerlaubte
+  Verwendung geschützter Materialien“) zwei fremde Domains —
+  das Stichwort stand jeweils nur im Text. Ab jetzt sperrt
+  und löscht der Wächter nur noch automatisch, wenn das
+  Rechtsanspruchs-Stichwort im Betreffkern steht (ohne
+  AW:/WG:/Re:/Fwd:-Ketten); sonst höchstens Frage.
+  Urheber-Hinweise (geschützter Materialien, Urheberrecht,
+  Bildrechte, Lizenz) sind auch im Betreff nie automatisch.
+- Befund 2 (bekannte Abmahner nicht erkannt): „Name
+  (Firma)“-Einträge trafen weder volle Namen noch
+  „Nachname, Vorname“, Titel- oder Nur-Nachname-Betreffe —
+  Rückfallnetz und Unklar fragten unnötig. Neue
+  Normalisierung (ohne Klammern/Rechtsformen/Titel,
+  gefaltet, Nachname gedreht) für `known_parties`,
+  Betreff und Gemini-Namen; Treffer bei vollem
+  Schlüssel (a) oder eindeutigem Nachnamen mit passendem
+  oder fehlendem Vornamen (b), mehrdeutig heißt kein
+  Treffer. Gilt für `prove_person` und Rückfallnetz;
+  bekannte Parteien lösen keine Unklar-Frage mehr aus
+  (Status `ignoriert` statt Sperre ohne Betreff-Stichwort).
+- Zwei alte Tests an den neuen Vertrag angepasst:
+  `alt-03` („Unser Zeichen: …“, Stichwort nur im Text)
+  ist jetzt `unklar` statt `eindeutig` (Erwartung und
+  Fixture); A1jCursor-Thread trägt ein Betreff-Stichwort,
+  damit er weiter „verarbeitet“ belegt. `quittieren`
+  löst übergangsweise auch vor-A1o-Schlüssel.
+- Tests: `python3 -m unittest discover -s
+  ops/abmahner/test` 222/222 (10 neue A1o-Tests, rot auf
+  HEAD belegt), `node --test
+  ops/abmahner/test/pitchlane_delete.test.mjs` 18/18.
+  Controller: kein Re-Import nötig (alte Schlüssel
+  treffen weiterhin; doppelte Zeilen gleicher Werte
+  zählen als eine Partei). Ungeprüft: echte
+  Trockenlauf-7-Wiederholung mit den Live-Daten.
+  Restrisiko: Nur-Nachname in langem Betrefftext kann
+  wegen Positionsstrenge weiter fragen (sichere
+  Richtung); Firmenname aus Klammerzusatz („Name
+  (Firma)“) trifft allein nicht; ue-Umschrift
+  („Krueger“) faltet nicht auf „Krüger“.

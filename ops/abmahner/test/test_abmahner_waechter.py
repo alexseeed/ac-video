@@ -1369,6 +1369,7 @@ class A1cSperren(Base):
         env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
         env["AGENCY_PY_CMD"] = "docker exec -i x python3"
         env["LEADCORE_PSQL_CMD"] = "docker exec -i x psql"
+        env["OWN_DOMAINS"] = "eigene-firma.example"
         buf = io.StringIO()
         with redirect_stderr(buf):
             self.assertEqual(w.main(["sperren"], env=env), 2)
@@ -3857,6 +3858,100 @@ class A1mWirNiemalsAbmahner(Base):
         self.assertEqual(self.clients.blocked, [])
         self.assertEqual(len(self.clients.alerts), 1)
         self.assertIn("keinen Abmahner", self.clients.alerts[0])
+
+
+class A1mEigeneDomains(Base):
+    KAK_IMPRESSUM = ("<html><body><h1>Impressum</h1>"
+                     "<p>Heeg Consulting GmbH, Berlin. Geschäftsführer: Alexander Heeg.</p>"
+                     "</body></html>")
+
+    def test_own_domains_env_schliesst_aus(self):
+        self.cfg["OWN_DOMAINS"] = "eigene-firma.example, shop.eigene-firma.example"
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("e1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Fremde GmbH", "Fremde GmbH mahnt ab.")]
+        self.clients.gemini = {"e1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Fremde GmbH",
+                                mails=["x@eigene-firma.example"],
+                                domains=["shop.eigene-firma.example"]))}
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "unklar")
+        self.assertEqual(finding["mails"], [])
+        self.assertEqual(finding["domains"], [])
+
+    def test_kunden_auf_knopfdruck_fest_ausgeschlossen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("e2", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Chrometrix", "Chrometrix GmbH mahnt ab.")]
+        self.clients.gemini = {"e2": gemini_fall(
+            "abmahnung", person("abmahner", firma="Chrometrix GmbH",
+                                domains=["kunden-auf-knopfdruck.de"]))}
+        self.clients.pages = {
+            "https://kunden-auf-knopfdruck.de/impressum": self.KAK_IMPRESSUM,
+        }
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.psql, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertNotIn("kunden-auf-knopfdruck.de", self.clients.alerts[0])
+
+    def test_impressum_mit_heeg_gilt_als_eigen_mit_cache(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("e3", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Fremdversand", "Fremdversand GmbH mahnt ab.")]
+        self.clients.gemini = {"e3": gemini_fall(
+            "abmahnung", person("abmahner", firma="Fremdversand GmbH",
+                                domains=["fremdversand.example"]))}
+        self.clients.pages = {
+            "https://fremdversand.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                "<p>Fremdversand GmbH, betrieben von der Heeg Consulting GmbH</p>"
+                "</body></html>",
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "unklar")
+        self.assertEqual(finding["domains"], [])
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT is_own FROM domain_owner_cache WHERE domain=?",
+                              ("fremdversand.example",)).fetchone()
+        finally:
+            con.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], 1)
+        # zweiter Lauf ohne Netz: Cache trägt, kein Abruf mehr
+        self.clients.pages = {}
+        self.clients.pages_read = []
+        code = w.run(self.cfg, self.clients, dry_run=True,
+                     since="2026-01-01T00:00:00+00:00")
+        self.assertEqual(code, 0)
+        finding = [f for f in self.dryrun_report()["activities"] if f["id"] == "e3"][0]
+        self.assertEqual(finding["domains"], [])
+        self.assertFalse(any("fremdversand.example" in url for url in self.clients.pages_read))
+
+    def test_own_domains_ist_pflicht(self):
+        import io
+        from contextlib import redirect_stderr
+        env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
+        env["CRM_BLOCK_STATUS_ID"] = "s"
+        env["AGENCY_PY_CMD"] = "c"
+        env["LEADCORE_PSQL_CMD"] = "p"
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            with patch("abmahner_waechter.Clients", lambda cfg: self.clients):
+                code = w.main(["run"], env=env)
+        self.assertEqual(code, 1)
+        self.assertIn("OWN_DOMAINS", buf.getvalue())
 
 
 if __name__ == "__main__":

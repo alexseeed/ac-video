@@ -28,14 +28,17 @@ from datetime import datetime, timedelta, timezone
 REQUIRED_RUN = ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID", "KANZLEI_LEAD_URL", "GEMINI_API_KEY",
                 "INSTANTLY_API_KEY", "PITCHLANE_API_KEY", "MUX_TOKEN_ID",
                 "MUX_TOKEN_SECRET", "AC_VIDEO_DB", "AC_VIDEO_GIF_DIR",
-                "CRM_BLOCK_STATUS_ID", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD"]
+                "CRM_BLOCK_STATUS_ID", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD",
+                "OWN_DOMAINS"]
 DEFAULTS = {"GEMINI_MODEL": "gemini-3.8-flash",
             "AC_VIDEO_PUBLIC_BASE": "https://videos.agentur-consulting.de",
             "STATE_DIR": "/var/lib/abmahner-waechter",
             "OPS_ALERT_BIN": "/usr/local/sbin/ops-alert",
             "OPS_ALERT_HANDLUNG": "0"}
-OWN_DOMAINS = ("agentur-consulting.de",)
+OWN_DOMAINS = ("agentur-consulting.de", "kunden-auf-knopfdruck.de")
 OWN_PREFIXES = ("agenturconsulting-", "heeg")
+OWN_IMPRESSUM_MARKEN = ("heeg consulting", "agentur consulting")
+DOMAIN_OWNER_TTL = timedelta(days=7)
 EXCLUDED_DOMAINS = {"cyfire.de", "palebridge.com", "clpr.eu", "anwalt-kg.de",
                     "gr-anwalt.de", "rashp.de", "kanzlei51.de", "rechtsanwalt.co.at",
                     "meinanwalt.nrw", "inkasso.media", "debtist.de", "mediafinanz.de",
@@ -170,6 +173,8 @@ def open_state(state_dir):
         party_key TEXT PRIMARY KEY, text TEXT NOT NULL,
         first_at TEXT NOT NULL, last_at TEXT NOT NULL)""")
     con.execute("CREATE TABLE IF NOT EXISTS processed_activities(activity_id TEXT PRIMARY KEY, processed_at TEXT NOT NULL)")
+    con.execute("CREATE TABLE IF NOT EXISTS domain_owner_cache(domain TEXT PRIMARY KEY, is_own INTEGER NOT NULL, checked_at TEXT NOT NULL)")
+    con.execute("CREATE TABLE IF NOT EXISTS known_parties(norm_partei TEXT PRIMARY KEY, mails_json TEXT NOT NULL, domains_json TEXT NOT NULL, quelle TEXT NOT NULL, since TEXT NOT NULL)")
     con.commit()
     return con
 
@@ -643,13 +648,25 @@ def _norm_domain(value):
     return domain
 
 
-def _own_domain(domain):
-    return domain in OWN_DOMAINS or domain.startswith(OWN_PREFIXES) or \
-        any(domain == d or domain.endswith("." + d) for d in OWN_DOMAINS)
+def _own_set(cfg):
+    eigene = set(OWN_DOMAINS)
+    extra = (cfg or {}).get("OWN_DOMAINS") or ""
+    if isinstance(extra, str):
+        for teil in extra.split(","):
+            dom = _norm_domain(teil)
+            if dom:
+                eigene.add(dom)
+    return eigene
 
 
-def _excluded_domain(domain):
-    if domain in EXCLUDED_DOMAINS or _own_domain(domain):
+def _own_domain(domain, cfg=None):
+    eigene = _own_set(cfg)
+    return domain in eigene or domain.startswith(OWN_PREFIXES) or \
+        any(domain == d or domain.endswith("." + d) for d in eigene)
+
+
+def _excluded_domain(domain, cfg=None):
+    if domain in EXCLUDED_DOMAINS or _own_domain(domain, cfg):
         return True
     if EXCLUDED_RE.search(domain):
         return True
@@ -659,17 +676,17 @@ def _excluded_domain(domain):
                for d in EXCLUDED_DOMAINS | RECHTSPORTALE | BEHOERDEN_ENDUNGEN)
 
 
-def _domain_usable(domain):
-    return bool(domain) and domain not in FREEMAIL and not _excluded_domain(domain)
+def _domain_usable(domain, cfg=None):
+    return bool(domain) and domain not in FREEMAIL and not _excluded_domain(domain, cfg)
 
 
-def _clean_mails(values):
+def _clean_mails(values, cfg=None):
     mails = []
     for raw in values or []:
         mail = str(raw or "").strip().lower()
         if not MAIL_RE.match(mail):
             continue
-        if _excluded_domain(mail.rsplit("@", 1)[1]):
+        if _excluded_domain(mail.rsplit("@", 1)[1], cfg):
             continue
         if mail not in mails:
             mails.append(mail)
@@ -747,16 +764,52 @@ def _impressum_urls(home_html, domain):
     return urls
 
 
-def impressum_belegt(clients, domain, name, firma):
+def _impressum_seiten(clients, domain):
+    """Startseite und nicht-leere Impressum-Seiten einer Domain."""
     home = clients.http_get(f"https://{domain}") or clients.http_get(f"http://{domain}")
+    seiten = []
     for url in _impressum_urls(home, domain):
         page = clients.http_get(url)
-        if page and _impressum_match(page, name, firma):
-            return True
-    return False
+        if page:
+            seiten.append(page)
+    return home, seiten
 
 
-def _crm_candidates(clients, name, firma):
+def impressum_belegt(clients, domain, name, firma):
+    _, seiten = _impressum_seiten(clients, domain)
+    return any(_impressum_match(page, name, firma) for page in seiten)
+
+
+def _eigener_impressum_text(text):
+    gefaltet = (text or "").lower().replace("-", " ")
+    return any(marke in gefaltet for marke in OWN_IMPRESSUM_MARKEN)
+
+
+def _ist_eigene_domain(cfg, clients, domain, con=None):
+    """Eigene Domain: Liste/Env oder Impressum nennt uns; 7 Tage gecacht."""
+    if _own_domain(domain, cfg):
+        return True
+    conn = con if con is not None else open_state(cfg["STATE_DIR"])
+    try:
+        row = conn.execute("SELECT is_own, checked_at FROM domain_owner_cache WHERE domain=?",
+                           (domain,)).fetchone()
+        if row:
+            stamp = _parse_time(row[1])
+            if stamp is not None and _now() - stamp < DOMAIN_OWNER_TTL:
+                return bool(row[0])
+        home, seiten = _impressum_seiten(clients, domain)
+        eigen = any(_eigener_impressum_text(t) for t in ([home] if home else []) + seiten)
+        conn.execute("INSERT INTO domain_owner_cache(domain,is_own,checked_at) VALUES(?,?,?)"
+                     " ON CONFLICT(domain) DO UPDATE SET is_own=excluded.is_own, checked_at=excluded.checked_at",
+                     (domain, 1 if eigen else 0, _iso(_now())))
+        conn.commit()
+        return eigen
+    finally:
+        if con is None:
+            conn.close()
+
+
+def _crm_candidates(clients, name, firma, cfg=None):
     found = []
     for query in dict.fromkeys(q for q in (firma, name) if q):
         for lead in clients.crm_lead_search(query) or []:
@@ -764,11 +817,11 @@ def _crm_candidates(clients, name, firma):
                 continue
             for key in ("url", "website"):
                 domain = _norm_domain(lead.get(key) or "")
-                if _domain_usable(domain):
+                if _domain_usable(domain, cfg):
                     found.append((domain, "CRM-Lead"))
-            for mail in _clean_mails(lead.get("emails") or lead.get("contact_emails") or []):
+            for mail in _clean_mails(lead.get("emails") or lead.get("contact_emails") or [], cfg):
                 domain = _norm_domain(mail.rsplit("@", 1)[1])
-                if _domain_usable(domain):
+                if _domain_usable(domain, cfg):
                     found.append((domain, "CRM-Lead"))
     return found
 
@@ -823,7 +876,7 @@ def _feeder_candidates(cfg, name, firma):
                     if fields.strip() and not _nadel_trifft(nadel, fields):
                         continue
                     norm = _norm_domain(domain or "")
-                    if _domain_usable(norm) and norm not in gesehen:
+                    if _domain_usable(norm, cfg) and norm not in gesehen:
                         gesehen.add(norm)
                         found.append((norm, "Feeder-DB"))
                         if len(found) >= 10:
@@ -833,7 +886,7 @@ def _feeder_candidates(cfg, name, firma):
     return found
 
 
-def _instantly_candidates(clients, name, firma):
+def _instantly_candidates(clients, name, firma, cfg=None):
     found = []
     for query in dict.fromkeys(q for q in (firma, name) if q):
         for lead in clients.instantly_search_leads(query) or []:
@@ -842,22 +895,22 @@ def _instantly_candidates(clients, name, firma):
             mail = str(lead.get("email") or "").strip().lower()
             if MAIL_RE.match(mail):
                 domain = _norm_domain(mail.rsplit("@", 1)[1])
-                if _domain_usable(domain):
+                if _domain_usable(domain, cfg):
                     found.append((domain, "Instantly"))
             host = _norm_domain(lead.get("website") or "")
-            if _domain_usable(host):
+            if _domain_usable(host, cfg):
                 found.append((host, "Instantly"))
     return found
 
 
-def prove_person(cfg, clients, person):
+def prove_person(cfg, clients, person, con=None):
     """Belegte Mails/Domains einer Gemini-Person plus Kandidaten-Nachweis."""
     name, firma = person.get("name") or "", person.get("firma") or ""
-    mails = _clean_mails(person.get("mails"))
+    mails = _clean_mails(person.get("mails"), cfg)
     domains = set()
     for mail in mails:
         dom = _norm_domain(mail.rsplit("@", 1)[1])
-        if _domain_usable(dom):
+        if _domain_usable(dom, cfg):
             domains.add(dom)
     if any(m.rsplit("@", 1)[1] in FREEMAIL for m in mails):
         return {"name": name, "firma": firma, "mails": mails,
@@ -865,7 +918,7 @@ def prove_person(cfg, clients, person):
     candidates = []
     for raw in person.get("domains") or []:
         norm = _norm_domain(raw)
-        if _domain_usable(norm) and norm not in domains and not _is_platform_host(norm):
+        if _domain_usable(norm, cfg) and norm not in domains and not _is_platform_host(norm):
             candidates.append((norm, "Abmahntext"))
     if not domains:
         gesammelt, gesehen_cap = [], {d for d, _ in candidates}
@@ -877,18 +930,18 @@ def prove_person(cfg, clients, person):
                     continue
                 gesehen_cap.add(dom)
                 gesammelt.append((dom, src))
-        nimm([(d, q) for d, q in _crm_candidates(clients, name, firma) if not _is_platform_host(d)])
+        nimm([(d, q) for d, q in _crm_candidates(clients, name, firma, cfg) if not _is_platform_host(d)])
         if len(gesammelt) < 10:
             nimm([(d, q) for d, q in _feeder_candidates(cfg, name, firma) if not _is_platform_host(d)])
         if len(gesammelt) < 10:
-            nimm([(d, q) for d, q in _instantly_candidates(clients, name, firma) if not _is_platform_host(d)])
+            nimm([(d, q) for d, q in _instantly_candidates(clients, name, firma, cfg) if not _is_platform_host(d)])
         if len(gesammelt) < 10:
             query = firma or name
             if query:
                 paare = []
                 for raw in clients.gemini_ground_domains(query) or []:
                     norm = _norm_domain(raw)
-                    if _domain_usable(norm) and not _is_platform_host(norm):
+                    if _domain_usable(norm, cfg) and not _is_platform_host(norm):
                         paare.append((norm, "Websuche"))
                 nimm(paare)
         candidates += gesammelt
@@ -897,6 +950,8 @@ def prove_person(cfg, clients, person):
         if domain in seen or domain in domains or _is_platform_host(domain):
             continue
         seen.add(domain)
+        if _ist_eigene_domain(cfg, clients, domain, con):
+            continue  # eigene Domain: nie Beleg, nie Frage
         ok = impressum_belegt(clients, domain, name, firma)
         checked.append({"domain": domain, "quelle": quelle, "belegt": ok})
         if ok:
@@ -1264,13 +1319,13 @@ def _sperren(cfg, clients, activity, record):
     _crm_sperren(cfg, clients, activity, record)
 
 
-def _sperren_filter(entry):
-    mails = _clean_mails(entry.get("mails") if isinstance(entry.get("mails"), list) else [])
+def _sperren_filter(entry, cfg=None):
+    mails = _clean_mails(entry.get("mails") if isinstance(entry.get("mails"), list) else [], cfg)
     domains = []
     raw_domains = entry.get("domains") if isinstance(entry.get("domains"), list) else []
     for raw in raw_domains:
         domain = _norm_domain(raw)
-        if _domain_usable(domain) and not _is_platform_host(domain) and domain not in domains:
+        if _domain_usable(domain, cfg) and not _is_platform_host(domain) and domain not in domains:
             domains.append(domain)
     return mails, domains
 
@@ -1288,7 +1343,7 @@ def sperren(cfg, clients, path, dry_run=False):
     if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
         print("abmahner-waechter: Sperrdatei ungültig", file=sys.stderr)
         return 2
-    jobs = [(e.get("partei") or "Unbekannt", e.get("beleg") or "", *_sperren_filter(e)) for e in entries]
+    jobs = [(e.get("partei") or "Unbekannt", e.get("beleg") or "", *_sperren_filter(e, cfg)) for e in entries]
     if dry_run:
         print(json.dumps({"eintraege": len(jobs), "mails": sum(len(m) for _, _, m, _ in jobs),
                           "domains": sum(len(d) for _, _, _, d in jobs)}))
@@ -1640,7 +1695,7 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
         findings.append({**base, "status": "rueckfall" if anlass else "ignoriert",
                          "mails": [], "domains": []})
         return "rueckfall" if anlass else "ignoriert"
-    records = [prove_person(cfg, clients, p) for p in persons]
+    records = [prove_person(cfg, clients, p, con) for p in persons]
     proven = [r for r in records if r["mails"] or r["domains"]]
     offen = [r for r in records if not (r["mails"] or r["domains"])]
     if proven and not _zwei_schluessel(text):
@@ -2092,6 +2147,7 @@ def main(argv=None, env=None):
         need = ["INSTANTLY_API_KEY", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD"]
         if env.get("CRM_BLOCK_STATUS_ID"):
             need += ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID"]
+        need += ["OWN_DOMAINS"]
     cfg, missing = load_config(env, need)
     if missing:
         print(f"abmahner-waechter: {missing} fehlt", file=sys.stderr)

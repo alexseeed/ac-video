@@ -95,7 +95,7 @@ async function waitForReady(WSClass, debuggerUrl, waitMs, pollMs) {
   }
 }
 
-async function checkIdleLogin({ parts, execFn, fetchFn, WS, cdp, waitMs, pollMs, loginStatePath, nowMs, fsOps, log, err }) {
+async function checkIdleLogin({ parts, execFn, fetchFn, WS, cdp, waitMs, pollMs, settleMs, loginStatePath, nowMs, fsOps, log, err }) {
   let last = 0;
   try {
     const raw = JSON.parse(await fsOps.readFile(loginStatePath, 'utf8'));
@@ -132,7 +132,13 @@ async function checkIdleLogin({ parts, execFn, fetchFn, WS, cdp, waitMs, pollMs,
   let login = null;
   try {
     await waitForReady(WS, tab.webSocketDebuggerUrl, waitMs, pollMs);
+    await new Promise((r) => setTimeout(r, settleMs));
     login = await evaluateTab(WS, tab.webSocketDebuggerUrl, LOGIN_EXPR);
+    if (!tokenOk(login, nowMs)) {
+      await evaluateTab(WS, tab.webSocketDebuggerUrl, RELOAD_EXPR);
+      await waitForReady(WS, tab.webSocketDebuggerUrl, waitMs, pollMs);
+      login = await evaluateTab(WS, tab.webSocketDebuggerUrl, LOGIN_EXPR);
+    }
   } catch (error) {
     err(`pitchlane_delete: Login-Prüfung scheiterte (${error.message})`);
     return 0;
@@ -149,9 +155,7 @@ async function checkIdleLogin({ parts, execFn, fetchFn, WS, cdp, waitMs, pollMs,
   } catch (error) {
     err(`pitchlane_delete: Login-Stempel scheiterte (${error.message})`);
   }
-  const exp = login?.expiresAt;
-  const ok = login?.hasToken === true && typeof exp === 'number' && (exp > 1e12 ? exp : exp * 1000) > nowMs;
-  if (!ok) {
+  if (!tokenOk(login, nowMs)) {
     const done = await execFn([...parts, 'air-login-fehlt']);
     if (done.code !== 0) {
       err(`pitchlane_delete: air-login-fehlt scheiterte (Code ${done.code})`);
@@ -164,7 +168,7 @@ async function checkIdleLogin({ parts, execFn, fetchFn, WS, cdp, waitMs, pollMs,
   return 0;
 }
 
-export async function runJobs({ ssh, cdp = 'http://127.0.0.1:9222', execFn = defaultExec, fetchFn = fetch, WS = WebSocket, log = console.log, err = console.error, waitMs = 30000, pollMs = 500, loginStatePath = defaultLoginStatePath(), nowMs = Date.now(), fs: fsOps = defaultFs }) {
+export async function runJobs({ ssh, cdp = 'http://127.0.0.1:9222', execFn = defaultExec, fetchFn = fetch, WS = WebSocket, log = console.log, err = console.error, waitMs = 30000, pollMs = 500, settleMs = 5000, loginStatePath = defaultLoginStatePath(), nowMs = Date.now(), fs: fsOps = defaultFs }) {
   if (!ssh) {
     err('pitchlane_delete: ABMAHNER_SSH fehlt');
     return 1;
@@ -204,7 +208,7 @@ export async function runJobs({ ssh, cdp = 'http://127.0.0.1:9222', execFn = def
         return 1;
       }
     }
-    return checkIdleLogin({ parts, execFn, fetchFn, WS, cdp, waitMs, pollMs, loginStatePath, nowMs, fsOps, log, err });
+    return checkIdleLogin({ parts, execFn, fetchFn, WS, cdp, waitMs, pollMs, settleMs, loginStatePath, nowMs, fsOps, log, err });
   }
   let tab;
   try {

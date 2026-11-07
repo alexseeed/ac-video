@@ -185,11 +185,15 @@ export function createApp(options: AppOptions) {
       }
       const pageMatch = path.match(/^\/video\/([A-Za-z0-9]{12})$/);
       const thumbnailMatch = path.match(/^\/thumbnail\/([A-Za-z0-9]{12})\.(gif|jpg|png)$/);
-      if ((pageMatch && method === 'GET') || (thumbnailMatch && (method === 'GET' || method === 'HEAD'))) {
+      if ((pageMatch && (method === 'GET' || method === 'HEAD')) || (thumbnailMatch && (method === 'GET' || method === 'HEAD'))) {
         const shortId = (pageMatch || thumbnailMatch)![1];
         const video = store.getVideo(shortId);
         if (!video || !hostMatches(store.campaign(video.campaignId))) {
-          res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(statusPage('Video nicht gefunden'));
+          res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          return res.end(method === 'HEAD' ? undefined : statusPage('Video nicht gefunden'));
+        }
+        if (pageMatch && method === 'HEAD') {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end();
         }
         const campaign = store.campaign(video.campaignId);
         if (thumbnailMatch) {

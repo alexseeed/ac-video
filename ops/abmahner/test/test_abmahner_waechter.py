@@ -4891,5 +4891,79 @@ class A1pHomburg(Base):
         self.assertEqual(w._firma_im_betreff("Unterlassung: Müller AG"), "Müller AG")
 
 
+class A1qRechtsberufDomain(Base):
+    """Befund 1: Anwalts-Impressum belegt nie (Betreff/Domain wörtlich)."""
+
+    CERTA = ("<html><body><h1>Impressum</h1><p>CERTA LEGE Rechtsanwälte PartG mbB, Köln. "
+             "Die Rechtsanwälte sind zugelassen bei der Rechtsanwaltskammer Köln.</p></body></html>")
+
+    def test_anwaltsdomain_wird_nie_belegt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("q1", "2026-11-02T10:00:00+01:00",
+                "AW: Unvollständige Abmahnung - Seiten 4 bis 6 fehlen",
+                "Anbei die Abmahnung zur Prüfung."),
+        ]
+        self.clients.gemini = {"q1": gemini_fall(
+            "abmahnung", person("abmahner", firma="CERTA LEGE",
+                                domains=["certalege.eu"]))}
+        self.clients.pages = {"https://certalege.eu/impressum": self.CERTA}
+        self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "unklar")
+        self.assertEqual(finding["domains"], [])
+        self.assertEqual(finding["candidates"], [])
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT is_own, rolle FROM domain_owner_cache WHERE domain=?",
+                              ("certalege.eu",)).fetchone()
+        finally:
+            con.close()
+        self.assertEqual(tuple(row), (0, "recht"))
+
+
+class A1qPersonenNachname(Base):
+    """Befund 2: Firmen-Schlusswort gilt nie als bekannter Nachname."""
+
+    def _import(self, parteien):
+        import io
+        from contextlib import redirect_stdout
+        path = os.path.join(self.tmp.name, "bekannt.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(parteien, fh)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(w.known_import(self.cfg, path), 0)
+
+    def test_firmen_schlusswort_fragt_trotz_heeg_consulting_im_betreff(self):
+        self._import([{"partei": "Chrometrix Consulting GmbH", "mails": ["info@chrometrix.example"],
+                        "domains": ["chrometrix.example"], "beleg": "Akt C"}])
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("q2", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: NeueFirma GmbH ./. Heeg Consulting GmbH",
+                "Bitte um Prüfung."),
+        ]
+        self.clients.gemini = {"q2": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("NeueFirma GmbH", self.clients.alerts[0])
+
+    def test_personen_nachname_schweigt_weiter(self):
+        self._import([{"partei": "N. Budow", "mails": ["info@budow-beispiel.example"],
+                        "domains": ["budow-beispiel.example"], "beleg": "Akt P"}])
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("q3", "2026-11-02T10:00:00+01:00",
+                "Rechtsanwaltliche Vertretung: Budow ./. Heeg Consulting GmbH – Az: CY-20001",
+                "Anbei die Abmahnung zur Prüfung."),
+        ]
+        self.clients.gemini = {"q3": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+
 if __name__ == "__main__":
     unittest.main()

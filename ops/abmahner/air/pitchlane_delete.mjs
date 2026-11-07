@@ -51,8 +51,10 @@ const LOGIN_EXPR = `(() => {
   const key = Object.keys(localStorage).find((k) => k.includes('auth0spajs') && k.includes('dashboard'));
   let expiresAt = null;
   try {
-    const body = key ? JSON.parse(localStorage.getItem(key)).body : null;
-    expiresAt = body && typeof body.expiresAt === 'number' ? body.expiresAt : null;
+    const entry = key ? JSON.parse(localStorage.getItem(key)) : null;
+    const top = entry && typeof entry.expiresAt === 'number' ? entry.expiresAt : null;
+    const inBody = entry && entry.body && typeof entry.body.expiresAt === 'number' ? entry.body.expiresAt : null;
+    expiresAt = top ?? inBody;
   } catch { expiresAt = null; }
   return JSON.stringify({ hasToken: key != null, expiresAt });
 })()`;

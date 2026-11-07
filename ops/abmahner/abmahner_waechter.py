@@ -906,6 +906,8 @@ def _instantly_candidates(clients, name, firma, cfg=None):
 def prove_person(cfg, clients, person, con=None):
     """Belegte Mails/Domains einer Gemini-Person plus Kandidaten-Nachweis."""
     name, firma = person.get("name") or "", person.get("firma") or ""
+    if (not name.strip() and not firma.strip()) or _ist_wir(name, firma):
+        return {"name": name, "firma": firma, "mails": [], "domains": [], "candidates": []}
     mails = _clean_mails(person.get("mails"), cfg)
     domains = set()
     for mail in mails:

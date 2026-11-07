@@ -3954,5 +3954,27 @@ class A1mEigeneDomains(Base):
         self.assertIn("OWN_DOMAINS", buf.getvalue())
 
 
+class A1mAbmahntextNurKandidaten(Base):
+    def test_wir_person_belegt_auch_mit_passendem_impressum_nichts(self):
+        self.clients.pages = {
+            "https://belegbar.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Melina Schneider, Berlin</p></body></html>",
+        }
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "Melina Schneider", "firma": "",
+             "mails": [], "domains": ["belegbar.example"]})
+        self.assertEqual(record["mails"], [])
+        self.assertEqual(record["domains"], [])
+        self.assertEqual(record["candidates"], [])
+
+    def test_leere_person_belegt_nicht_einmal_mails(self):
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "", "firma": "", "mails": ["x@belegbar.example"], "domains": []})
+        self.assertEqual(record["mails"], [])
+        self.assertEqual(record["domains"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -190,8 +190,10 @@ Notfall-Unit ohne Python. Gleicher Text geht max. 1× je 24 h raus
   exakten Eintrag.
 - CRM-Sperre je ein `POST /legal_block/` mit
   `{"kind":"email"|"domain","value":…,"source":"abmahner-waechter
-  <TT.MM.JJJJ>"}` (Timeout 120 s), danach ein `GET /legal_block/` als
-  Read-back; ein DB-Trigger setzt Status und `cf_legal_block_*`.
+  <TT.MM.JJJJ>"}` (Timeout 120 s), danach je Wert ein gefilterter
+  `GET /legal_block/?kind=…&value=…` als Read-back (nur ein Eintrag mit
+  gleichem `kind` und gleichem Wert bestätigt); ein DB-Trigger setzt
+  Status und `cf_legal_block_*`.
 - Anwaltsfall-Notiz nur wenn `CRM_ANWALTSFALL_NOTIZ=1` (sonst keine);
   Prüfung über `GET /activity/note/?lead_id=…`, keine zweite Notiz bei
   erneutem Sperrlauf.

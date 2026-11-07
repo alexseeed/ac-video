@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 REQUIRED_RUN = ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID", "KANZLEI_LEAD_URL", "GEMINI_API_KEY",
                 "INSTANTLY_API_KEY", "PITCHLANE_API_KEY", "MUX_TOKEN_ID",
                 "MUX_TOKEN_SECRET", "AC_VIDEO_DB", "AC_VIDEO_GIF_DIR",
-                "CRM_BLOCK_STATUS_ID", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD",
+                "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD",
                 "OWN_DOMAINS"]
 DEFAULTS = {"GEMINI_MODEL": "gemini-3.8-flash",
             "AC_VIDEO_PUBLIC_BASE": "https://videos.agentur-consulting.de",
@@ -328,21 +328,27 @@ class Clients:
             raise StepError("crm", f"CRM-Leadsuche: HTTP {status}")
         return data.get("data", [])
 
-    def crm_lead_set_status(self, lead_id, status_id, legal_field=None, legal_value=None):
-        url, headers = _crm_req(self.cfg, f"/lead/{urllib.parse.quote(str(lead_id))}/")
-        body = {"status_id": status_id}
-        if legal_field and legal_value is not None:
-            body[str(legal_field)] = legal_value
-        status, _ = _http_step("crm_sperre", "PUT", url, headers, body)
+    def crm_legal_block(self, kind, value, source):
+        url, headers = _crm_req(self.cfg, "/legal_block/")
+        status, data = _http_step("crm_sperre", "POST", url, headers,
+                                  {"kind": kind, "value": value, "source": source},
+                                  timeout=120)
         if status != 200:
-            raise StepError("crm_sperre", f"CRM-Statussperre: HTTP {status}")
-
-    def crm_lead_get(self, lead_id):
-        url, headers = _crm_req(self.cfg, f"/lead/{urllib.parse.quote(str(lead_id))}/")
-        status, data = _http_step("crm_sperre", "GET", url, headers)
-        if status != 200 or not isinstance(data, dict):
-            raise StepError("crm_sperre", f"CRM-Read-back: HTTP {status}")
+            raise StepError("crm_sperre", f"CRM-Sperre: HTTP {status}")
         return data
+
+    def crm_legal_blocks(self):
+        url, headers = _crm_req(self.cfg, "/legal_block/")
+        status, data = _http_step("crm_sperre", "GET", url, headers, timeout=120)
+        if status != 200:
+            raise StepError("crm_sperre", f"CRM-Sperre: HTTP {status}")
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for key in ("data", "items", "entries", "results", "blocks"):
+                if isinstance(data.get(key), list):
+                    return data[key]
+        raise StepError("crm_sperre", "CRM-Read-back: Antwort ungültig")
 
     def crm_lead_add_note(self, lead_id, text):
         url, headers = _crm_req(self.cfg, "/activity/note/")
@@ -1405,17 +1411,6 @@ def _abmahn_datum(beleg):
     return dt.strftime("%d.%m.%Y")
 
 
-def _feld_wert(obj, pfad):
-    if isinstance(obj, dict) and str(pfad) in obj:
-        return obj[str(pfad)]
-    wert = obj
-    for teil in str(pfad).split("."):
-        if not isinstance(wert, dict):
-            return None
-        wert = wert.get(teil)
-    return wert
-
-
 def _anwaltsfall_notiz_da(notizen):
     if not isinstance(notizen, list):
         return False
@@ -1429,36 +1424,15 @@ def _anwaltsfall_notiz_da(notizen):
     return False
 
 
-def _crm_lead_sperren(cfg, clients, activity, lid, status_id):
-    datum = _abmahn_datum(activity.get("date_created"))
-    feld = (cfg.get("CRM_LEGAL_FIELD") or "").strip()
-    wert = f"Abmahnung {datum} (abmahner-waechter)" if feld else None
-    clients.crm_lead_set_status(lid, status_id, feld or None, wert)
-    voll = clients.crm_lead_get(lid)
-    if not isinstance(voll, dict) or str(voll.get("status_id") or "") != status_id:
-        raise StepError("crm_sperre", "CRM-Read-back: Status stimmt nicht")
-    if feld and _feld_wert(voll, feld) != wert:
-        raise StepError("crm_sperre", "CRM-Read-back: Rechtsfeld stimmt nicht")
-    if not _anwaltsfall_notiz_da(clients.crm_lead_notes(lid)):
-        clients.crm_lead_add_note(
-            lid, f"⚖️ ANWALTSFALL – DAUERHAFT AUF BLACKLIST (Abmahnung {datum}, automatisch)")
-
-
-def _crm_sperren(cfg, clients, activity, record):
-    """CRM-Leads des Abmahners auf den Sperrstatus setzen; leer = aus.
-
-    Treffer nur bei exakter Mail, exakter Mail-Domain oder exaktem Host von
-    lead.url (Volltext liefert nur Kandidaten). Kanzlei-Lead wird nie angefasst.
-    """
-    status_id = (cfg.get("CRM_BLOCK_STATUS_ID") or "").strip()
-    if not status_id:
-        return
+def _crm_notizen(cfg, clients, activity, mails, domains):
+    """Optionale ANWALTSFALL-Notiz je exakt getroffenem Lead (nur wenn Env=1)."""
     kanzlei = str(cfg.get("KANZLEI_LEAD_ID") or "")
-    mails = {m.lower() for m in record["mails"]}
-    domains = set(record["domains"])
-    abfragen = [f'email:"{m}"' for m in record["mails"]]
-    abfragen += [f'email:"@{d}"' for d in record["domains"]]
-    abfragen += list(record["domains"])
+    mailset = {m.lower() for m in mails}
+    domainset = set(domains)
+    abfragen = [f'email:"{m}"' for m in mails]
+    abfragen += [f'email:"@{d}"' for d in domains]
+    abfragen += list(domains)
+    datum = _abmahn_datum(activity.get("date_created"))
     gesehen = set()
     for abfrage in abfragen:
         try:
@@ -1469,17 +1443,68 @@ def _crm_sperren(cfg, clients, activity, record):
             raise
         for lead in treffer:
             if not isinstance(lead, dict):
-                continue  # kaputte Lead-Zeile: nur diese Sperre entfällt
+                continue  # kaputte Lead-Zeile: nur diese Notiz entfällt
             lid = str(lead.get("id") or "")
             if not lid or lid == kanzlei or lid in gesehen:
                 continue
-            if not _crm_treffer_exakt(lead, mails, domains):
+            if not _crm_treffer_exakt(lead, mailset, domainset):
                 continue
             gesehen.add(lid)
-            _crm_lead_sperren(cfg, clients, activity, lid, status_id)
+            if not _anwaltsfall_notiz_da(clients.crm_lead_notes(lid)):
+                clients.crm_lead_add_note(
+                    lid, f"⚖️ ANWALTSFALL – DAUERHAFT AUF BLACKLIST (Abmahnung {datum}, automatisch)")
 
 
-def _sperren(cfg, clients, activity, record):
+def _crm_sperren(cfg, clients, activity, record, con=None):
+    """Je ein POST /legal_block/ pro Mail/Domain, danach ein GET-Read-back.
+
+    Freemail-Domains und Rolle eigen/recht gehen nie an die Route (gleiche
+    Prüfung wie überall); Freemail-Mails als kind=email bleiben erlaubt.
+    """
+    mails = []
+    for raw in record.get("mails") or []:
+        mail = str(raw or "").strip().lower()
+        if not mail or "@" not in mail or mail in mails:
+            continue
+        dom = mail.rsplit("@", 1)[1]
+        if dom not in FREEMAIL and _domain_verworfen(cfg, clients, dom, con):
+            continue
+        mails.append(mail)
+    domains = []
+    for raw in record.get("domains") or []:
+        domain = str(raw or "").strip().lower()
+        if not domain or domain in domains or domain in FREEMAIL:
+            continue
+        if _domain_verworfen(cfg, clients, domain, con):
+            continue
+        domains.append(domain)
+    quelle = f"abmahner-waechter {_abmahn_datum(activity.get('date_created'))}"
+    gesendet = []
+    for mail in mails:
+        clients.crm_legal_block("email", mail, quelle)
+        gesendet.append(("email", mail))
+    for domain in domains:
+        clients.crm_legal_block("domain", domain, quelle)
+        gesendet.append(("domain", domain))
+    if gesendet:
+        eintraege = clients.crm_legal_blocks() or []
+        if isinstance(eintraege, dict):
+            for key in ("data", "items", "entries", "results", "blocks"):
+                if isinstance(eintraege.get(key), list):
+                    eintraege = eintraege[key]
+                    break
+            else:
+                eintraege = []
+        vorhanden = {(str(e.get("kind") or ""), str(e.get("value") or "").strip().lower())
+                     for e in eintraege if isinstance(e, dict)}
+        for kind, wert in gesendet:
+            if (kind, wert.lower()) not in vorhanden:
+                raise StepError("crm_sperre", "CRM-Read-back: Wert fehlt")
+    if str(cfg.get("CRM_ANWALTSFALL_NOTIZ") or "") == "1" and (mails or domains):
+        _crm_notizen(cfg, clients, activity, mails, domains)
+
+
+def _sperren(cfg, clients, activity, record, con=None):
     raw = json.dumps({"partei": _party(record), "datum": activity.get("date_created")}, ensure_ascii=False)
     suppress = getattr(clients, "agency_suppress", None) or clients.psql_suppress
     for mail in record["mails"]:
@@ -1490,7 +1515,7 @@ def _sperren(cfg, clients, activity, record):
         clients.instantly_block(domain)
         suppress("domain", domain, raw)
         clients.leadcore_suppress("domain", domain)
-    _crm_sperren(cfg, clients, activity, record)
+    _crm_sperren(cfg, clients, activity, record, con)
 
 
 def _sperren_filter(entry, cfg=None, clients=None, con=None):
@@ -1541,7 +1566,7 @@ def sperren(cfg, clients, path, dry_run=False):
         for partei, beleg, mails, domains in jobs:
             try:
                 _sperren(cfg, clients, {"date_created": beleg},
-                         {"firma": partei, "name": "", "mails": mails, "domains": domains})
+                         {"firma": partei, "name": "", "mails": mails, "domains": domains}, con)
             except Exception as err:
                 try:
                     clients.alert(f"Abmahner-Wächter: Nachtrag-Sperre scheiterte bei {partei}: {err}")
@@ -1873,7 +1898,7 @@ def _drain_pending_blocks(cfg, clients, con):
         record = {"firma": partei, "name": "", "mails": json.loads(mails_json),
                   "domains": json.loads(domains_json)}
         try:
-            _sperren(cfg, clients, {"date_created": beleg}, record)
+            _sperren(cfg, clients, {"date_created": beleg}, record, con)
         except Exception as err:
             _ausstand(con, clients, "pending_blocks", partei, activity_id, err,
                       "Sperre", "pending_block")
@@ -2012,7 +2037,7 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
             for record in proven:
                 partei = _party(record)
                 try:
-                    _sperren(cfg, clients, activity, record)
+                    _sperren(cfg, clients, activity, record, con)
                 except Exception as err:
                     _pending_fail(con, "pending_blocks", partei, act_id, err)
                     raise
@@ -2453,10 +2478,8 @@ def main(argv=None, env=None):
     if command == "verify":
         need = ["STATE_DIR", "PITCHLANE_API_KEY", "INSTANTLY_API_KEY", "AGENCY_PY_CMD"]
     if command == "sperren":
-        need = ["INSTANTLY_API_KEY", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD"]
-        if env.get("CRM_BLOCK_STATUS_ID"):
-            need += ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID"]
-        need += ["OWN_DOMAINS"]
+        need = ["INSTANTLY_API_KEY", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD",
+                "CRM_API_BASE", "CRM_API_KEY", "OWN_DOMAINS"]
     if command == "known-import":
         need = ["OWN_DOMAINS"]
     cfg, missing = load_config(env, need)

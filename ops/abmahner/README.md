@@ -20,6 +20,8 @@ Notfall-Unit (siehe Betrieb).
   stdin), `verify`, `tick` (run, dann verify, Exit ≠ 0 wenn eins scheitert),
   `totmann` (stiller Check, nur bei Ausfall Exit 1 + Alarm),
   `sperren --datei <json> [--dry-run]` (Nachtrag aus `{"eindeutig": [...]}`),
+  `known-import --datei <json>` (Einmal-Import bekannter Abmahner,
+  Format wie `sperren`, zählt `{"parteien": n}`),
   `air-login-fehlt` (nur vom Air-Job: Abmelde-Meldung),
   `air-chrome-fehlt` (nur vom Air-Job: Chrome-zu-Meldung),
   `quittieren --partei "<Name>"` (offene Frage abschließen) und
@@ -37,8 +39,10 @@ Notfall-Unit (siehe Betrieb).
   Löschen zählt nicht als Versuch, sondern meldet ebenfalls
   `air-login-fehlt`. Bei leerer Queue prüft er höchstens 1×/24 h (Stempel in
   `~/ac-video-worker/data/abmahner-pitchlane-login.json`) den
-  Pitchlane-Login und meldet `air-login-fehlt` bei fehlendem/abgelaufenem
-  Token, `air-chrome-fehlt` bei unerreichbarem Chrome (CDP).
+  Pitchlane-Login (Seite laden, `complete` + 5 s warten, Token lesen;
+  abgelaufen → neu laden, bis 30 s erneut prüfen) und meldet
+  `air-login-fehlt` erst bei weiterhin fehlendem/abgelaufenem Token,
+  `air-chrome-fehlt` bei unerreichbarem Chrome (CDP).
 - `air/com.agentur-consulting.abmahner-pitchlane.plist` – LaunchAgent-Vorlage
   (15 Min, nur Vorlage, nicht installiert).
 - `deploy/abmahner-waechter.service`, `deploy/abmahner-waechter.timer` –
@@ -59,11 +63,15 @@ Pflicht für `run`/`tick`: `CRM_API_BASE`, `CRM_API_KEY`, `KANZLEI_LEAD_ID`,
 `CRM_BLOCK_STATUS_ID` (Blacklist-Status, z. B. `stat_c4pf…`),
 `AGENCY_PY_CMD` (z. B. `docker exec -i agency-anreicherung-api python3`),
 `LEADCORE_PSQL_CMD` (z. B. `docker exec -i -u postgres leadcore-pg psql
--X -q -v ON_ERROR_STOP=1 -d leadcore`). Pflicht für `verify`:
+-X -q -v ON_ERROR_STOP=1 -d leadcore`), `OWN_DOMAINS` (kommagetrennt,
+eigene Domains, z. B. `agentur-consulting.de,kunden-auf-knopfdruck.de`).
+Pflicht für `verify`:
 `STATE_DIR`, `PITCHLANE_API_KEY`, `INSTANTLY_API_KEY`, `AGENCY_PY_CMD`.
 Pflicht für `sperren`: `INSTANTLY_API_KEY`, `AGENCY_PY_CMD`,
-`LEADCORE_PSQL_CMD`, plus `CRM_API_BASE`/`CRM_API_KEY`/`KANZLEI_LEAD_ID`
+`LEADCORE_PSQL_CMD`, `OWN_DOMAINS`, plus
+`CRM_API_BASE`/`CRM_API_KEY`/`KANZLEI_LEAD_ID`
 wenn `CRM_BLOCK_STATUS_ID` gesetzt ist.
+Pflicht für `known-import`: `OWN_DOMAINS`.
 Optional: `GEMINI_MODEL` (Standard `gemini-3.8-flash`),
 `AC_VIDEO_PUBLIC_BASE`, `FEEDER_STATE_DBS` (kommagetrennt, nur lesend),
 `CRM_LEGAL_FIELD` (z. B. `custom.cf_legal_block_reason`: bekommt
@@ -86,7 +94,8 @@ nie Werten.
    keine Löschung, Exit ≠ 0, Aufträge werden nach 2 h neu vergeben.
 4. Zustand: `STATE_DIR/state.sqlite` (Cursor, `processed_activities`,
    `pitchlane_queue`, `pending_blocks`, `pending_video_search`,
-   `unklar_fragen`, Alarme, Stempel), `STATE_DIR/protokoll.csv` (jede
+   `unklar_fragen`, `known_parties`, `domain_owner_cache` (7 Tage),
+   Alarme, Stempel), `STATE_DIR/protokoll.csv` (jede
    Löschung, vor dem Löschen geschrieben), Backups unter
    `<db-ordner>/backups/`.
 
@@ -99,9 +108,14 @@ nie Werten.
    die Frage offen und wird nächsten Lauf erneut versucht.
 2. Aktivitäten ab Cursor − 24 h lesen (Cursor nie über jetzt),
    verarbeitete IDs überspringen. Je Aktivität: Gemini-Einordnung
-   (Schema mit `enum`, Antwort normalisiert), Beleg je Partei, jede
-   belegte Partei mit Stichwort im Text sofort sperren (mit
-   Read-back), dann Video-Suche. Alle belegten Parteien werden zuerst in
+   (Schema mit `enum`, Antwort normalisiert, `temperature` 0), Beleg
+   je Partei, jede belegte Partei mit Stichwort im Text sofort sperren
+   (mit Read-back), dann Video-Suche. Eigene Personen/Firmen (Heeg,
+   Agentur Consulting, Mitarbeiter) und Personen ohne Name und Firma
+   werden verworfen (nie Abmahner). Bekannte Parteien
+   (`known_parties`, auch Namens-/Firmen-Alias) übernehmen ihre
+   belegten Werte ohne neue Kandidatensuche; jede erfolgreiche Sperre
+   merkt die Partei. Alle belegten Parteien werden zuerst in
    `pending_blocks` und `pending_video_search` eingetragen (eine
    Transaktion), dann abgearbeitet; scheitert eine Sperre, tragen die
    Queues alle Parteien und die Aktivität gilt als verarbeitet. Ohne
@@ -145,8 +159,14 @@ Notfall-Unit ohne Python. Gleicher Text geht max. 1× je 24 h raus
   geht nur im Browser mit der Dashboard-Sitzung. Nie `DELETE
   /api/campaigns/<id>/videos` (löscht die ganze Kampagne).
 - Im CDP nur `Runtime.evaluate` nutzen; `Fetch.enable` crasht Chrome 155+.
-- PDF-Anhänge werden nicht gelesen (`shortcut` im Code); stattdessen greift
-  das Rückfallnetz (siehe „Was ignoriert wird“).
+- Eigene Domains (feste Liste + `OWN_DOMAINS`-Env, auch Subdomains)
+  sind nie Beleg, nie Sperre, nie Löschung, nie Frage. Kandidaten,
+  deren Impressum Heeg/Agentur Consulting nennt, gelten ebenfalls als
+  eigen (7-Tage-Cache `domain_owner_cache`). Eigene Mail-Domains
+  gehören ins Env.
+- PDF-Anhänge werden nicht gelesen (`shortcut` im Code); das
+  Rückfallnetz fragt nur bei Stichwort (siehe „Was ignoriert wird“),
+  ein PDF allein löst keine Frage aus.
 - `cal.meetergo.com` u. ä. Plattform-Subdomains zählen nie als Treffer der
   Hauptdomain und nie als belegte Domain; Freemail-Domains werden nie als
   Domain gesperrt/gesucht (bei Freemail-Mail nur die Mail, keine Kandidaten).
@@ -160,6 +180,12 @@ Notfall-Unit ohne Python. Gleicher Text geht max. 1× je 24 h raus
   `www.` wird überall entfernt.
 - Höchstens 10 Kandidaten-Domains je Person über CRM, Feeder-DB,
   Instantly-Suche und Websuche zusammen, in dieser Reihenfolge.
+  Abmahntext-Domains sind nur Kandidaten und brauchen denselben
+  Impressums-Beleg. Die Frage nennt höchstens 3 Kandidaten, nur
+  solche mit Nachnamen/Firmenwort im Impressum.
+- CRM-Kandidatensuche säubert Anfragen (Sonderzeichen raus); ein
+  HTTP-400 dieser Suche leert nur die Quelle. Im Sperrpfad bleibt
+  ein 400 ein Fehler (`crm_sperre`, Pending).
 - Instantly-Blockliste blättert mit `starting_after`
   (`next_starting_after`), nicht mit `page`; `?search=` liefert den
   exakten Eintrag.
@@ -188,12 +214,15 @@ Notfall-Unit ohne Python. Gleicher Text geht max. 1× je 24 h raus
 
 Still ignoriert (`ignoriert`, Cursor rückt vor, kein Alarm): Aktivitäten
 ohne Abmahner-Person (Anwalt/Inkasso/Gericht/Dienstleister/Kunde/wir,
-DSGVO/Rückforderung/Forderung/Sonstiges) — **außer** das Rückfallnetz
-greift: Enthält Betreff/Text `abmahn|unterlassung|unzulässige
-E-Mail-Werbung|spam|Zustellung einer Nachricht|rechtsanwaltliche
-Vertretung` oder hängt ein PDF an, geht einmal die Rückfall-Frage raus
-(Handlung, `rueckfall`). Unbelegte Abmahner-Personen sind nie still:
-sie werden als unklare Frage gestellt (täglich wiederholt).
+DSGVO/Rückforderung/Forderung/Sonstiges, eigene oder namenlose
+Personen) — **außer** das Rückfallnetz greift: Nur wenn die
+Zwei-Schlüssel-Stichwortliste im Text trifft **und** kein Stoppwort
+(`rückforderung|forderung|mahnbescheid|rechnung|zahlung|vergleich|
+insolvenz|trustpilot`) im Betreff steht **und** keine bekannte Partei
+im Betreff vorkommt, geht einmal die Rückfall-Frage raus (Handlung,
+`rueckfall`). Ein PDF allein löst keine Frage aus. Unbelegte
+Abmahner-Personen sind nie still: sie werden als unklare Frage
+gestellt (täglich wiederholt).
 
 ## Meldungen
 
@@ -208,8 +237,8 @@ höchstens 1× je 24 h durch; alle Meldungen unten gehen mit
   „Neue Abmahnung von \<Partei>: Ich finde keine eindeutige Website.
   Bitte prüfe, ob \<Kandidat> zu \<Partei> gehört, und antworte im Chat
   mit Ja oder Nein: \<Link>“ (mehrere Kandidaten: „eine dieser
-  Websites: a, b“; ohne Kandidat: „Bitte nenne mir die Website von
-  \<Partei>“).
+  Websites: a, b“, höchstens 3, nur mit Nachnamen/Firmenwort im
+  Impressum; sonst: „Bitte nenne mir die Website von \<Partei>“).
 - Rückfall-Frage (einmal je Nachricht): „In einer Nachricht der Kanzlei
   vom \<TT.MM.JJJJ> („\<Betreff>“) könnte eine Abmahnung stehen, ich
   finde aber keinen Abmahner. Bitte prüfe sie und nenne mir Name und
@@ -235,7 +264,8 @@ höchstens 1× je 24 h durch; alle Meldungen unten gehen mit
   sechs Stunden keine Pitchlane-Videos von Abmahnern gelöscht werden.
   Bitte öffne auf dem MacBook Air Chrome und melde dich bei Pitchlane
   an: https://app.pitchlane.com“.
-- Air abgemeldet (Login-Check bei leerer Queue, täglich): „Pitchlane
+- Air abgemeldet (Login-Check bei leerer Queue, täglich, erst nach
+  5-s-Warte + Reload + erneuter Prüfung): „Pitchlane
   ist auf dem MacBook Air abgemeldet. Bitte öffne dort Chrome und melde
   dich an: https://app.pitchlane.com“.
 - Gescheiterte Löschung (einmal beim 5. Fehlversuch) und unvollständige

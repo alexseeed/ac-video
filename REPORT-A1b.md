@@ -415,3 +415,61 @@ Ungeprüft: Live-Formate (Instantly-Paging, Notiz-API, flaches Rechtsfeld,
 Auth0-`expiresAt`/Refresh) nur per Fake belegt; echter Reload/401/Chrome-zu
 auf dem Air; echte Quittier-Läufe. Restrisiko: <60-s-Token löst Reload auch
 bei gesundem Refresh aus (einmalig, dann Löschung).
+
+## A1m Fehlgriffe aus Trockenlauf 6 + Live-Lauf (a1ccd61 → HEAD)
+
+Je Befund erst roter Regressionstest mit dem echten Fall, dann die
+kleinste Korrektur (TDD, 10 Commits, nur Stdlib).
+- Wir nie Abmahner: Name/Firma mit `heeg`, `agentur consulting`
+  (Bindestrich = Leerzeichen), `alexander heeg`, `melina schneider`,
+  `alla ghazaryan` gilt als `wir`; Personen ohne Name und Firma
+  verworfen — in `_relevant_persons` und als Guard in `prove_person`
+  (Abmahntext-Domains bleiben reine Kandidaten mit nicht-leerem,
+  nicht-eigenem Namen).
+- Eigene Domains hart aus: `OWN_DOMAINS`-Env (kommagetrennt,
+  Pflicht für run/tick/sperren/known-import) plus feste Liste (neu:
+  `kunden-auf-knopfdruck.de`, auch Subdomains); Kandidaten, deren
+  Impressum Heeg/Agentur Consulting nennt, gelten als eigen
+  (7-Tage-Cache `domain_owner_cache`) — nie Beleg, nie Frage.
+  Eigene Mail-Domains gehören ins Env (kein Impressums-Abruf im
+  Mail-Pfad; der exakte URL-Zähler-Test bleibt grün).
+- Gemini deterministisch: `generationConfig.temperature = 0`
+  (neben thinkingBudget 0).
+- Bekannte Abmahner zuerst: `known_parties` (norm_partei, Mails,
+  Domains, Quelle, seit), gefüllt aus jeder erfolgreichen Sperre
+  (run, Pending-Drain, Nachtrag) plus einmalig per
+  `known-import --datei <json>`; Treffer (Partei- oder Alias-Norm)
+  übernimmt die Werte ohne Kandidatensuche und Frage.
+- Rückfallnetz ruhig: Frage nur bei Zwei-Schlüssel-Stichwort und
+  ohne Stoppwort im Betreff (`rückforderung|forderung|mahnbescheid|
+  rechnung|zahlung|vergleich|insolvenz|trustpilot`) und ohne bekannte
+  Partei im Betreff; PDF allein fragt nicht mehr (`RUECKFALL_RE`
+  entfernt).
+- Unklar-Frage: höchstens 3 Kandidaten, nur mit Nachnamen- oder
+  Firmenwort-Treffer im Impressum, sonst Website-Variante.
+- Air-Idle-Check: nach `complete` 5 s warten, Token lesen,
+  abgelaufen → Reload + bis 30 s erneut prüfen, erst dann
+  `air-login-fehlt` (gleiche `tokenOk`-Regel wie vor dem Löschen).
+- CRM-Kandidatensuche: Anfrage von Sonderzeichen gesäubert;
+  HTTP-400 einer Quelle leert nur sie; Sperrpfad-400 bleibt
+  `crm_sperre`-Fehler mit Pending.
+- Abnahme: `test/fixtures/dryrun6_regression.json` (6 Fälle:
+  Chrometrix/eigene Domain, Reiner/sinnlose Kandidaten,
+  hela.com/dds-produktion.de ohne Namensnennung, Behörde, Portal,
+  namenloser Abmahner) — keine eigene/Behörden-/Portal-Domain je
+  belegt; Rot auf a1ccd61 belegt (`eindeutig` für die eigene Domain),
+  grün auf HEAD.
+- Tests: `python3 -m unittest discover -s ops/abmahner/test` 203/203,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 18/18.
+  Drei alte Tests an den Spec angepasst (PDF fragt nicht, zwei
+  Phrasen-Fixtures mit Nachnamen-Treffer).
+- Controller: Skript + Air-Job deployen, `OWN_DOMAINS` in
+  `/etc/abmahner-waechter.env` setzen (Pflicht, sonst Exit 1),
+  einmal `known-import --datei` mit den belegten Sperren füttern.
+  Ungeprüft: echte Trockenlauf-6-Wiederholung, echte
+  Gemini-Determiniertheit bei Röller-Texten, echter Idle-Reload auf
+  dem Air, echte CRM-400-Anfrage. Restrisiko: unbekannte eigene
+  Domain ohne Env-Eintrag und ohne Heeg/Agentur-Impressum wird nicht
+  erkannt; Stoppwort im Betreff unterdrückt die Rückfallfrage auch
+  bei echter Abmahnung im Thread (gewollt: lieber still als
+  sinnlos — unklare Personen fragen weiterhin).

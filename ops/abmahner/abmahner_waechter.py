@@ -60,6 +60,8 @@ TITLE_TOKENS = {"dr", "prof", "herr", "frau", "dipl", "ing", "mba", "ll", "m",
                 "llm", "mag", "med", "rer", "nat", "phil", "jur", "h", "c",
                 "doc", "doktor", "professor", "diplom", "master", "bachelor",
                 "bsc", "msc", "ma", "ba"}
+WIR_MARKEN = ("heeg", "agentur consulting", "alexander heeg",
+              "melina schneider", "alla ghazaryan")
 LEGAL_TOKENS = {"gmbh", "ug", "ek", "e", "k", "gbr", "ohg", "kg", "ag",
                 "haftungsbeschränkt", "haftungsbeschraenkt"}
 LEGAL_FORMS = re.compile(r"\b(gmbh|ug|e\.k\.|ek|haftungsbeschr.nkt|gbr|ohg|kg|ag|gmbh\s*&\s*co\.?\s*kg)\b", re.I)
@@ -911,14 +913,25 @@ def _norm_enum(wert):
     return re.sub(r"[^a-z0-9]+", "_", _falte(wert) if isinstance(wert, str) else "").strip("_")
 
 
+def _ist_wir(name, firma):
+    """Eigene Firma/Mitarbeiter (Bindestrich zählt als Leerzeichen)."""
+    text = f"{name or ''} {firma or ''}".lower().replace("-", " ")
+    return any(marke in text for marke in WIR_MARKEN)
+
+
 def _relevant_persons(result):
     persons = []
     for fall in result.get("faelle") or []:
         if not isinstance(fall, dict) or _norm_enum(fall.get("art")) not in RELEVANT_ARTEN:
             continue
         for person in fall.get("personen") or []:
-            if isinstance(person, dict) and _norm_enum(person.get("rolle")) == "abmahner":
-                persons.append(person)
+            if not isinstance(person, dict) or _norm_enum(person.get("rolle")) != "abmahner":
+                continue
+            name = (person.get("name") or "").strip()
+            firma = (person.get("firma") or "").strip()
+            if (not name and not firma) or _ist_wir(name, firma):
+                continue  # wir sind nie Abmahner; Namenlose verworfen
+            persons.append(person)
     merged = []
     for person in persons:
         key = ((person.get("name") or "").strip().lower(), (person.get("firma") or "").strip().lower())

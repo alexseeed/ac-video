@@ -3802,5 +3802,62 @@ class A1lLeadUrl(Base):
         self.assertIn("KANZLEI_LEAD_URL", buf.getvalue())
 
 
+class A1mWirNiemalsAbmahner(Base):
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def test_wir_marken_gelten_als_wir(self):
+        for text in ("Heeg Consulting GmbH", "Agentur Consulting GmbH",
+                     "Agentur-Consulting", "Alexander Heeg",
+                     "Melina Schneider", "Alla Ghazaryan"):
+            with self.subTest(text=text):
+                fall = gemini_fall("abmahnung", person(
+                    "abmahner", firma=text, mails=["x@belegbar.example"]))
+                self.assertEqual(w._relevant_persons(fall), [])
+                fall = gemini_fall("abmahnung", person(
+                    "abmahner", name=text, mails=["x@belegbar.example"]))
+                self.assertEqual(w._relevant_persons(fall), [])
+
+    def test_ohne_name_und_firma_verworfen(self):
+        fall = gemini_fall("abmahnung", person(
+            "abmahner", mails=["x@belegbar.example"]))
+        self.assertEqual(w._relevant_persons(fall), [])
+
+    def test_heeg_person_sperrt_eigene_domain_nicht(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("w1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Bornholm ./. Heeg Consulting GmbH",
+                "Abmahnung liegt bei.")]
+        self.clients.gemini = {"w1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Heeg Consulting GmbH",
+                                mails=["info@agentur-consulting.de"],
+                                domains=["kunden-auf-knopfdruck.de"]))}
+        self.clients.pages = {
+            "https://kunden-auf-knopfdruck.de/impressum":
+                "<html><body><h1>Impressum</h1><p>Heeg Consulting GmbH, Berlin</p></body></html>",
+        }
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.psql, [])
+        # nur wir gefunden → Rückfallfrage (Mensch prüft auf echten Abmahner)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("keinen Abmahner", self.clients.alerts[0])
+        self.assertNotIn("Neue Abmahnung von", self.clients.alerts[0])
+
+    def test_namenloser_abmahner_mit_mail_wird_verworfen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("w2", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Az 123", "Abmahnung liegt bei.")]
+        self.clients.gemini = {"w2": gemini_fall(
+            "abmahnung", person("abmahner", mails=["x@belegbar.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("keinen Abmahner", self.clients.alerts[0])
+
+
 if __name__ == "__main__":
     unittest.main()

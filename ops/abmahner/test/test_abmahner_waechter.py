@@ -49,6 +49,11 @@ class FakeClients:
         self.head_default = 404
         self.crm_blocked = []  # (lead_id, status_id)
         self.crm_fail = None
+        self.pl_fail = None
+        self.crm_store = {}  # lead_id -> lead-dict für GET-Read-back
+        self.crm_gets = []
+        self.crm_sets = []  # (lead_id, status_id, legal_field, legal_value)
+        self.crm_notes = []  # (lead_id, text)
 
     def crm_activities(self, skip, limit=100, since=None):
         del since
@@ -58,12 +63,63 @@ class FakeClients:
     def crm_lead_search(self, query):
         return self.leads.get(query, [])
 
-    def crm_lead_set_status(self, lead_id, status_id):
+    def crm_lead_set_status(self, lead_id, status_id, legal_field=None, legal_value=None):
         if self.crm_fail:
-            raise RuntimeError(self.crm_fail)
+            raise w.StepError("crm_sperre", self.crm_fail)
         self.crm_blocked.append((lead_id, status_id))
+        self.crm_sets.append((lead_id, status_id, legal_field, legal_value))
+
+    def crm_lead_get(self, lead_id):
+        self.crm_gets.append(lead_id)
+        if lead_id not in self.crm_store:
+            raise w.StepError("crm_sperre", "Lead fehlt")
+        return json.loads(json.dumps(self.crm_store[lead_id]))
+
+    def crm_lead_add_note(self, lead_id, text):
+        self.crm_notes.append((lead_id, text))
+
+    def crm_lead_notes(self, lead_id):
+        out = []
+        for eintrag in self.crm_store.get(lead_id, {}).get("notes", []):
+            out.append(eintrag if isinstance(eintrag, dict) else {"body_text": str(eintrag)})
+        for lid, text in self.crm_notes:
+            if lid == lead_id:
+                out.append({"body_text": text})
+        return json.loads(json.dumps(out))
+
+    def instantly_has(self, value):
+        return value in self.blocked
+
+    def instantly_blocklist(self):
+        return list(self.blocked)
+
+    def agency_legal_values(self):
+        return json.loads(json.dumps(getattr(self, "legal_values", {"emails": [], "domains": []})))
+
+    def instantly_search_leads(self, query):
+        if getattr(self, "instantly_search_fail", None):
+            raise w.StepError("instantly_search", self.instantly_search_fail)
+        out = []
+        for key, leads in getattr(self, "instantly_leads", {}).items():
+            if key in query:
+                out.extend(json.loads(json.dumps(leads)))
+        return out
+
+    def leadcore_suppress(self, kind, value):
+        if getattr(self, "leadcore_fail", None):
+            raise w.StepError("leadcore", self.leadcore_fail)
+        self.leadcore = getattr(self, "leadcore", [])
+        self.leadcore.append((kind, value))
 
     def gemini_classify(self, text):
+        for activity in self.activities:
+            try:
+                if w.activity_text(activity) == text:
+                    act_id = activity.get("id")
+                    if act_id in self.gemini:
+                        return json.loads(json.dumps(self.gemini[act_id]))
+            except Exception:
+                pass
         for act_id, answer in self.gemini.items():
             if act_id in text:
                 return json.loads(json.dumps(answer))
@@ -94,6 +150,8 @@ class FakeClients:
         return list(self.campaigns)
 
     def pitchlane_search(self, campaign_id, query, offset=0, limit=100):
+        if self.pl_fail:
+            raise w.StepError("pitchlane_search", self.pl_fail)
         data = self.pl_videos.get((campaign_id, query), {"count": 0, "videos": []})
         videos = data["videos"][offset:offset + limit]
         return {"count": data["count"], "videos": videos}
@@ -124,6 +182,7 @@ class Base(unittest.TestCase):
             "CRM_API_BASE": "https://crm.example",
             "CRM_API_KEY": "FIXTURE-CRM-KEY",
             "KANZLEI_LEAD_ID": "lead_fixture",
+            "KANZLEI_LEAD_URL": "https://app.agentur-consulting.de/crm/leads/lead_fixture",
             "GEMINI_API_KEY": "FIXTURE-GEMINI-KEY",
             "GEMINI_MODEL": "gemini-3.8-flash",
             "INSTANTLY_API_KEY": "FIXTURE-INSTANTLY-KEY",
@@ -563,18 +622,24 @@ class SperrenLoeschen(Base):
         code = w.run(self.cfg, self.clients)
         self.assertNotEqual(code, 0)
         self.assertEqual(len(self.clients.alerts), 1)
-        self.assertEqual(self.cursor(), "2026-01-01T00:00:00+00:00")
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
+        state = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = state.execute("SELECT COUNT(*) FROM pending_video_search").fetchone()[0]
+        finally:
+            state.close()
+        self.assertEqual(n, 1)
 
 
 class InstantlyFehler(Base):
-    def test_fehler_cursor_steht_alarm_naechster_lauf_holt_nach(self):
+    def test_fehler_pending_alarm_naechster_lauf_holt_nach(self):
         self._mail_case()
         self.make_ac_db([])
         self.clients.block_fail = "Instantly down"
         code = w.run(self.cfg, self.clients)
         self.assertNotEqual(code, 0)
         self.assertEqual(len(self.clients.alerts), 1)
-        self.assertEqual(self.cursor(), "2026-01-01T00:00:00+00:00")
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
         self.clients.block_fail = None
         code = w.run(self.cfg, self.clients)
         self.assertEqual(code, 0)
@@ -662,10 +727,12 @@ class Queue(Base):
         }
         code = w.verify(self.cfg, self.clients)
         self.assertNotEqual(code, 0)
-        # A1h: stale → Air-Handlungssatz, Wiedergefundenes → technischer Satz
+        # A1j: stale → Air-Handlungssatz, Wiedergefundenes → Handlungsmeldung
         self.assertEqual(self.clients.alerts[0], AIR_TEXT)
-        self.assertEqual(self.clients.handlungen, [True, False])
-        self.assertIn("vid-da", self.clients.alerts[1])
+        self.assertEqual(self.clients.handlungen, [True, True])
+        self.assertTrue(self.clients.alerts[1].startswith(
+            "Ein Pitchlane-Video eines Abmahners ließ sich nicht automatisch löschen."))
+        self.assertNotIn("vid-da", self.clients.alerts[1].split(":")[0])
         self.assertNotIn("vid-stale", self.clients.alerts[1])
 
     def test_verify_gruen_wenn_alles_weg(self):
@@ -776,8 +843,10 @@ class Altfaelle(Base):
         self.assertEqual(found_mails, set(data["expected_mails"]))
         for domain in data["forbidden_domains"]:
             self.assertNotIn(domain, found_domains)
-        for fid in ("alt-07", "alt-08", "alt-09", "alt-10"):
+        for fid in ("alt-07", "alt-08", "alt-10"):
             self.assertEqual(findings[fid]["status"], "ignoriert")
+        # alt-09 nennt „Abmahnung“ im Text → Rückfallnetz fragt einmal nach
+        self.assertEqual(findings["alt-09"]["status"], "rueckfall")
         for fid in ("alt-01", "alt-02", "alt-03", "alt-04", "alt-05", "alt-06", "alt-11"):
             self.assertEqual(findings[fid]["status"], "eindeutig")
 
@@ -1047,6 +1116,7 @@ class A1bQueueReport(Base):
             w.queue_export(self.cfg, self.clients)
         self.assertEqual(json.loads(buf.getvalue()), [])
         self.assertEqual(len(self.clients.alerts), 1)
+        self.assertEqual(self.clients.handlungen, [True])
         rows = self.protokoll()
         self.assertEqual([r for r in rows if r["video_id"] == "vid-fail"][0]["status"], "fehlgeschlagen")
 
@@ -1102,10 +1172,15 @@ class A1bThrottle(Base):
         self.assertEqual(len(self.clients.alerts), 1)
         self.clients.block_fail = None
         self.clients.mux_status = 500
+        self.clients.activities = [
+            act("a2", "2026-11-02T11:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini["a2"] = gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))
         self.assertNotEqual(w.run(self.cfg, self.clients), 0)
-        self.assertEqual(len(self.clients.alerts), 2)
-        # verify gedrosselt (A1h: nur technische Probleme; stale ist ungedrosselt):
-        # zweimal hintereinander nur ein Alarm
+        # A1l P1: zweiter Lauf heilt Sperre, scheitert dann an Video-Retry (a1)
+        # und am neuen Video (a2) → 2 neue Alarme (pending_video, mux)
+        self.assertEqual(len(self.clients.alerts), 3)
+        # verify (A1j: Wiedergefundenes ist Handlungsmeldung, ungedrosselt):
         con = w.open_state(self.state_dir)
         try:
             con.execute("""INSERT INTO pitchlane_queue
@@ -1121,7 +1196,7 @@ class A1bThrottle(Base):
         self.assertNotEqual(w.verify(self.cfg, self.clients), 0)
         self.assertEqual(len(self.clients.alerts), n0 + 1)
         self.assertNotEqual(w.verify(self.cfg, self.clients), 0)
-        self.assertEqual(len(self.clients.alerts), n0 + 1)
+        self.assertEqual(len(self.clients.alerts), n0 + 2)
 
 
 class A1bUnklarPartei(Base):
@@ -1292,6 +1367,8 @@ class A1cSperren(Base):
         import io
         from contextlib import redirect_stderr
         env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
+        env["AGENCY_PY_CMD"] = "docker exec -i x python3"
+        env["LEADCORE_PSQL_CMD"] = "docker exec -i x psql"
         buf = io.StringIO()
         with redirect_stderr(buf):
             self.assertEqual(w.main(["sperren"], env=env), 2)
@@ -1400,7 +1477,7 @@ class A1dCrmPaging(Base):
         findings = {f["id"]: f for f in self.dryrun_report()["activities"]}
         self.assertEqual(set(findings), {"pg-1", "pg-2"})
         self.assertEqual([c[0] for c in calls], [0, 1])
-        self.assertEqual({c[1] for c in calls}, {"2026-01-01T00:00:00+00:00"})
+        self.assertEqual({c[1] for c in calls}, {"2025-12-31T00:00:00+00:00"})
 
     def test_untergrenze_landert_in_url(self):
         import urllib.parse
@@ -1570,6 +1647,10 @@ class A1eNetz(Base):
         from unittest.mock import patch as _patch
         self.set_cursor()
         self.make_ac_db([])
+        fake_psql = os.path.join(self.tmp.name, "ok_psql.py")
+        with open(fake_psql, "w", encoding="utf-8") as fh:
+            fh.write("import sys; sys.stdin.read(); print('INSERT 0 1\\n 1')\n")
+        self.cfg["LEADCORE_PSQL_CMD"] = f"{sys.executable} {fake_psql}"
         activity = act("e1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Text")
         faelle = gemini_fall("abmahnung", person(
             "abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))
@@ -1578,9 +1659,11 @@ class A1eNetz(Base):
             _Resp(200, {"data": [activity], "has_more": False}),
             TimeoutError("timed out"),
             _Resp(200, envelope),
+            _Resp(200, {}),
+            _Resp(200, {"data": [{"bl_value": "x@firma-a.example"}]}),
+            _Resp(200, {}),
+            _Resp(200, {"data": [{"bl_value": "firma-a.example"}]}),
             _Resp(200, []),
-            _Resp(200, {}),
-            _Resp(200, {}),
         ]
         sleeps = self._ohne_schlaf()
         with _patch("abmahner_waechter.urllib.request.urlopen", side_effect=antworten) as fake:
@@ -1588,9 +1671,9 @@ class A1eNetz(Base):
         self.assertEqual(code, 0)
         self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
         self.assertEqual(sleeps, [2])
-        self.assertEqual(fake.call_count, 6)
+        self.assertEqual(fake.call_count, 8)
         self.assertEqual([c.kwargs["timeout"] for c in fake.call_args_list],
-                         [30, 120, 120, 30, 30, 30])
+                         [30, 120, 120, 30, 30, 30, 30, 30])
 
     def test_dreimal_503_fehler_mit_schritt_gemini(self):
         import io
@@ -1925,6 +2008,7 @@ class A1hStempelTotmann(Base):
         self.set_meta("installed_at", "2020-01-01T00:00:00+00:00")
         vor_einer_stunde = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
         self.set_meta("last_success_at", vor_einer_stunde)
+        self.set_meta("verify_success_at", vor_einer_stunde)
         self.assertEqual(w.totmann(dict(self.cfg, TOTMANN_STUNDEN="0.05"), self.clients), 1)
         self.assertEqual(w.totmann(dict(self.cfg, TOTMANN_STUNDEN="kaputt"), self.clients), 0)
         self.assertEqual(self.clients.alerts, [TOTMANN_TEXT])
@@ -2006,24 +2090,29 @@ class A1hCrmSperre(Base):
         self._mail_case()
         self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
         self.clients.leads = {
-            'email:"x@firma-a.example"': [{"id": "lead_1"}],
-            "firma-a.example": [{"id": "lead_2"}, {"id": "lead_fixture"},
-                                {"id": "lead_1"}, {"noid": True}],
+            'email:"x@firma-a.example"': [{"id": "lead_1", "emails": ["x@firma-a.example"]}],
+            "firma-a.example": [{"id": "lead_2", "url": "https://firma-a.example"},
+                                {"id": "lead_fixture", "emails": ["x@firma-a.example"]},
+                                {"id": "lead_1", "emails": ["x@firma-a.example"]},
+                                {"noid": True}],
         }
+        for lid in ("lead_1", "lead_2"):
+            self.clients.crm_store[lid] = {"id": lid, "status_id": self.SID}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(self.clients.crm_blocked, [("lead_1", self.SID), ("lead_2", self.SID)])
 
-    def test_crm_fehler_ist_lauffehler_cursor_steht(self):
+    def test_crm_fehler_ist_lauffehler_pending(self):
         import io
         from contextlib import redirect_stderr
         self._mail_case()
         self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
-        self.clients.leads = {'email:"x@firma-a.example"': [{"id": "lead_1"}]}
+        self.clients.leads = {'email:"x@firma-a.example"': [
+            {"id": "lead_1", "emails": ["x@firma-a.example"]}]}
         self.clients.crm_fail = "CRM down"
         with redirect_stderr(io.StringIO()):
             code = w.run(self.cfg, self.clients)
         self.assertNotEqual(code, 0)
-        self.assertEqual(self.cursor(), "2026-01-01T00:00:00+00:00")
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
 
     def test_put_vertrag_und_fehler(self):
         gesehen = {}
@@ -2046,11 +2135,11 @@ class A1hCrmSperre(Base):
         with patch("abmahner_waechter._http_json", kaputt):
             with self.assertRaises(w.StepError) as ctx:
                 w.Clients(self.cfg).crm_lead_set_status("lead_1", self.SID)
-        self.assertEqual(ctx.exception.step, "crm")
+        self.assertEqual(ctx.exception.step, "crm_sperre")
 
 
 class A1hInstantlyFund(Base):
-    def test_sperrfehler_ist_fehler_cursor_steht_kein_stempel(self):
+    def test_sperrfehler_ist_fehler_pending_kein_stempel(self):
         import io
         from contextlib import redirect_stderr
         self.set_cursor()
@@ -2063,7 +2152,7 @@ class A1hInstantlyFund(Base):
         with redirect_stderr(io.StringIO()):
             code = w.run(self.cfg, self.clients)
         self.assertNotEqual(code, 0)
-        self.assertEqual(self.cursor(), "2026-01-01T00:00:00+00:00")
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
         self.assertIsNone(self.meta("last_success_at"))
         self.assertGreaterEqual(len(self.clients.alerts), 1)
 
@@ -2176,6 +2265,1541 @@ class A1iFristen(Base):
             w._http_json("GET", url)
         self.assertEqual(handler.hits, 3)
         self.assertEqual(sleeps, [2, 6])
+
+
+class A1jSperrenZuerst(Base):
+    def test_pitchlane_ausfall_verhindert_sperre_nicht(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.clients.campaigns = [{"id": "camp1"}]
+        self.clients.pl_fail = "Pitchlane down"
+        with redirect_stderr(io.StringIO()):
+            w.run(self.cfg, self.clients)
+        self.assertEqual(sorted(self.clients.blocked), ["firma-a.example", "x@firma-a.example"])
+        self.assertEqual(sorted((k, v) for k, v, _ in self.clients.psql),
+                         [("domain", "firma-a.example"), ("email", "x@firma-a.example")])
+
+
+class A1jPendingNieAufgeben(Base):
+    def _mail_case(self, act_id="a1"):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act(act_id, "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {act_id: gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+
+    def _pending(self, tabelle="pending_blocks"):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute(f"SELECT partei, mails_json, domains_json, attempts FROM {tabelle}").fetchall()
+        finally:
+            con.close()
+
+    def _stderr(self, fn):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = fn()
+        return code, buf.getvalue()
+
+    def test_sperrfehler_dreimal_kein_skip_kein_stempel(self):
+        self._mail_case()
+        self.clients.block_fail = "Instantly down"
+        for lauf in range(3):
+            code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+            self.assertNotEqual(code, 0, f"Lauf {lauf + 1}")
+        self.assertIsNone(self.meta("last_success_at"))
+        rows = self._pending()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "Firma A GmbH")
+        self.assertEqual(json.loads(rows[0][1]), ["x@firma-a.example"])
+        self.assertEqual(json.loads(rows[0][2]), ["firma-a.example"])
+        self.assertEqual(rows[0][3], 3)
+        self.assertFalse(any("konnte ich nicht auswerten" in a for a in self.clients.alerts))
+
+    def test_geheilt_pending_wird_abgearbeitet_mit_stempel(self):
+        self._mail_case()
+        self.clients.block_fail = "Instantly down"
+        code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(self._pending()), 1)
+        self.clients.block_fail = None
+        code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertEqual(code, 0)
+        self.assertEqual(self._pending(), [])
+        self.assertEqual(sorted(self.clients.blocked), ["firma-a.example", "x@firma-a.example"])
+        self.assertIsNotNone(self.meta("last_success_at"))
+
+    def test_pending_aelter_2h_handlungsmeldung(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = []
+        self.clients.block_fail = "Instantly down"
+        con = w.open_state(self.state_dir)
+        try:
+            alt = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+            con.execute("""INSERT INTO pending_blocks
+                (partei, mails_json, domains_json, beleg, activity_id, first_at, attempts)
+                VALUES(?,?,?,?,?,?,?)""",
+                ("Firma Alt GmbH", '["alt@firma-alt.example"]', '["firma-alt.example"]',
+                 "2026-11-02T10:00:00+01:00", "a-alt", alt, 2))
+            con.commit()
+        finally:
+            con.close()
+        code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertNotEqual(code, 0)
+        self.assertIn("Abmahner Firma Alt GmbH ist erkannt, aber noch nicht überall gesperrt. "
+                      "Bitte schreib im Master-Chat: „Abmahner-Sperre prüfen“.",
+                      self.clients.alerts)
+        idx = self.clients.alerts.index(
+            "Abmahner Firma Alt GmbH ist erkannt, aber noch nicht überall gesperrt. "
+            "Bitte schreib im Master-Chat: „Abmahner-Sperre prüfen“.")
+        self.assertTrue(self.clients.handlungen[idx])
+
+    def test_video_suche_fehler_pending_lauf_gruen_drain_holt_nach(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.clients.campaigns = [{"id": "camp1"}]
+        self.clients.pl_fail = "Pitchlane down"
+        code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.clients.blocked), ["firma-a.example", "x@firma-a.example"])
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
+        self.assertEqual(len(self._pending("pending_video_search")), 1)
+        self.clients.pl_fail = None
+        self.clients.pl_videos = {("camp1", "firma-a.example"): {
+            "count": 1, "videos": [pl_video("pl-9", "plShort99", website="https://firma-a.example")]},
+            ("camp1", "x@firma-a.example"): {"count": 0, "videos": []}}
+        code, _ = self._stderr(lambda: w.run(self.cfg, self.clients))
+        self.assertEqual(code, 0)
+        self.assertEqual(self._pending("pending_video_search"), [])
+        state = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            queued = state.execute("SELECT video FROM pitchlane_queue").fetchall()
+        finally:
+            state.close()
+        self.assertEqual(queued, [("pl-9",)])
+
+
+class A1jMehrereAbmahner(Base):
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def test_belegter_gesperrt_unbelegter_gefragt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("m1", "2026-11-02T10:00:00+01:00", "Abmahnung: A und B", "A und B mahnen ab")]
+        self.clients.gemini = {"m1": gemini_fall(
+            "abmahnung",
+            person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]),
+            person("abmahner", firma="Unbekannt Werke"))}
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.clients.blocked), ["firma-a.example", "x@firma-a.example"])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertEqual(
+            self.clients.alerts[0],
+            "Neue Abmahnung von Unbekannt Werke: Ich finde keine eindeutige Website. "
+            f"Bitte nenne mir die Website von Unbekannt Werke: {self.LINK}")
+        self.assertEqual(self.clients.handlungen, [True])
+
+    def test_zwei_belegte_beide_gesperrt_ohne_frage(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("m2", "2026-11-02T10:00:00+01:00", "Abmahnung: A und B", "A und B mahnen ab")]
+        self.clients.gemini = {"m2": gemini_fall(
+            "abmahnung",
+            person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]),
+            person("abmahner", firma="Firma B GmbH", mails=["y@firma-b.example"]))}
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["firma-a.example", "firma-b.example",
+                          "x@firma-a.example", "y@firma-b.example"])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_unklar_frage_taeglich_wiederholt_gleicher_text(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("u9", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"u9": gemini_fall(
+            "abmahnung", person("abmahner", name="Quirin Unbekannt"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        erster = self.clients.alerts[0]
+        self.clients.activities = []
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        con = w.open_state(self.state_dir)
+        try:
+            alt = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+            con.execute("UPDATE unklar_fragen SET last_at=?", (alt,))
+            con.commit()
+        finally:
+            con.close()
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 2)
+        self.assertEqual(self.clients.alerts[1], erster)
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 2)
+
+
+class A1jCursorUeberlappung(Base):
+    def test_spaete_mail_unter_cursor_wird_trotzdem_verarbeitet(self):
+        self.set_cursor("2026-11-02T10:00:00+01:00")
+        self.make_ac_db([])
+        thread = act("thread-1", "2026-11-02T10:00:00.001+01:00", "Thread", "Thread mit Abmahnung")
+        self.clients.activities = [thread]
+        self.clients.gemini = {"thread-1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma T GmbH", mails=["t@firma-t.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00.001+01:00")
+        mail = act("mail-1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma M", "Firma M mahnt ab")
+        self.clients.activities = [thread, mail]
+        self.clients.gemini["mail-1"] = gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma M GmbH", mails=["m@firma-m.example"]))
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["firma-m.example", "firma-t.example",
+                          "m@firma-m.example", "t@firma-t.example"])
+
+    def test_cursor_nie_ueber_jetzt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        spaet = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        self.clients.activities = [
+            act("f1", spaet, "Abmahnung: Firma F", "Firma F mahnt ab")]
+        self.clients.gemini = {"f1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma F GmbH", mails=["f@firma-f.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        cursor_dt = datetime.fromisoformat(self.cursor())
+        self.assertLessEqual(cursor_dt, datetime.now(timezone.utc) + timedelta(seconds=5))
+
+
+class A1jCrmExakt(Base):
+    SID = "status_gesperrt_fixture"
+
+    def _mail_case(self, act_id="a1", mail="x@firma-a.example", firma="Firma A GmbH"):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
+        self.clients.activities = [
+            act(act_id, "2026-11-02T10:00:00+01:00", f"Abmahnung: {firma}", f"{firma} mahnt ab")]
+        self.clients.gemini = {act_id: gemini_fall(
+            "abmahnung", person("abmahner", firma=firma, mails=[mail]))}
+
+    def test_nur_exakte_treffer_volltext_zaehlt_nicht(self):
+        self._mail_case()
+        self.clients.leads = {
+            'email:"x@firma-a.example"': [
+                {"id": "lead_mail", "emails": ["x@firma-a.example"]}],
+            'email:"@firma-a.example"': [
+                {"id": "lead_domain", "emails": ["info@firma-a.example"]}],
+            "firma-a.example": [
+                {"id": "lead_url", "url": "https://www.firma-a.example/landing"},
+                {"id": "lead_fremd", "emails": ["a@fremd.example"],
+                 "url": "https://fremd.example"},
+                {"id": "lead_fixture", "emails": ["x@firma-a.example"]},
+                {"id": "lead_mail", "emails": ["x@firma-a.example"]},
+                {"noid": True}],
+        }
+        for lid in ("lead_mail", "lead_domain", "lead_url"):
+            self.clients.crm_store[lid] = {"id": lid, "status_id": self.SID}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.crm_blocked,
+                         [("lead_mail", self.SID), ("lead_domain", self.SID), ("lead_url", self.SID)])
+        self.assertEqual(sorted(lid for lid, _ in self.clients.crm_notes),
+                         ["lead_domain", "lead_mail", "lead_url"])
+
+    def test_legal_feld_notiz_readback(self):
+        self._mail_case()
+        self.cfg["CRM_LEGAL_FIELD"] = "custom.cf_legal_block_reason"
+        self.clients.leads = {'email:"x@firma-a.example"': [
+            {"id": "lead_1", "emails": ["X@Firma-A.example"]}]}
+        self.clients.crm_store["lead_1"] = {
+            "id": "lead_1", "status_id": self.SID,
+            "custom": {"cf_legal_block_reason": "Abmahnung 02.11.2026 (abmahner-waechter)"}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.crm_sets,
+                         [("lead_1", self.SID, "custom.cf_legal_block_reason",
+                           "Abmahnung 02.11.2026 (abmahner-waechter)")])
+        self.assertEqual(self.clients.crm_gets, ["lead_1"])
+        self.assertEqual(self.clients.crm_notes,
+                         [("lead_1", "⚖️ ANWALTSFALL – DAUERHAFT AUF BLACKLIST "
+                                     "(Abmahnung 02.11.2026, automatisch)")])
+
+    def test_notiz_nur_wenn_noch_keine_da(self):
+        self._mail_case()
+        self.clients.leads = {'email:"x@firma-a.example"': [
+            {"id": "lead_1", "emails": ["x@firma-a.example"]},
+            {"id": "lead_2", "emails": ["x@firma-a.example"]}]}
+        self.clients.crm_store["lead_1"] = {"id": "lead_1", "status_id": self.SID, "notes": []}
+        self.clients.crm_store["lead_2"] = {"id": "lead_2", "status_id": self.SID, "notes": [
+            "⚖️ ANWALTSFALL – DAUERHAFT AUF BLACKLIST (Abmahnung 01.01.2026, automatisch)"]}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual([lid for lid, _ in self.clients.crm_notes], ["lead_1"])
+
+    def test_readback_abweichung_ist_fehler_mit_pending(self):
+        import io
+        from contextlib import redirect_stderr
+        self._mail_case()
+        self.clients.leads = {'email:"x@firma-a.example"': [
+            {"id": "lead_1", "emails": ["x@firma-a.example"]}]}
+        self.clients.crm_store["lead_1"] = {"id": "lead_1", "status_id": "status_terminierung"}
+        with redirect_stderr(io.StringIO()):
+            code = w.run(self.cfg, self.clients)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
+        state = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = state.execute("SELECT COUNT(*) FROM pending_blocks").fetchone()[0]
+        finally:
+            state.close()
+        self.assertEqual(n, 1)
+
+    def test_http_vertraege_put_get_note(self):
+        import urllib.parse
+        gesehen = []
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen.append((method, url, body))
+            if method == "PUT":
+                return 200, {"id": "lead_1"}
+            if method == "GET":
+                return 200, {"id": "lead_1", "status_id": self.SID}
+            return 201, {"id": "note_1"}
+
+        with patch("abmahner_waechter._http_json", fake):
+            w.Clients(self.cfg).crm_lead_set_status(
+                "lead_1", self.SID, "custom.cf_legal_block_reason", "Abmahnung 02.11.2026 (x)")
+            lead = w.Clients(self.cfg).crm_lead_get("lead_1")
+            w.Clients(self.cfg).crm_lead_add_note("lead_1", "Notiztext")
+        self.assertEqual(lead["status_id"], self.SID)
+        put = gesehen[0]
+        self.assertEqual(put[0], "PUT")
+        self.assertTrue(put[1].endswith("/lead/lead_1/"))
+        self.assertEqual(put[2], {"status_id": self.SID,
+                                 "custom.cf_legal_block_reason": "Abmahnung 02.11.2026 (x)"})
+        get = gesehen[1]
+        self.assertEqual(get[0], "GET")
+        self.assertTrue(get[1].endswith("/lead/lead_1/"))
+        note = gesehen[2]
+        self.assertEqual(note[0], "POST")
+        self.assertTrue(note[1].endswith("/activity/note/"))
+        self.assertEqual(note[2], {"lead_id": "lead_1", "body_text": "Notiztext"})
+
+        def kaputt(method, url, headers=None, body=None, timeout=30):
+            return 500, {}
+
+        with patch("abmahner_waechter._http_json", kaputt):
+            for fn in (lambda: w.Clients(self.cfg).crm_lead_get("lead_1"),
+                       lambda: w.Clients(self.cfg).crm_lead_add_note("lead_1", "t")):
+                with self.assertRaises(w.StepError) as ctx:
+                    fn()
+                self.assertEqual(ctx.exception.step, "crm_sperre")
+
+    def test_pflicht_env_run(self):
+        import io
+        from contextlib import redirect_stderr
+        env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.main(["run"], env=env), 1)
+        self.assertIn("CRM_BLOCK_STATUS_ID", buf.getvalue())
+        env["CRM_BLOCK_STATUS_ID"] = self.SID
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.main(["run"], env=env), 1)
+        self.assertIn("AGENCY_PY_CMD", buf.getvalue())
+
+
+class A1jBestaetigung(Base):
+    HANDLUNG_FEHLT = ("Ein gesperrter Abmahner fehlte auf der Instantly-Sperrliste "
+                      "und wurde wieder eingetragen.")
+    VERIFY_TOTMANN = ("Der Abmahner-Wächter konnte seit über 26 Stunden nicht mehr prüfen, "
+                      "ob Sperren und Löschungen noch bestehen. "
+                      "Bitte schreib im Master-Chat: „Abmahner-Wächter prüfen“.")
+
+    def test_instantly_readback_fehlend_ist_fehler(self):
+        import urllib.parse
+        aufrufe = []
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            aufrufe.append((method, url, body))
+            if method == "POST":
+                return 200, {}
+            return 200, {"data": [{"bl_value": "anderer.example"}]}
+
+        with patch("abmahner_waechter._http_json", fake):
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(self.cfg).instantly_block("neu.example")
+        self.assertEqual(ctx.exception.step, "instantly")
+        get = [a for a in aufrufe if a[0] == "GET"]
+        self.assertEqual(len(get), 1)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(get[0][1]).query)
+        self.assertEqual(query["search"], ["neu.example"])
+
+        def gut(method, url, headers=None, body=None, timeout=30):
+            if method == "POST":
+                return 200, {}
+            return 200, {"data": [{"bl_value": "neu.example"}]}
+
+        with patch("abmahner_waechter._http_json", gut):
+            w.Clients(self.cfg).instantly_block("neu.example")
+
+    def test_agency_stderr_erste_zeile_ins_journal(self):
+        import io
+        import sys as _sys
+        import tempfile as _tf
+        from contextlib import redirect_stderr
+        with _tf.TemporaryDirectory() as tmp:
+            fake = os.path.join(tmp, "laut_agency.py")
+            with open(fake, "w", encoding="utf-8") as fh:
+                fh.write("import sys\n"
+                         "sys.stderr.write('suppress_pg: DB-Fehler: ReadOnlySqlTransaction\\n"
+                         "secret-wert@example.com\\n')\n"
+                         "sys.exit(3)\n")
+            cfg = dict(self.cfg)
+            cfg["AGENCY_PY_CMD"] = f"{_sys.executable} {fake}"
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                with self.assertRaises(w.StepError):
+                    w.Clients(cfg).agency_suppress("email", "secret-wert@example.com", "{}")
+        err = buf.getvalue()
+        self.assertIn("ReadOnlySqlTransaction", err)
+        self.assertNotIn("secret-wert@example.com", err)
+
+    def test_recheck_fehlend_nachtragen_mit_handlung(self):
+        self.clients.blocked = ["x@firma-a.example"]
+        self.clients.legal_values = {"emails": ["x@firma-a.example"],
+                                     "domains": ["fehlend.example"]}
+        self.assertEqual(w.verify(self.cfg, self.clients), 0)
+        self.assertIn("fehlend.example", self.clients.blocked)
+        self.assertEqual(self.clients.alerts, [self.HANDLUNG_FEHLT])
+        # A1l P12: Selbstreparatur nur Journal
+        self.assertEqual(self.clients.handlungen, [False])
+        self.assertIsNotNone(self.meta("instantly_recheck_at"))
+        self.assertIsNotNone(self.meta("verify_success_at"))
+
+    def test_recheck_vollstaendig_still_und_nur_taeglich(self):
+        self.clients.blocked = ["x@firma-a.example"]
+        self.clients.legal_values = {"emails": ["x@firma-a.example"], "domains": []}
+        self.assertEqual(w.verify(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+        self.clients.legal_values = {"emails": ["x@firma-a.example"],
+                                     "domains": ["spaet.example"]}
+        self.assertEqual(w.verify(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+        con = w.open_state(self.state_dir)
+        try:
+            alt = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+            con.execute("UPDATE meta SET value=? WHERE key='instantly_recheck_at'", (alt,))
+            con.commit()
+        finally:
+            con.close()
+        self.assertEqual(w.verify(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [self.HANDLUNG_FEHLT])
+
+    def test_failed_handlung_und_zaehlt_stale(self):
+        con = w.open_state(self.state_dir)
+        try:
+            cur = con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,attempts,created_at,video_url)
+                VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                ("vid-fehler-1", "camp1", "sh1", "Firma F GmbH", "domain", "f.example",
+                 "claimed", 4, "2026-11-06T10:00:00+00:00", "https://app.pitchlane.com/v/1"))
+            vid = cur.lastrowid
+            con.commit()
+        finally:
+            con.close()
+        self.assertEqual(
+            w.queue_report(self.cfg, self.clients, [{"id": vid, "status": 500, "body": "boom"}]), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertEqual(self.clients.handlungen, [True])
+        self.assertTrue(self.clients.alerts[0].startswith(
+            "Ein Pitchlane-Video eines Abmahners ließ sich nicht automatisch löschen."))
+        self.assertNotIn("vid-fehler-1", self.clients.alerts[0].split(":")[0])
+        self.assertIn("https://app.pitchlane.com/v/1", self.clients.alerts[0])
+        con = w.open_state(self.state_dir)
+        try:
+            alt = (datetime.now(timezone.utc) - timedelta(hours=7)).isoformat()
+            con.execute("UPDATE pitchlane_queue SET created_at=? WHERE id=?", (alt, vid))
+            con.commit()
+        finally:
+            con.close()
+        self.assertEqual(w.verify(self.cfg, self.clients), 1)
+        self.assertIn(AIR_TEXT, self.clients.alerts)
+
+    def test_stale_vor_verify_schleife(self):
+        alt = (datetime.now(timezone.utc) - timedelta(hours=7)).isoformat()
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                ("vid-stale-x", "camp1", "sh1", "P", "domain", "d.example", "open", alt))
+            con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                ("vid-done-x", "camp1", "sh2", "P", "domain", "d2.example", "done",
+                 datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        finally:
+            con.close()
+        self.clients.pl_fail = "Pitchlane down"
+        self.assertEqual(w.verify(self.cfg, self.clients), 1)
+        self.assertIn(AIR_TEXT, self.clients.alerts)
+
+    def test_verify_probleme_sind_handlung(self):
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                ("vid-da-9", "camp1", "sh9", "P", "domain", "da9.example", "done",
+                 datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        finally:
+            con.close()
+        self.clients.campaigns = [{"id": "camp1"}]
+        self.clients.pl_videos = {("camp1", "da9.example"): {
+            "count": 1, "videos": [pl_video("vid-da-9", "sh9", website="https://da9.example")]}}
+        self.assertEqual(w.verify(self.cfg, self.clients), 1)
+        self.assertEqual(self.clients.handlungen, [True])
+        self.assertTrue(self.clients.alerts[0].startswith(
+            "Ein Pitchlane-Video eines Abmahners ließ sich nicht automatisch löschen."))
+        self.assertNotIn("HEAD", self.clients.alerts[0])
+        self.assertNotIn("404", self.clients.alerts[0])
+
+    def test_totmann_meldet_alten_verify_stempel(self):
+        frisch = datetime.now(timezone.utc).isoformat()
+        alt = (datetime.now(timezone.utc) - timedelta(hours=27)).isoformat()
+        self.set_meta("installed_at", alt)
+        self.set_meta("last_success_at", frisch)
+        self.set_meta("verify_success_at", alt)
+        self.assertEqual(w.totmann(self.cfg, self.clients), 1)
+        self.assertEqual(self.clients.alerts, [self.VERIFY_TOTMANN])
+        self.assertEqual(self.clients.handlungen, [True])
+        self.clients.alerts.clear()
+        self.clients.handlungen.clear()
+        self.set_meta("verify_success_at", frisch)
+        self.assertEqual(w.totmann(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_totmann_meldet_fehlenden_verify_stempel_nach_26h(self):
+        frisch = datetime.now(timezone.utc).isoformat()
+        alt = (datetime.now(timezone.utc) - timedelta(hours=27)).isoformat()
+        self.set_meta("installed_at", alt)
+        self.set_meta("last_success_at", frisch)
+        self.assertEqual(w.totmann(self.cfg, self.clients), 1)
+        self.assertEqual(self.clients.alerts, [self.VERIFY_TOTMANN])
+        self.clients.alerts.clear()
+        self.set_meta("installed_at", frisch)
+        self.assertEqual(w.totmann(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+
+class A1jGeminiRueckfall(Base):
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def test_schema_mit_enum_fuer_art_und_rolle(self):
+        gesehen = {}
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen["body"] = body
+            return 200, {"candidates": [{"content": {"parts": [{"text": '{"faelle": []}'}]}}]}
+
+        with patch("abmahner_waechter._http_json", fake):
+            w.Clients(self.cfg).gemini_classify("Abmahnung: X\nText")
+        schema = gesehen["body"]["generationConfig"]["responseSchema"]
+        fall = schema["properties"]["faelle"]["items"]["properties"]
+        self.assertEqual(fall["art"]["enum"],
+                         ["abmahnung", "unterlassung_werbung", "schadensersatz_spam",
+                          "dsgvo_auskunft", "rueckforderung", "forderung_von_uns", "sonstiges"])
+        person = fall["personen"]["items"]["properties"]
+        self.assertEqual(person["rolle"]["enum"],
+                         ["abmahner", "anwalt", "inkasso", "gericht",
+                          "dienstleister", "kunde", "wir"])
+
+    def test_grossschreibung_und_bindestrich_werden_erkannt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("n1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text"),
+            act("n2", "2026-11-02T11:00:00+01:00", "Unterlassung", "Text"),
+        ]
+        self.clients.gemini = {
+            "n1": {"faelle": [{"art": "Abmahnung", "personen": [
+                {"name": "", "firma": "Firma A GmbH", "mails": ["x@firma-a.example"],
+                 "domains": [], "rolle": "Abmahner"}]}]},
+            "n2": {"faelle": [{"art": "Unterlassung-Werbung", "personen": [
+                {"name": "", "firma": "Firma B GmbH", "mails": ["y@firma-b.example"],
+                 "domains": [], "rolle": "abmahner"}]}]},
+        }
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["firma-a.example", "firma-b.example",
+                          "x@firma-a.example", "y@firma-b.example"])
+
+    def test_rueckfall_frage_mit_genauem_text(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("r1", "2026-11-02T10:00:00+01:00", "Abmahnung: Unbekannt", "Anbei die Unterlagen")]
+        self.clients.gemini = {"r1": gemini_fall(
+            "sonstiges", person("anwalt", name="Kanzlei Fiktiv"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [
+            "In einer Nachricht der Kanzlei vom 02.11.2026 („Abmahnung: Unbekannt“) "
+            "könnte eine Abmahnung stehen, ich finde aber keinen Abmahner. "
+            f"Bitte prüfe sie und nenne mir Name und Website: {self.LINK}"])
+        self.assertEqual(self.clients.handlungen, [True])
+
+    def test_rueckfall_bei_pdf_ohne_stichwort(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("r2", "2026-11-02T10:00:00+01:00", "Unterlagen", "Siehe Anhang",
+                attachments=("klage.pdf",))]
+        self.clients.gemini = {"r2": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("02.11.2026", self.clients.alerts[0])
+        self.assertIn("„Unterlagen“", self.clients.alerts[0])
+
+    def test_rueckfall_nur_einmal_je_nachricht(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("r3", "2026-11-02T10:00:00+01:00", "Abmahnung: Unbekannt", "Text")]
+        self.clients.gemini = {"r3": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("DELETE FROM processed_activities")
+            con.commit()
+            w.set_cursor(con, "2026-01-01T00:00:00+00:00")
+        finally:
+            con.close()
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+
+    def test_ohne_anlass_bleibt_ignoriert_still(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("s1", "2026-11-02T10:00:00+01:00", "Rechnung RE-1", "Bitte überweisen")]
+        self.clients.gemini = {"s1": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+
+class A1jAusschlussKandidaten(Base):
+    def test_ausschluss_nur_wortgrenzen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("x1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"x1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Media GmbH", mails=[
+                "info@albrecht-media.de", "info@zielgerichtet-marketing.de",
+                "info@kanzlei-meier.de"]))}
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(sorted(finding["mails"]),
+                         ["info@albrecht-media.de", "info@zielgerichtet-marketing.de"])
+        self.assertEqual(sorted(finding["domains"]),
+                         ["albrecht-media.de", "zielgerichtet-marketing.de"])
+
+    def test_feeder_kurzname_ganzes_wort_und_deckel(self):
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for i in range(250):
+            con.execute("INSERT INTO candidates VALUES(?,?,?)", (
+                f"lin-{i}.example",
+                json.dumps({"company_name": f"Lin Wei GmbH {i}"}),
+                json.dumps({"email_final": f"info@lin-{i}.example"})))
+        for i in range(50):
+            con.execute("INSERT INTO candidates VALUES(?,?,?)", (
+                f"n{i}.example",
+                json.dumps({"company_name": "Berlin Online GmbH"}),
+                json.dumps({"email_final": f"info@n{i}.example"})))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("k1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Lin mahnt ab")]
+        self.clients.gemini = {"k1": gemini_fall(
+            "abmahnung", person("abmahner", name="Lin"))}
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        kandidaten = [c["domain"] for c in finding["candidates"]]
+        self.assertLessEqual(len(kandidaten), 10)
+        self.assertGreater(len(kandidaten), 0)
+        self.assertTrue(all(d.startswith("lin-") for d in kandidaten), kandidaten)
+
+    def test_instantly_kandidatenquelle_wird_belegt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("i1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"i1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Instant Beispiel AG"))}
+        self.clients.instantly_leads = {"Instant Beispiel AG": [
+            {"email": "info@instant-beispiel.example",
+             "website": "https://instant-beispiel.example"}]}
+        self.clients.pages = {
+            "https://instant-beispiel.example": "<html><body>Start</body></html>",
+            "https://instant-beispiel.example/impressum":
+                "<html><body><p>Instant Beispiel AG, Berlin</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(finding["domains"], ["instant-beispiel.example"])
+
+    def test_instantly_suche_fehler_ist_erkennung(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("i9", "2026-11-02T10:00:00+01:00", "Abmahnung: Suche", "Text")]
+        self.clients.gemini = {"i9": gemini_fall(
+            "abmahnung", person("abmahner", firma="Suchopfer AG"))}
+        self.clients.instantly_search_fail = "Instantly-Suche down"
+        codes = []
+        for _ in range(3):
+            with redirect_stderr(io.StringIO()):
+                codes.append(w.run(self.cfg, self.clients))
+        self.assertEqual(codes[:2], [1, 1])
+        self.assertEqual(codes[2], 0)
+        self.assertTrue(any("konnte ich nicht auswerten" in a for a in self.clients.alerts))
+
+    def test_instantly_suche_http_vertrag(self):
+        gesehen = {}
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen.update(method=method, url=url, body=body)
+            return 200, {"data": [{"email": "a@b.example"}]}
+
+        with patch("abmahner_waechter._http_json", fake):
+            leads = w.Clients(self.cfg).instantly_search_leads("Firma X")
+        self.assertEqual(leads, [{"email": "a@b.example"}])
+        self.assertEqual(gesehen["method"], "POST")
+        self.assertTrue(gesehen["url"].endswith("/api/v2/leads/list"))
+        self.assertEqual(gesehen["body"], {"search": "Firma X", "limit": 50})
+
+        def kaputt(method, url, headers=None, body=None, timeout=30):
+            return 500, {}
+
+        with patch("abmahner_waechter._http_json", kaputt):
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(self.cfg).instantly_search_leads("Firma X")
+        self.assertEqual(ctx.exception.step, "instantly_search")
+
+
+class A1jLeadCore(Base):
+    def _fake_psql(self, tmp, antwort="INSERT 0 1\n ?column?\n----------\n 1\n(1 row)\n", code=0):
+        import sys as _sys
+        fake = os.path.join(tmp, "fake_psql.py")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write("import sys\n"
+                     "argv = ' '.join(sys.argv[1:])\n"
+                     "data = sys.stdin.read()\n"
+                     "assert '-v' in sys.argv, sys.argv\n"
+                     "assert 'X@Firma-A.example' not in argv, argv\n"
+                     "assert 'X@Firma-A.example' not in data, data\n"
+                     "assert 'x@firma-a.example' not in argv, argv\n"
+                     "assert 'x@firma-a.example' not in data, data\n"
+                     "sys.stdout.write(" + repr(antwort) + ")\n"
+                     f"sys.exit({code})\n")
+        return f"{_sys.executable} {fake}"
+
+    def test_sperren_datei_schreibt_leadcore(self):
+        path = os.path.join(self.tmp.name, "nachtrag.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([{"partei": "Firma S GmbH", "mails": ["s@firma-s.example"],
+                        "domains": ["firma-s.example"], "beleg": "Akt s9"}], fh)
+        self.assertEqual(w.sperren(self.cfg, self.clients, path), 0)
+        self.assertEqual(getattr(self.clients, "leadcore", []),
+                         [("email", "s@firma-s.example"), ("domain", "firma-s.example")])
+
+    def test_leadcore_mail_nur_hash_kein_klartext(self):
+        import hashlib
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as tmp:
+            cfg = dict(self.cfg)
+            cfg["LEADCORE_PSQL_CMD"] = self._fake_psql(tmp)
+            w.Clients(cfg).leadcore_suppress("email", "  X@Firma-A.example ")
+            erwartet = hashlib.sha256(b"x@firma-a.example").hexdigest()
+            import sys as _sys
+            import subprocess as _sp
+            orig = _sp.run
+            with patch("abmahner_waechter.subprocess.run") as fake_run:
+                fake_run.return_value = orig([_sys.executable, "-c", "print(' 1')"],
+                                             capture_output=True)
+                w.Clients(cfg).leadcore_suppress("email", "x@firma-a.example")
+                argv, stdin = fake_run.call_args[0][0], fake_run.call_args[1]["input"]
+            self.assertIn("-v", argv)
+            self.assertIn(f"h={erwartet}", argv)
+            text = stdin.decode()
+            self.assertIn("INSERT INTO leadcore.suppression", text)
+            self.assertIn(":'h'", text)
+            self.assertIn("SELECT 1", text)
+            self.assertIn("legal_abmahnung", text)
+            self.assertNotIn("x@firma-a.example", text)
+            self.assertNotIn("x@firma-a.example", " ".join(argv))
+
+    def test_leadcore_domain_vertrag(self):
+        import subprocess as _sp
+        import sys as _sys
+        cfg = dict(self.cfg, LEADCORE_PSQL_CMD=f"{_sys.executable} fake-psql")
+        orig = _sp.run
+        with patch("abmahner_waechter.subprocess.run") as fake_run:
+            fake_run.return_value = orig([_sys.executable, "-c", "print(' 1')"],
+                                         capture_output=True)
+            w.Clients(cfg).leadcore_suppress("domain", "Firma-A.example")
+            argv, stdin = fake_run.call_args[0][0], fake_run.call_args[1]["input"]
+            self.assertIn("d=firma-a.example", argv)
+            text = stdin.decode()
+            self.assertIn("INSERT INTO leadcore.suppression_domains", text)
+            self.assertIn(":'d'", text)
+            self.assertIn("SELECT 1", text)
+
+    def test_leadcore_readback_und_fehler(self):
+        import sys as _sys
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as tmp:
+            cfg = dict(self.cfg)
+            cfg["LEADCORE_PSQL_CMD"] = self._fake_psql(tmp, antwort="INSERT 0 1\n")
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(cfg).leadcore_suppress("email", "x@firma-a.example")
+            self.assertEqual(ctx.exception.step, "leadcore")
+            cfg["LEADCORE_PSQL_CMD"] = self._fake_psql(tmp, code=3)
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(cfg).leadcore_suppress("domain", "firma-a.example")
+            self.assertEqual(ctx.exception.step, "leadcore")
+            del cfg["LEADCORE_PSQL_CMD"]
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(cfg).leadcore_suppress("email", "x@firma-a.example")
+            self.assertEqual(ctx.exception.step, "leadcore")
+
+    def test_leadcore_fehler_pending_kein_stempel(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.clients.leadcore_fail = "LeadCore down"
+        with redirect_stderr(io.StringIO()):
+            code = w.run(self.cfg, self.clients)
+        self.assertNotEqual(code, 0)
+        self.assertIsNone(self.meta("last_success_at"))
+        state = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = state.execute("SELECT COUNT(*) FROM pending_blocks").fetchone()[0]
+        finally:
+            state.close()
+        self.assertEqual(n, 1)
+
+    def test_leadcore_pflicht_env(self):
+        import io
+        from contextlib import redirect_stderr
+        env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
+        env["CRM_BLOCK_STATUS_ID"] = "status_x"
+        env["AGENCY_PY_CMD"] = "docker exec -i x python3"
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.main(["run"], env=env), 1)
+        self.assertIn("LEADCORE_PSQL_CMD", buf.getvalue())
+
+
+class A1jAirLoginFehlt(Base):
+    def test_cli_air_login_fehlt(self):
+        env = {"STATE_DIR": self.state_dir}
+        with patch("abmahner_waechter.Clients", lambda cfg: self.clients):
+            self.assertEqual(w.main(["air-login-fehlt"], env=env), 0)
+        self.assertEqual(self.clients.alerts, [
+            "Pitchlane ist auf dem MacBook Air abgemeldet. Bitte öffne dort Chrome "
+            "und melde dich an: https://app.pitchlane.com"])
+        self.assertEqual(self.clients.handlungen, [True])
+
+
+class A1kTrockenlauf(Base):
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def test_pilotprojekt_ohne_stichwort_fragt_statt_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("k1", "2026-11-02T10:00:00+01:00",
+                "Fwd: Pilotprojekt (erfolgsbasiert)",
+                "Anbei die Unterlagen zum gemeinsamen Pilotprojekt.")]
+        self.clients.gemini = {"k1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Pilotpartner GmbH",
+                                mails=["kontakt@pilotpartner.example"]))}
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [
+            "Neue Abmahnung von Pilotpartner GmbH: Ich finde keine eindeutige Website. "
+            f"Bitte nenne mir die Website von Pilotpartner GmbH: {self.LINK}"])
+        self.assertEqual(self.clients.handlungen, [True])
+
+    def test_behoerde_fb_gv_at_wird_nie_gesperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("k2", "2026-11-02T10:00:00+01:00",
+                "Re: AW: 26/04570, Heeg Consulting GmbH ./. Fernmeldebehörde",
+                "Anbei die Abmahnung der Behörde zur Kenntnis.")]
+        self.clients.gemini = {"k2": gemini_fall(
+            "abmahnung", person("abmahner", firma="Fernmeldebehörde",
+                                mails=["post@fb.gv.at"], domains=["fb.gv.at"]))}
+        self.clients.pages = {
+            "https://fb.gv.at/impressum":
+                "<html><body><h1>Impressum</h1><p>Fernmeldebehörde Republik Österreich</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Fernmeldebehörde", self.clients.alerts[0])
+
+    def test_rechtsportal_jurawelt_wird_nicht_mitgesperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("k3", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Musterbau GmbH", "Musterbau mahnt ab.")]
+        self.clients.gemini = {"k3": gemini_fall(
+            "abmahnung", person("abmahner", firma="Musterbau GmbH",
+                                domains=["musterbau.example", "jurawelt.com"]))}
+        seite = "<html><body><h1>Impressum</h1><p>Musterbau GmbH, Berlin</p></body></html>"
+        self.clients.pages = {
+            "https://musterbau.example/impressum": seite,
+            "https://jurawelt.com/impressum": seite,
+        }
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, ["musterbau.example"])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_www_wird_entfernt_und_entdoppelt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("k4", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Musterwerk GmbH", "Musterwerk mahnt ab.")]
+        self.clients.gemini = {"k4": gemini_fall(
+            "abmahnung", person("abmahner", firma="Musterwerk GmbH",
+                                domains=["www.musterwerk.example", "musterwerk.example"]))}
+        seite = "<html><body><h1>Impressum</h1><p>Musterwerk GmbH, Berlin</p></body></html>"
+        self.clients.pages = {
+            "https://musterwerk.example/impressum": seite,
+            "https://www.musterwerk.example/impressum": seite,
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(finding["domains"], ["musterwerk.example"])
+
+    def test_gleiche_partei_eindeutig_und_unklar_fragt_einmal(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("k5a", "2026-11-02T10:00:00+01:00",
+                "26/03744, Heeg Consulting GmbH ./. Muster Werbemittel e.K. Schadensersatz",
+                "Schadensersatzforderung liegt bei."),
+            act("k5b", "2026-11-02T11:00:00+01:00",
+                "Rückfrage Muster Werbemittel", "Bitte um Stellungnahme."),
+        ]
+        self.clients.gemini = {
+            "k5a": gemini_fall("schadensersatz_spam", person(
+                "abmahner", firma="Muster Werbemittel e.K.",
+                mails=["info@muster-werbemittel.example"])),
+            "k5b": gemini_fall("abmahnung", person(
+                "abmahner", firma="Muster Werbemittel e.K.")),
+        }
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Muster Werbemittel", self.clients.alerts[0])
+        self.assertEqual(self.clients.handlungen, [True])
+
+
+class A1lMehrparteienPending(Base):
+    def _pending(self, tabelle):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute(f"SELECT partei FROM {tabelle} ORDER BY partei").fetchall()
+        finally:
+            con.close()
+
+    def test_zwei_parteien_erste_sperre_scheitert_beide_in_queues(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("mp1", "2026-11-02T10:00:00+01:00", "Abmahnung: A und B", "A und B mahnen ab")]
+        self.clients.gemini = {"mp1": gemini_fall(
+            "abmahnung",
+            person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]),
+            person("abmahner", firma="Firma B GmbH", mails=["y@firma-b.example"]))}
+        self.clients.campaigns = [{"id": "camp1"}]
+        self.clients.pl_videos = {
+            ("camp1", "firma-a.example"): {
+                "count": 1, "videos": [pl_video("pl-a1", "shA1", website="https://firma-a.example")]},
+            ("camp1", "x@firma-a.example"): {"count": 0, "videos": []},
+            ("camp1", "firma-b.example"): {
+                "count": 1, "videos": [pl_video("pl-b1", "shB1", website="https://firma-b.example")]},
+            ("camp1", "y@firma-b.example"): {"count": 0, "videos": []},
+        }
+        self.clients.block_fail = "Instantly down"
+        with redirect_stderr(io.StringIO()):
+            code = w.run(self.cfg, self.clients)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(sorted(p[0] for p in self._pending("pending_blocks")),
+                         ["Firma A GmbH", "Firma B GmbH"])
+        self.assertEqual(sorted(p[0] for p in self._pending("pending_video_search")),
+                         ["Firma A GmbH", "Firma B GmbH"])
+        self.assertIsNone(self.meta("last_success_at"))
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
+        self.clients.block_fail = None
+        with redirect_stderr(io.StringIO()):
+            code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self._pending("pending_blocks"), [])
+        self.assertEqual(self._pending("pending_video_search"), [])
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["firma-a.example", "firma-b.example",
+                          "x@firma-a.example", "y@firma-b.example"])
+        state = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            queued = sorted(r[0] for r in state.execute("SELECT video FROM pitchlane_queue").fetchall())
+        finally:
+            state.close()
+        self.assertEqual(queued, ["pl-a1", "pl-b1"])
+        self.assertIsNotNone(self.meta("last_success_at"))
+
+
+class A1lSperrSchritt(Base):
+    SID = "status_gesperrt_fixture"
+
+    def test_crm_suche_im_sperrpfad_nie_gift(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
+        self.clients.activities = [
+            act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+
+        def boom(query):
+            raise w.StepError("crm", "CRM down")
+        self.clients.crm_lead_search = boom
+        for lauf in range(3):
+            with redirect_stderr(io.StringIO()):
+                code = w.run(self.cfg, self.clients)
+            self.assertNotEqual(code, 0, f"Lauf {lauf + 1}")
+        self.assertFalse(any("konnte ich nicht auswerten" in a for a in self.clients.alerts))
+        self.assertIsNone(self.meta("last_success_at"))
+        state = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = state.execute("SELECT COUNT(*) FROM pending_blocks").fetchone()[0]
+        finally:
+            state.close()
+        self.assertEqual(n, 1)
+
+
+class A1lInstantlyPaging(Base):
+    def test_starting_after_zweite_seite(self):
+        import urllib.parse
+        aufrufe = []
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            aufrufe.append(url)
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            if "starting_after" not in query:
+                return 200, {"items": [{"bl_value": "a@example.com"}],
+                             "next_starting_after": "tok1"}
+            self.assertEqual(query["starting_after"], ["tok1"])
+            return 200, {"items": [{"bl_value": "b@example.com"}]}
+
+        with patch("abmahner_waechter._http_json", fake):
+            werte = w.Clients(self.cfg).instantly_blocklist()
+        self.assertEqual(sorted(werte), ["a@example.com", "b@example.com"])
+        self.assertEqual(len(aufrufe), 2)
+        self.assertNotIn("page=", aufrufe[0])
+        self.assertIn("starting_after=tok1", aufrufe[1])
+
+    def test_search_liefert_exakten_eintrag(self):
+        def fake(method, url, headers=None, body=None, timeout=30):
+            self.assertIn("search=", url)
+            return 200, {"items": [{"bl_value": "exakt@example.com"}]}
+        with patch("abmahner_waechter._http_json", fake):
+            self.assertTrue(w.Clients(self.cfg).instantly_has("exakt@example.com"))
+            self.assertFalse(w.Clients(self.cfg).instantly_has("anders@example.com"))
+
+
+class A1lNotizPruefung(Base):
+    SID = "status_gesperrt_fixture"
+
+    def test_zweiter_sperrlauf_keine_zweite_notiz(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
+        self.clients.activities = [
+            act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.clients.leads = {'email:"x@firma-a.example"': [
+            {"id": "lead_1", "emails": ["x@firma-a.example"]}]}
+        self.clients.crm_store["lead_1"] = {"id": "lead_1", "status_id": self.SID}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.crm_notes), 1)
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("DELETE FROM processed_activities")
+            con.commit()
+            w.set_cursor(con, "2026-01-01T00:00:00+00:00")
+        finally:
+            con.close()
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.crm_notes), 1)
+
+    def test_notes_api_live_format(self):
+        import urllib.parse
+        gesehen = []
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen.append((method, url))
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            if query.get("_skip", ["0"])[0] == "0":
+                return 200, {"data": [{"body_text": "Normale Notiz"}], "has_more": True}
+            return 200, {"data": [{"note": "ANWALTSFALL drin"}], "has_more": False}
+
+        with patch("abmahner_waechter._http_json", fake):
+            notizen = w.Clients(self.cfg).crm_lead_notes("lead_9")
+        self.assertEqual(len(notizen), 2)
+        self.assertTrue(gesehen[0][1].endswith("/activity/note/?lead_id=lead_9&_limit=100&_skip=0") or
+                        "lead_id=lead_9" in gesehen[0][1])
+
+
+class A1lRechtsfeldFlach(Base):
+    SID = "status_gesperrt_fixture"
+    FELD = "custom.cf_legal_block_reason"
+
+    def test_put_schreibt_flach(self):
+        gesehen = {}
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen["body"] = body
+            return 200, {"id": "lead_1"}
+
+        with patch("abmahner_waechter._http_json", fake):
+            w.Clients(self.cfg).crm_lead_set_status("lead_1", self.SID, self.FELD, "Wert X")
+        self.assertEqual(gesehen["body"], {"status_id": self.SID, self.FELD: "Wert X"})
+
+    def test_readback_flach_vor_nested(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
+        self.cfg["CRM_LEGAL_FIELD"] = self.FELD
+        self.clients.activities = [
+            act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {"a1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+        self.clients.leads = {'email:"x@firma-a.example"': [
+            {"id": "lead_1", "emails": ["x@firma-a.example"]}]}
+        wert = "Abmahnung 02.11.2026 (abmahner-waechter)"
+        self.clients.crm_store["lead_1"] = {"id": "lead_1", "status_id": self.SID, self.FELD: wert}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        # nur nested geht weiter (Fallback)
+        self.clients.crm_notes.clear()
+        self.clients.crm_store["lead_1"] = {"id": "lead_1", "status_id": self.SID,
+                                             "custom": {"cf_legal_block_reason": wert}}
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("DELETE FROM processed_activities")
+            con.commit()
+            w.set_cursor(con, "2026-01-01T00:00:00+00:00")
+        finally:
+            con.close()
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+
+
+class A1lAirChromeFehlt(Base):
+    TEXT = ("Chrome ist auf dem MacBook Air nicht geöffnet. Bitte öffne Chrome, "
+            "damit Videos von Abmahnern gelöscht werden können.")
+
+    def test_cli_air_chrome_fehlt(self):
+        env = {"STATE_DIR": self.state_dir}
+        with patch("abmahner_waechter.Clients", lambda cfg: self.clients):
+            self.assertEqual(w.main(["air-chrome-fehlt"], env=env), 0)
+        self.assertEqual(self.clients.alerts, [self.TEXT])
+        self.assertEqual(self.clients.handlungen, [True])
+
+
+class A1lRueckfallRetry(Base):
+    def _unklar_n(self):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT COUNT(*) FROM unklar_fragen").fetchone()[0]
+        finally:
+            con.close()
+
+    def test_alertfehler_bleibt_offen_naechster_lauf_sendet(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("r1", "2026-11-02T10:00:00+01:00", "Abmahnung: Unbekannt", "Anbei die Unterlagen")]
+        self.clients.gemini = {"r1": {"faelle": []}}
+        calls = []
+        orig = self.clients.alert
+
+        def flaky(text, handlung=False):
+            if not calls:
+                calls.append(1)
+                raise RuntimeError("ops-alert down")
+            return orig(text, handlung)
+
+        self.clients.alert = flaky
+        with redirect_stderr(io.StringIO()):
+            code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
+        self.assertEqual(self.clients.alerts, [])
+        self.assertEqual(self._unklar_n(), 1)
+        self.clients.activities = []
+        with redirect_stderr(io.StringIO()):
+            code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("könnte eine Abmahnung stehen", self.clients.alerts[0])
+        self.assertEqual(self._unklar_n(), 0)
+
+    def test_unklar_alertfehler_bleibt_offen(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("u1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"u1": gemini_fall(
+            "abmahnung", person("abmahner", name="Quirin Unbekannt"))}
+        orig = self.clients.alert
+        calls = []
+
+        def flaky(text, handlung=False):
+            if not calls:
+                calls.append(1)
+                raise RuntimeError("ops-alert down")
+            return orig(text, handlung)
+
+        self.clients.alert = flaky
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+        self.assertEqual(self._unklar_n(), 1)
+        self.clients.activities = []
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertEqual(self._unklar_n(), 1)
+
+
+class A1lSperrenEnv(Base):
+    def _datei(self):
+        import json as _json
+        path = __import__("os").path.join(self.tmp.name, "nachtrag.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            _json.dump([{"partei": "P", "mails": ["a@b.example"], "domains": [], "beleg": "x"}], fh)
+        return path
+
+    def test_fehlendes_leadcore_nennt_namen_ohne_schreiben(self):
+        import io
+        from contextlib import redirect_stderr
+        path = self._datei()
+        env = {"INSTANTLY_API_KEY": "k", "AGENCY_PY_CMD": "docker exec x python3"}
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            with __import__("unittest.mock", fromlist=["patch"]).patch(
+                    "abmahner_waechter.Clients", lambda cfg: self.clients):
+                code = w.main(["sperren", "--datei", path], env=env)
+        self.assertEqual(code, 1)
+        self.assertIn("LEADCORE_PSQL_CMD", buf.getvalue())
+        self.assertEqual(self.clients.blocked, [])
+
+    def test_crm_gesetzt_braucht_crm_env(self):
+        import io
+        from contextlib import redirect_stderr
+        path = self._datei()
+        env = {"INSTANTLY_API_KEY": "k", "AGENCY_PY_CMD": "c", "LEADCORE_PSQL_CMD": "p",
+               "CRM_BLOCK_STATUS_ID": "s"}
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            with __import__("unittest.mock", fromlist=["patch"]).patch(
+                    "abmahner_waechter.Clients", lambda cfg: self.clients):
+                code = w.main(["sperren", "--datei", path], env=env)
+        self.assertEqual(code, 1)
+        self.assertIn("CRM_API_BASE", buf.getvalue())
+        self.assertEqual(self.clients.blocked, [])
+
+
+class A1lDeckel(Base):
+    def test_zehn_gesamt_in_reihenfolge(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        firma = "Deckel Test AG"
+        self.clients.activities = [
+            act("d1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"d1": gemini_fall(
+            "abmahnung", person("abmahner", firma=firma))}
+        # CRM: 4
+        self.clients.leads = {firma: [
+            {"url": f"https://crm-{i}.example"} for i in range(4)]}
+        # Feeder: 4
+        import sqlite3 as _s
+        feeder = __import__("os").path.join(self.tmp.name, "feeder.sqlite")
+        con = _s.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for i in range(4):
+            con.execute("INSERT INTO candidates VALUES(?,?,?)", (
+                f"feed-{i}.example",
+                __import__("json").dumps({"company_name": f"{firma} {i}"}),
+                __import__("json").dumps({"email_final": f"info@feed-{i}.example"})))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+        # Instantly: 4
+        self.clients.instantly_leads = {firma: [
+            {"website": f"https://inst-{i}.example"} for i in range(4)]}
+        # Gemini: 4
+        self.clients.grounding = {firma: [f"gem-{i}.example" for i in range(4)]}
+        pages = {}
+        for dom in ([f"crm-{i}.example" for i in range(4)] +
+                    [f"feed-{i}.example" for i in range(4)] +
+                    [f"inst-{i}.example" for i in range(4)] +
+                    [f"gem-{i}.example" for i in range(4)]):
+            pages[f"https://{dom}/impressum"] = "<html><body><p>Ganz Andere Firma AG</p></body></html>"
+        self.clients.pages = pages
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "unklar")
+        kandidaten = finding["candidates"]
+        self.assertLessEqual(len(kandidaten), 10)
+        self.assertEqual(len(kandidaten), 10)
+        quellen = [c["quelle"] for c in kandidaten]
+        self.assertEqual(quellen, ["CRM-Lead"] * 4 + ["Feeder-DB"] * 4 + ["Instantly"] * 2)
+
+
+class A1lRechtsberufe(Base):
+    def test_zusammengesetzte_labels_ausgeschlossen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("x1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"x1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Media GmbH", mails=[
+                "info@anwaltskanzlei-x.de", "info@ra-recht.de",
+                "info@kanzlei-meier.de", "info@x-rechtsanwaelte.de",
+                "info@albrecht-media.de", "info@zielgerichtet-marketing.de"]))}
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(sorted(finding["mails"]),
+                         ["info@albrecht-media.de", "info@zielgerichtet-marketing.de"])
+        self.assertEqual(sorted(finding["domains"]),
+                         ["albrecht-media.de", "zielgerichtet-marketing.de"])
+
+
+class A1lOhneId(Base):
+    def test_id_mit_stichwort_zaehlt_nicht(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("abmahn-99", "2026-11-02T10:00:00+01:00",
+                "Pilotprojekt", "Anbei die Unterlagen")]
+        self.clients.gemini = {"abmahn-99": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH",
+                                mails=["x@firma-a.example"]))}
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "unklar")
+        self.assertNotIn("abmahn-99", w.activity_text(
+            {"id": "abmahn-99", "subject": "S", "body_text": "B"}))
+
+
+class A1lMeldungen(Base):
+    INSTANTLY_TEXT = ("Ein gesperrter Abmahner fehlte auf der Instantly-Sperrliste "
+                      "und wurde wieder eingetragen.")
+    MANUELL_PREFIX = ("Ein Pitchlane-Video eines Abmahners ließ sich nicht automatisch löschen. "
+                      "Bitte lösche es von Hand: ")
+
+    def test_instantly_luecke_nur_journal(self):
+        self.clients.blocked = ["x@firma-a.example"]
+        self.clients.legal_values = {"emails": ["x@firma-a.example"],
+                                     "domains": ["fehlend.example"]}
+        self.assertEqual(w.verify(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [self.INSTANTLY_TEXT])
+        self.assertEqual(self.clients.handlungen, [False])
+
+    def test_failed_ohne_ids(self):
+        con = w.open_state(self.state_dir)
+        try:
+            cur = con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,attempts,created_at,video_url)
+                VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                ("vid-fehler-9", "camp1", "sh1", "Firma F GmbH", "domain", "f.example",
+                 "claimed", 4, "2026-11-06T10:00:00+00:00", "https://app.pitchlane.com/v/vid-fehler-9"))
+            vid = cur.lastrowid
+            con.commit()
+        finally:
+            con.close()
+        self.assertEqual(
+            w.queue_report(self.cfg, self.clients, [{"id": vid, "status": 500, "body": "boom"}]), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        text = self.clients.alerts[0]
+        self.assertTrue(text.startswith(self.MANUELL_PREFIX))
+        satz = text.split(":")[0]
+        self.assertNotIn("vid-fehler-9", satz)
+        self.assertNotIn("Firma F", satz)
+        self.assertNotIn("5", satz)
+        self.assertIn("https://app.pitchlane.com/v/vid-fehler-9", text)
+        self.assertEqual(self.clients.handlungen, [True])
+
+    def test_verify_ohne_head_404_ids(self):
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,created_at,video_url) VALUES(?,?,?,?,?,?,?,?,?)""",
+                ("vid-da-9", "camp1", "sh9", "P", "domain", "da9.example", "done",
+                 __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(),
+                 "https://app.pitchlane.com/v/vid-da-9"))
+            con.commit()
+        finally:
+            con.close()
+        self.clients.campaigns = [{"id": "camp1"}]
+        self.clients.pl_videos = {("camp1", "da9.example"): {
+            "count": 1, "videos": [pl_video("vid-da-9", "sh9", website="https://da9.example")]}}
+        self.assertEqual(w.verify(self.cfg, self.clients), 1)
+        text = self.clients.alerts[0]
+        self.assertTrue(text.startswith(self.MANUELL_PREFIX))
+        self.assertNotIn("HEAD", text)
+        self.assertNotIn("404", text)
+        self.assertNotIn("vid-da-9", text.split(":")[0])
+        self.assertEqual(self.clients.handlungen, [True])
+
+
+class A1lQuittieren(Base):
+    def test_partei_beendet_wiederholung(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("u1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        self.clients.gemini = {"u1": gemini_fall(
+            "abmahnung", person("abmahner", name="Quirin Unbekannt"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        env = {"STATE_DIR": self.state_dir}
+        with __import__("unittest.mock", fromlist=["patch"]).patch(
+                "abmahner_waechter.Clients", lambda cfg: self.clients):
+            self.assertEqual(w.main(["quittieren", "--partei", "Quirin Unbekannt"], env=env), 0)
+        con = __import__("sqlite3").connect(__import__("os").path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = con.execute("SELECT COUNT(*) FROM unklar_fragen").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(n, 0)
+        self.clients.activities = []
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+
+    def test_video_failed_wird_done_und_verify_prueft(self):
+        import datetime as _dt
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("""INSERT INTO pitchlane_queue
+                (video,campaign,short_id,party,reason,value,status,attempts,created_at,video_url)
+                VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                ("vid-q1", "camp1", "shQ1", "P", "domain", "q.example", "failed", 5,
+                 _dt.datetime.now(_dt.timezone.utc).isoformat(), "https://pitchlane.example/v/q1"))
+            con.commit()
+        finally:
+            con.close()
+        env = {"STATE_DIR": self.state_dir}
+        with __import__("unittest.mock", fromlist=["patch"]).patch(
+                "abmahner_waechter.Clients", lambda cfg: self.clients):
+            self.assertEqual(w.main(["quittieren", "--video", "vid-q1"], env=env), 0)
+        con = __import__("sqlite3").connect(__import__("os").path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT status, verified_at FROM pitchlane_queue WHERE video='vid-q1'").fetchone()
+        finally:
+            con.close()
+        self.assertEqual(row[0], "done")
+        self.assertIsNone(row[1])
+        self.clients.campaigns = [{"id": "camp1"}]
+        self.clients.pl_videos = {("camp1", "q.example"): {"count": 0, "videos": []}}
+        self.clients.head = {"https://pitchlane.example/v/q1": 404}
+        self.assertEqual(w.verify(self.cfg, self.clients), 0)
+        con = __import__("sqlite3").connect(__import__("os").path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT verified_at FROM pitchlane_queue WHERE video='vid-q1'").fetchone()
+        finally:
+            con.close()
+        self.assertIsNotNone(row[0])
+
+
+class A1lLeadUrl(Base):
+    def test_run_ohne_url_nennt_namen(self):
+        import io
+        from contextlib import redirect_stderr
+        env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
+        env["CRM_BLOCK_STATUS_ID"] = "s"
+        env["AGENCY_PY_CMD"] = "c"
+        env["LEADCORE_PSQL_CMD"] = "p"
+        env["STATE_DIR"] = self.state_dir
+        env.pop("KANZLEI_LEAD_URL", None)
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            with __import__("unittest.mock", fromlist=["patch"]).patch(
+                    "abmahner_waechter.Clients", lambda cfg: self.clients):
+                code = w.main(["run"], env=env)
+        self.assertEqual(code, 1)
+        self.assertIn("KANZLEI_LEAD_URL", buf.getvalue())
 
 
 if __name__ == "__main__":

@@ -3,13 +3,15 @@
 
 Nur Standardbibliothek. Schlüsselwerte werden nie ausgegeben, geloggt oder
 protokolliert. Aufruf: run [--dry-run] [--since ISO] | queue-export |
-queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run].
+queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run] |
+air-login-fehlt.
 Nahtstellen für Tests: run(), queue_export(), queue_report(), verify(),
 tick(), totmann(), sperren() mit injizierten Clients; SQLite-Dateien echt.
 """
 import base64
 import contextlib
 import csv
+import hashlib
 import json
 import os
 import re
@@ -23,9 +25,10 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-REQUIRED_RUN = ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID", "GEMINI_API_KEY",
+REQUIRED_RUN = ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID", "KANZLEI_LEAD_URL", "GEMINI_API_KEY",
                 "INSTANTLY_API_KEY", "PITCHLANE_API_KEY", "MUX_TOKEN_ID",
-                "MUX_TOKEN_SECRET", "AC_VIDEO_DB", "AC_VIDEO_GIF_DIR"]
+                "MUX_TOKEN_SECRET", "AC_VIDEO_DB", "AC_VIDEO_GIF_DIR",
+                "CRM_BLOCK_STATUS_ID", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD"]
 DEFAULTS = {"GEMINI_MODEL": "gemini-3.8-flash",
             "AC_VIDEO_PUBLIC_BASE": "https://videos.agentur-consulting.de",
             "STATE_DIR": "/var/lib/abmahner-waechter",
@@ -38,7 +41,13 @@ EXCLUDED_DOMAINS = {"cyfire.de", "palebridge.com", "clpr.eu", "anwalt-kg.de",
                     "meinanwalt.nrw", "inkasso.media", "debtist.de", "mediafinanz.de",
                     "copecart.com", "qonto.com", "instagram.com", "google.com",
                     "kp-recht.de"}
-EXCLUDED_RE = re.compile(r"anwalt|recht|kanzlei|inkasso|justiz|gericht|debtist|mediafinanz")
+EXCLUDED_RE = re.compile(r"(^|[.-])(ra|rae|rechtsanw\w*|anwalt\w*|anwaelte|anwaltskanzlei\w*|kanzlei\w*|inkasso\w*|justiz|gericht\w*|notar\w*)([.-]|$)")
+RECHTSPORTALE = frozenset({"jurawelt.com", "anwalt.de", "juraforum.de", "frag-einen-anwalt.de",
+                           "kanzleien.de", "rechtsanwalt.com", "haufe.de", "lto.de"})
+BEHOERDEN_ENDUNGEN = frozenset({"gv.at", "gov", "bund.de", "admin.ch", "europa.eu",
+                               "bundesnetzagentur.de", "bsi.bund.de"})
+BEHOERDEN_LABELS = frozenset({"gov", "justiz"})
+ERKENNUNG_SCHRITTE = {"crm", "gemini", "instantly_search"}
 FREEMAIL = {"gmail.com", "googlemail.com", "gmx.de", "gmx.net", "gmx.at", "gmx.ch",
             "web.de", "t-online.de", "hotmail.de", "hotmail.com", "outlook.de",
             "outlook.com", "live.de", "live.com", "yahoo.de", "yahoo.com",
@@ -65,6 +74,29 @@ TOTMANN_TEXT = ("Der Abmahner-Wächter auf dem Server läuft seit über zwei Stu
                 "Bitte schreib im Master-Chat: „Abmahner-Wächter prüfen“.")
 AIR_TEXT = ("Auf dem Air konnten seit über sechs Stunden keine Pitchlane-Videos von Abmahnern gelöscht werden. "
             "Bitte öffne auf dem MacBook Air Chrome und melde dich bei Pitchlane an: https://app.pitchlane.com")
+VERIFY_TOTMANN_TEXT = ("Der Abmahner-Wächter konnte seit über 26 Stunden nicht mehr prüfen, "
+                       "ob Sperren und Löschungen noch bestehen. "
+                       "Bitte schreib im Master-Chat: „Abmahner-Wächter prüfen“.")
+INSTANTLY_FEHLT_TEXT = ("Ein gesperrter Abmahner fehlte auf der Instantly-Sperrliste "
+                        "und wurde wieder eingetragen.")
+AIR_LOGIN_FEHLT_TEXT = ("Pitchlane ist auf dem MacBook Air abgemeldet. Bitte öffne dort Chrome "
+                        "und melde dich an: https://app.pitchlane.com")
+AIR_CHROME_FEHLT_TEXT = ("Chrome ist auf dem MacBook Air nicht geöffnet. Bitte öffne Chrome, "
+                         "damit Videos von Abmahnern gelöscht werden können.")
+PITCHLANE_MANUELL_PREFIX = ("Ein Pitchlane-Video eines Abmahners ließ sich nicht automatisch löschen. "
+                              "Bitte lösche es von Hand: ")
+
+
+def air_login_fehlt(cfg, clients):
+    del cfg
+    clients.alert(AIR_LOGIN_FEHLT_TEXT, handlung=True)
+    return 0
+
+
+def air_chrome_fehlt(cfg, clients):
+    del cfg
+    clients.alert(AIR_CHROME_FEHLT_TEXT, handlung=True)
+    return 0
 HTTP_FETCH_BUDGET = 25  # Gesamtfrist je Impressum-Abruf (http_get/http_head) in Sekunden
 HTTP_FETCH_MAX_BYTES = 800000  # höchstens 800 KB je Impressum-Abruf, Rest wird abgeschnitten
 HTTP_JSON_MAX_BYTES = 20000000  # höchstens 20 MB je _http_json-Versuch
@@ -122,6 +154,20 @@ def open_state(state_dir):
     con.execute("CREATE TABLE IF NOT EXISTS alerted_cases(case_key TEXT PRIMARY KEY, alerted_at TEXT NOT NULL)")
     con.execute("CREATE TABLE IF NOT EXISTS alert_throttle(kind TEXT PRIMARY KEY, last_at INTEGER NOT NULL)")
     con.execute("CREATE TABLE IF NOT EXISTS activity_failures(activity_id TEXT PRIMARY KEY, count INTEGER NOT NULL, last_step TEXT, last_at TEXT)")
+    con.execute("""CREATE TABLE IF NOT EXISTS pending_blocks(
+        partei TEXT NOT NULL, mails_json TEXT NOT NULL, domains_json TEXT NOT NULL,
+        beleg TEXT NOT NULL, activity_id TEXT NOT NULL, first_at TEXT NOT NULL,
+        last_error TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(partei, activity_id))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS pending_video_search(
+        partei TEXT NOT NULL, mails_json TEXT NOT NULL, domains_json TEXT NOT NULL,
+        beleg TEXT NOT NULL, activity_id TEXT NOT NULL, first_at TEXT NOT NULL,
+        last_error TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(partei, activity_id))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS unklar_fragen(
+        party_key TEXT PRIMARY KEY, text TEXT NOT NULL,
+        first_at TEXT NOT NULL, last_at TEXT NOT NULL)""")
+    con.execute("CREATE TABLE IF NOT EXISTS processed_activities(activity_id TEXT PRIMARY KEY, processed_at TEXT NOT NULL)")
     con.commit()
     return con
 
@@ -230,6 +276,16 @@ def _http_step(step, method, url, headers=None, body=None, timeout=30):
         raise StepError(step, f"Anfrage scheiterte: {err}") from err
 
 
+def _crm_req(cfg, path):
+    base = cfg["CRM_API_BASE"].rstrip("/")
+    token = base64.b64encode((cfg["CRM_API_KEY"] + ":").encode()).decode()
+    return f"{base}{path}", {"Authorization": f"Basic {token}"}
+
+
+def _bl_wert(eintrag):
+    return eintrag.get("bl_value") or eintrag.get("value") if isinstance(eintrag, dict) else eintrag
+
+
 class Clients:
     """Echte äußere Grenzen; in Tests durch Fakes ersetzt."""
 
@@ -237,43 +293,72 @@ class Clients:
         self.cfg = cfg
 
     def crm_activities(self, skip, limit=100, since=None):
-        base = self.cfg["CRM_API_BASE"].rstrip("/")
-        url = f"{base}/activity/?lead_id={urllib.parse.quote(self.cfg['KANZLEI_LEAD_ID'])}"
+        path = f"/activity/?lead_id={urllib.parse.quote(self.cfg['KANZLEI_LEAD_ID'])}"
         if since is not None:
-            url += f"&date_created__gt={urllib.parse.quote(since)}"
-        url += f"&_limit={limit}&_skip={skip}"
-        token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
-        status, data = _http_step("crm", "GET", url, {"Authorization": f"Basic {token}"})
+            path += f"&date_created__gt={urllib.parse.quote(since)}"
+        path += f"&_limit={limit}&_skip={skip}"
+        url, headers = _crm_req(self.cfg, path)
+        status, data = _http_step("crm", "GET", url, headers)
         if status != 200 or not isinstance(data, dict):
             raise StepError("crm", f"CRM-Aktivitäten: HTTP {status}")
         return data.get("data") or [], bool(data.get("has_more"))
 
     def crm_lead_search(self, query):
-        base = self.cfg["CRM_API_BASE"].rstrip("/")
-        url = f"{base}/lead/?query={urllib.parse.quote(query)}"
-        token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
-        status, data = _http_step("crm", "GET", url, {"Authorization": f"Basic {token}"})
+        url, headers = _crm_req(self.cfg, f"/lead/?query={urllib.parse.quote(query)}")
+        status, data = _http_step("crm", "GET", url, headers)
         if status != 200 or not isinstance(data, dict):
             raise StepError("crm", f"CRM-Leadsuche: HTTP {status}")
         return data.get("data", [])
 
-    def crm_lead_set_status(self, lead_id, status_id):
-        base = self.cfg["CRM_API_BASE"].rstrip("/")
-        url = f"{base}/lead/{urllib.parse.quote(str(lead_id))}/"
-        token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
-        status, _ = _http_step("crm", "PUT", url, {"Authorization": f"Basic {token}"},
-                               {"status_id": status_id})
+    def crm_lead_set_status(self, lead_id, status_id, legal_field=None, legal_value=None):
+        url, headers = _crm_req(self.cfg, f"/lead/{urllib.parse.quote(str(lead_id))}/")
+        body = {"status_id": status_id}
+        if legal_field and legal_value is not None:
+            body[str(legal_field)] = legal_value
+        status, _ = _http_step("crm_sperre", "PUT", url, headers, body)
         if status != 200:
-            raise StepError("crm", f"CRM-Statussperre: HTTP {status}")
+            raise StepError("crm_sperre", f"CRM-Statussperre: HTTP {status}")
+
+    def crm_lead_get(self, lead_id):
+        url, headers = _crm_req(self.cfg, f"/lead/{urllib.parse.quote(str(lead_id))}/")
+        status, data = _http_step("crm_sperre", "GET", url, headers)
+        if status != 200 or not isinstance(data, dict):
+            raise StepError("crm_sperre", f"CRM-Read-back: HTTP {status}")
+        return data
+
+    def crm_lead_add_note(self, lead_id, text):
+        url, headers = _crm_req(self.cfg, "/activity/note/")
+        status, _ = _http_step("crm_sperre", "POST", url, headers,
+                               {"lead_id": lead_id, "body_text": text})
+        if status not in (200, 201):
+            raise StepError("crm_sperre", f"CRM-Notiz: HTTP {status}")
+
+    def crm_lead_notes(self, lead_id):
+        out, skip = [], 0
+        while True:
+            url, headers = _crm_req(self.cfg, f"/activity/note/?lead_id={urllib.parse.quote(str(lead_id))}"
+                                    f"&_limit=100&_skip={skip}")
+            status, data = _http_step("crm_sperre", "GET", url, headers)
+            if status != 200 or not isinstance(data, dict):
+                raise StepError("crm_sperre", f"CRM-Notizen: HTTP {status}")
+            seite = data.get("data") or []
+            out.extend(seite)
+            if not data.get("has_more") or not seite:
+                break
+            skip += len(seite)
+        return out
 
     def gemini_classify(self, text):
         person = {"type": "OBJECT", "properties": {
             "name": {"type": "STRING"}, "firma": {"type": "STRING"},
             "mails": {"type": "ARRAY", "items": {"type": "STRING"}},
             "domains": {"type": "ARRAY", "items": {"type": "STRING"}},
-            "rolle": {"type": "STRING"}}}
+            "rolle": {"type": "STRING", "enum": ["abmahner", "anwalt", "inkasso", "gericht",
+                                                 "dienstleister", "kunde", "wir"]}}}
         fall = {"type": "OBJECT", "properties": {
-            "art": {"type": "STRING"},
+            "art": {"type": "STRING", "enum": ["abmahnung", "unterlassung_werbung",
+                                               "schadensersatz_spam", "dsgvo_auskunft",
+                                               "rueckforderung", "forderung_von_uns", "sonstiges"]},
             "personen": {"type": "ARRAY", "items": person}}}
         schema = {"type": "OBJECT", "properties": {"faelle": {"type": "ARRAY", "items": fall}}}
         head, sep, tail = text.partition("\n")
@@ -342,10 +427,72 @@ class Clients:
                                   {"Authorization": f"Bearer {self.cfg['INSTANTLY_API_KEY']}"},
                                   {"bl_value": value})
         if status in (200, 201, 204, 409):
-            return
-        if status == 400 and "exist" in json.dumps(data).lower():
-            return
-        raise StepError("instantly", f"Instantly-Sperre: HTTP {status}")
+            pass
+        elif status == 400 and "exist" in json.dumps(data).lower():
+            pass
+        else:
+            raise StepError("instantly", f"Instantly-Sperre: HTTP {status}")
+        if not self.instantly_has(value):
+            raise StepError("instantly", "Instantly-Read-back: Wert fehlt")
+
+    def _instantly_entries(self, search=None):
+        """Alle Blocklist-Einträge (paginiert); search schränkt serverseitig ein."""
+        out = []
+        starting_after = None
+        for _ in range(5000):
+            url = "https://api.instantly.ai/api/v2/block-lists-entries?limit=100"
+            if search:
+                url += "&search=" + urllib.parse.quote(search)
+            if starting_after:
+                url += "&starting_after=" + urllib.parse.quote(starting_after)
+            status, data = _http_step("instantly", "GET", url,
+                                      {"Authorization": f"Bearer {self.cfg['INSTANTLY_API_KEY']}"})
+            if status != 200:
+                raise StepError("instantly", f"Instantly-Blocklist: HTTP {status}")
+            if isinstance(data, list):
+                eintraege, naechster = data, None
+            else:
+                eintraege = (data or {}).get("items") or (data or {}).get("data") or \
+                    (data or {}).get("entries") or []
+                naechster = (data or {}).get("next_starting_after")
+            if not eintraege:
+                break
+            out.extend(eintraege)
+            if not naechster:
+                break
+            starting_after = naechster
+        else:
+            raise StepError("instantly", "Instantly-Blocklist: zu viele Seiten")
+        return out
+
+    def instantly_has(self, value):
+        ziel = str(value).strip().lower()
+        for eintrag in self._instantly_entries(search=str(value)):
+            if str(_bl_wert(eintrag) or "").strip().lower() == ziel:
+                return True
+        return False
+
+    def instantly_blocklist(self):
+        werte = []
+        for eintrag in self._instantly_entries():
+            kandidat = _bl_wert(eintrag)
+            if kandidat:
+                werte.append(str(kandidat))
+        return werte
+
+    def instantly_search_leads(self, query):
+        status, data = _http_step("instantly_search", "POST",
+                                  "https://api.instantly.ai/api/v2/leads/list",
+                                  {"Authorization": f"Bearer {self.cfg['INSTANTLY_API_KEY']}"},
+                                  {"search": query, "limit": 50})
+        if status != 200:
+            raise StepError("instantly_search", f"Instantly-Suche: HTTP {status}")
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            treffer = data.get("data") or data.get("leads") or []
+            return treffer if isinstance(treffer, list) else []
+        return []
 
     def pitchlane_campaigns(self):
         status, data = _http_step("pitchlane_search", "GET", "https://api.pitchlane.com/api/public/v1/campaigns",
@@ -391,6 +538,9 @@ class Clients:
         except OSError:
             raise StepError("agency_db", "Agentur-DB-Sperre scheiterte")
         if proc.returncode != 0:
+            erste = (proc.stderr or b"").decode("utf-8", "replace").splitlines()
+            if erste:
+                print(f"abmahner-waechter: {erste[0][:200]}", file=sys.stderr)
             raise StepError("agency_db", "Agentur-DB-Sperre scheiterte")
         try:
             data = json.loads((proc.stdout or b"").decode("utf-8", "replace"))
@@ -405,6 +555,61 @@ class Clients:
 
     psql_suppress = agency_suppress
 
+    def leadcore_suppress(self, kind, value):
+        """DFY-Sperre in LeadCore; Klartext-Mail nie übergeben, nur sha256."""
+        cmd = self.cfg.get("LEADCORE_PSQL_CMD")
+        if not cmd:
+            raise StepError("leadcore", "LEADCORE_PSQL_CMD fehlt")
+        if kind == "email":
+            var = ("h", hashlib.sha256(str(value).strip().lower().encode()).hexdigest())
+            insert = ("INSERT INTO leadcore.suppression(id, client_id, email_hash, reason, created_by)"
+                      " VALUES (gen_random_uuid(), NULL, :'h', 'legal_abmahnung', 'abmahner-waechter')"
+                      " ON CONFLICT (email_hash) WHERE client_id IS NULL DO NOTHING")
+            check = "SELECT 1 FROM leadcore.suppression WHERE client_id IS NULL AND email_hash=:'h'"
+        elif kind == "domain":
+            var = ("d", str(value).strip().lower())
+            insert = ("INSERT INTO leadcore.suppression_domains(id, client_id, domain, reason, source, created_by)"
+                      " VALUES (gen_random_uuid(), NULL, :'d', 'legal_abmahnung', 'manual', 'abmahner-waechter')"
+                      " ON CONFLICT (domain) WHERE client_id IS NULL DO NOTHING")
+            check = "SELECT 1 FROM leadcore.suppression_domains WHERE client_id IS NULL AND domain=:'d'"
+        else:
+            raise StepError("leadcore", "Unbekannte Sperrart")
+        argv = shlex.split(cmd) + ["-v", f"{var[0]}={var[1]}"]
+        try:
+            proc = subprocess.run(argv, input=(insert + ";\n" + check + ";\n").encode(),
+                                  capture_output=True)
+        except OSError:
+            raise StepError("leadcore", "LeadCore-Sperre scheiterte")
+        if proc.returncode != 0:
+            raise StepError("leadcore", "LeadCore-Sperre scheiterte")
+        zeilen = (proc.stdout or b"").decode("utf-8", "replace").splitlines()
+        if not any(z.strip() == "1" for z in zeilen):
+            raise StepError("leadcore", "LeadCore-Read-back: Zeile fehlt")
+
+    def agency_legal_values(self):
+        cmd = self.cfg.get("AGENCY_PY_CMD")
+        if not cmd:
+            raise StepError("agency_db", "AGENCY_PY_CMD fehlt")
+        payload = json.dumps({"kind": "list_legal"})
+        argv = shlex.split(cmd) + ["-", payload]
+        src_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "suppress_pg.py")
+        with open(src_path, "rb") as handle:
+            script = handle.read()
+        try:
+            proc = subprocess.run(argv, input=script, capture_output=True)
+        except OSError:
+            raise StepError("agency_db", "Agentur-DB-Lesen scheiterte")
+        if proc.returncode != 0:
+            raise StepError("agency_db", "Agentur-DB-Lesen scheiterte")
+        try:
+            data = json.loads((proc.stdout or b"").decode("utf-8", "replace"))
+            mails = data.get("emails")
+            domains = data.get("domains")
+            assert isinstance(mails, list) and isinstance(domains, list)
+        except (ValueError, AttributeError, AssertionError):
+            raise StepError("agency_db", "Agentur-DB-Antwort ungültig")
+        return {"emails": [str(v) for v in mails], "domains": [str(v) for v in domains]}
+
 
 def activity_text(activity):
     """Betreff, Text, Notiz, Anhang-Dateinamen. shortcut: PDF-Anhänge werden nicht
@@ -415,7 +620,6 @@ def activity_text(activity):
     for att in activity.get("attachments") or []:
         if isinstance(att, dict) and att.get("filename"):
             parts.append(str(att["filename"]))
-    parts.append(str(activity.get("id") or ""))
     return "\n".join(p for p in parts if p)
 
 
@@ -430,6 +634,8 @@ def _norm_domain(value):
     else:
         domain = domain.split("/")[0].split("?")[0].split(":")[0]
     domain = domain.strip().lower().rstrip(".")
+    if domain.startswith("www."):
+        domain = domain[4:]
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}", domain):
         return ""
     return domain
@@ -445,7 +651,10 @@ def _excluded_domain(domain):
         return True
     if EXCLUDED_RE.search(domain):
         return True
-    return any(domain == d or domain.endswith("." + d) for d in EXCLUDED_DOMAINS)
+    if BEHOERDEN_LABELS & set(domain.split(".")):
+        return True
+    return any(domain == d or domain.endswith("." + d)
+               for d in EXCLUDED_DOMAINS | RECHTSPORTALE | BEHOERDEN_ENDUNGEN)
 
 
 def _domain_usable(domain):
@@ -556,47 +765,86 @@ def _crm_candidates(clients, name, firma):
                 if _domain_usable(domain):
                     found.append((domain, "CRM-Lead"))
             for mail in _clean_mails(lead.get("emails") or lead.get("contact_emails") or []):
-                domain = mail.rsplit("@", 1)[1]
+                domain = _norm_domain(mail.rsplit("@", 1)[1])
                 if _domain_usable(domain):
                     found.append((domain, "CRM-Lead"))
     return found
 
 
+def _nadel_trifft(nadel, text):
+    if len(nadel) < 5 or " " not in nadel:
+        return re.search(r"(?<![a-zäöüß0-9])" + re.escape(nadel) + r"(?![a-zäöüß0-9])", text) is not None
+    return nadel in text
+
+
 def _feeder_candidates(cfg, name, firma):
-    needles = [n.lower() for n in (name, _firma_core(firma)) if n and len(n) >= 3]
-    if not needles:
+    dbs = cfg.get("FEEDER_STATE_DBS") or []
+    if not dbs:
         return []
-    found = []
-    for path in cfg.get("FEEDER_STATE_DBS") or []:
+    nadeln = []
+    for kandidat in [(name or "").strip().lower(), _firma_core(firma)]:
+        if kandidat and kandidat not in nadeln:
+            nadeln.append(kandidat)
+    for wort in _words(f"{name} {_firma_core(firma)}"):
+        if len(wort) >= 2 and wort not in nadeln:
+            nadeln.append(wort)
+    if not nadeln:
+        return []
+    found, gesehen = [], set()
+    for path in dbs:
         try:
             con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         except sqlite3.Error as err:
             raise RuntimeError(f"Feeder-DB {path} nicht lesbar: {err}")
         try:
-            try:
-                rows = con.execute("SELECT domain, company_json, lead_json FROM candidates").fetchall()
-            except sqlite3.Error as err:
-                raise RuntimeError(f"Feeder-DB {path}: {err}")
+            for nadel in nadeln:
+                muster = "%" + nadel.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+                try:
+                    rows = con.execute("SELECT domain, company_json, lead_json FROM candidates"
+                                       " WHERE company_json LIKE ? ESCAPE '\\' OR lead_json LIKE ? ESCAPE '\\'"
+                                       " LIMIT 200", (muster, muster)).fetchall()
+                except sqlite3.Error as err:
+                    raise RuntimeError(f"Feeder-DB {path}: {err}")
+                for domain, company_json, lead_json in rows:
+                    blobs = f"{company_json or ''}\n{lead_json or ''}".lower()
+                    if not _nadel_trifft(nadel, blobs):
+                        continue
+                    fields = ""
+                    for blob in (company_json, lead_json):
+                        try:
+                            data = json.loads(blob or "{}")
+                        except ValueError:
+                            continue  # kaputte Feeder-Zeile: nur diese Kandidatenprüfung entfällt
+                        if isinstance(data, dict):
+                            fields += " ".join(str(data.get(k) or "") for k in
+                                               ("imprint_geschaeftsfuehrer", "company_name", "email_final")).lower() + " "
+                    if fields.strip() and not _nadel_trifft(nadel, fields):
+                        continue
+                    norm = _norm_domain(domain or "")
+                    if _domain_usable(norm) and norm not in gesehen:
+                        gesehen.add(norm)
+                        found.append((norm, "Feeder-DB"))
+                        if len(found) >= 10:
+                            return found
         finally:
             con.close()
-        for domain, company_json, lead_json in rows:
-            blobs = f"{company_json or ''}\n{lead_json or ''}".lower()
-            if not any(n in blobs for n in needles):
+    return found
+
+
+def _instantly_candidates(clients, name, firma):
+    found = []
+    for query in dict.fromkeys(q for q in (firma, name) if q):
+        for lead in clients.instantly_search_leads(query) or []:
+            if not isinstance(lead, dict):
                 continue
-            fields = ""
-            for blob in (company_json, lead_json):
-                try:
-                    data = json.loads(blob or "{}")
-                except ValueError:
-                    continue  # kaputte Feeder-Zeile: nur diese Kandidatenprüfung entfällt
-                if isinstance(data, dict):
-                    fields += " ".join(str(data.get(k) or "") for k in
-                                       ("imprint_geschaeftsfuehrer", "company_name", "email_final")).lower() + " "
-            if fields.strip() and not any(n in fields for n in needles):
-                continue
-            norm = _norm_domain(domain or "")
-            if _domain_usable(norm):
-                found.append((norm, "Feeder-DB"))
+            mail = str(lead.get("email") or "").strip().lower()
+            if MAIL_RE.match(mail):
+                domain = _norm_domain(mail.rsplit("@", 1)[1])
+                if _domain_usable(domain):
+                    found.append((domain, "Instantly"))
+            host = _norm_domain(lead.get("website") or "")
+            if _domain_usable(host):
+                found.append((host, "Instantly"))
     return found
 
 
@@ -604,7 +852,11 @@ def prove_person(cfg, clients, person):
     """Belegte Mails/Domains einer Gemini-Person plus Kandidaten-Nachweis."""
     name, firma = person.get("name") or "", person.get("firma") or ""
     mails = _clean_mails(person.get("mails"))
-    domains = {m.rsplit("@", 1)[1] for m in mails if _domain_usable(m.rsplit("@", 1)[1])}
+    domains = set()
+    for mail in mails:
+        dom = _norm_domain(mail.rsplit("@", 1)[1])
+        if _domain_usable(dom):
+            domains.add(dom)
     if any(m.rsplit("@", 1)[1] in FREEMAIL for m in mails):
         return {"name": name, "firma": firma, "mails": mails,
                 "domains": sorted(domains), "candidates": []}
@@ -614,14 +866,30 @@ def prove_person(cfg, clients, person):
         if _domain_usable(norm) and norm not in domains and not _is_platform_host(norm):
             candidates.append((norm, "Abmahntext"))
     if not domains:
-        candidates += [(d, q) for d, q in _crm_candidates(clients, name, firma) if not _is_platform_host(d)]
-        candidates += [(d, q) for d, q in _feeder_candidates(cfg, name, firma) if not _is_platform_host(d)]
-        query = firma or name
-        if query:
-            for raw in clients.gemini_ground_domains(query) or []:
-                norm = _norm_domain(raw)
-                if _domain_usable(norm) and not _is_platform_host(norm):
-                    candidates.append((norm, "Websuche"))
+        gesammelt, gesehen_cap = [], {d for d, _ in candidates}
+        def nimm(paare):
+            for dom, src in paare:
+                if len(gesammelt) >= 10:
+                    break
+                if dom in gesehen_cap or dom in domains:
+                    continue
+                gesehen_cap.add(dom)
+                gesammelt.append((dom, src))
+        nimm([(d, q) for d, q in _crm_candidates(clients, name, firma) if not _is_platform_host(d)])
+        if len(gesammelt) < 10:
+            nimm([(d, q) for d, q in _feeder_candidates(cfg, name, firma) if not _is_platform_host(d)])
+        if len(gesammelt) < 10:
+            nimm([(d, q) for d, q in _instantly_candidates(clients, name, firma) if not _is_platform_host(d)])
+        if len(gesammelt) < 10:
+            query = firma or name
+            if query:
+                paare = []
+                for raw in clients.gemini_ground_domains(query) or []:
+                    norm = _norm_domain(raw)
+                    if _domain_usable(norm) and not _is_platform_host(norm):
+                        paare.append((norm, "Websuche"))
+                nimm(paare)
+        candidates += gesammelt
     seen, checked = set(), []
     for domain, quelle in candidates:
         if domain in seen or domain in domains or _is_platform_host(domain):
@@ -635,13 +903,21 @@ def prove_person(cfg, clients, person):
             "domains": sorted(domains), "candidates": checked}
 
 
+def _falte(text):
+    return (text or "").lower().replace("ä", "a").replace("ö", "o").replace("ü", "u").replace("ß", "ss")
+
+
+def _norm_enum(wert):
+    return re.sub(r"[^a-z0-9]+", "_", _falte(wert) if isinstance(wert, str) else "").strip("_")
+
+
 def _relevant_persons(result):
     persons = []
     for fall in result.get("faelle") or []:
-        if not isinstance(fall, dict) or fall.get("art") not in RELEVANT_ARTEN:
+        if not isinstance(fall, dict) or _norm_enum(fall.get("art")) not in RELEVANT_ARTEN:
             continue
         for person in fall.get("personen") or []:
-            if isinstance(person, dict) and person.get("rolle") == "abmahner":
+            if isinstance(person, dict) and _norm_enum(person.get("rolle")) == "abmahner":
                 persons.append(person)
     merged = []
     for person in persons:
@@ -843,22 +1119,122 @@ def _ac_delete(cfg, clients, hit):
         raise RuntimeError(f"ac-video-Link liefert HEAD {head} statt 404")
 
 
-def _crm_sperren(cfg, clients, record):
-    """CRM-Leads des Abmahners auf den Sperrstatus setzen; leer = aus."""
+def _crm_kontakt_mails(lead):
+    gefunden = []
+
+    def ziehen(obj):
+        if not isinstance(obj, dict):
+            return
+        for key in ("emails", "contact_emails", "email_addresses"):
+            wert = obj.get(key)
+            if isinstance(wert, str):
+                wert = [wert]
+            if isinstance(wert, list):
+                for eintrag in wert:
+                    if isinstance(eintrag, str) and eintrag.strip():
+                        gefunden.append(eintrag.strip().lower())
+        direkt = obj.get("email")
+        if isinstance(direkt, str) and direkt.strip():
+            gefunden.append(direkt.strip().lower())
+
+    ziehen(lead)
+    kontakte = lead.get("contacts")
+    if isinstance(kontakte, list):
+        for kontakt in kontakte:
+            ziehen(kontakt)
+    return gefunden
+
+
+def _crm_treffer_exakt(lead, mails, domains):
+    kontakt = _crm_kontakt_mails(lead)
+    if any(m in mails for m in kontakt):
+        return True
+    if any(_norm_domain(m.rsplit("@", 1)[1]) in domains for m in kontakt if "@" in m):
+        return True
+    for key in ("url", "website"):
+        host = _host_of(lead.get(key) or "")
+        if host and host in domains:
+            return True
+    return False
+
+
+def _abmahn_datum(beleg):
+    dt = _parse_time(beleg) or _now()
+    return dt.strftime("%d.%m.%Y")
+
+
+def _feld_wert(obj, pfad):
+    if isinstance(obj, dict) and str(pfad) in obj:
+        return obj[str(pfad)]
+    wert = obj
+    for teil in str(pfad).split("."):
+        if not isinstance(wert, dict):
+            return None
+        wert = wert.get(teil)
+    return wert
+
+
+def _anwaltsfall_notiz_da(notizen):
+    if not isinstance(notizen, list):
+        return False
+    for eintrag in notizen:
+        if isinstance(eintrag, dict):
+            text = " ".join(str(eintrag.get(k) or "") for k in ("note", "body_text", "text", "body"))
+        else:
+            text = str(eintrag or "")
+        if "ANWALTSFALL" in text:
+            return True
+    return False
+
+
+def _crm_lead_sperren(cfg, clients, activity, lid, status_id):
+    datum = _abmahn_datum(activity.get("date_created"))
+    feld = (cfg.get("CRM_LEGAL_FIELD") or "").strip()
+    wert = f"Abmahnung {datum} (abmahner-waechter)" if feld else None
+    clients.crm_lead_set_status(lid, status_id, feld or None, wert)
+    voll = clients.crm_lead_get(lid)
+    if not isinstance(voll, dict) or str(voll.get("status_id") or "") != status_id:
+        raise StepError("crm_sperre", "CRM-Read-back: Status stimmt nicht")
+    if feld and _feld_wert(voll, feld) != wert:
+        raise StepError("crm_sperre", "CRM-Read-back: Rechtsfeld stimmt nicht")
+    if not _anwaltsfall_notiz_da(clients.crm_lead_notes(lid)):
+        clients.crm_lead_add_note(
+            lid, f"⚖️ ANWALTSFALL – DAUERHAFT AUF BLACKLIST (Abmahnung {datum}, automatisch)")
+
+
+def _crm_sperren(cfg, clients, activity, record):
+    """CRM-Leads des Abmahners auf den Sperrstatus setzen; leer = aus.
+
+    Treffer nur bei exakter Mail, exakter Mail-Domain oder exaktem Host von
+    lead.url (Volltext liefert nur Kandidaten). Kanzlei-Lead wird nie angefasst.
+    """
     status_id = (cfg.get("CRM_BLOCK_STATUS_ID") or "").strip()
     if not status_id:
         return
     kanzlei = str(cfg.get("KANZLEI_LEAD_ID") or "")
+    mails = {m.lower() for m in record["mails"]}
+    domains = set(record["domains"])
+    abfragen = [f'email:"{m}"' for m in record["mails"]]
+    abfragen += [f'email:"@{d}"' for d in record["domains"]]
+    abfragen += list(record["domains"])
     gesehen = set()
-    for abfrage in [f'email:"{m}"' for m in record["mails"]] + list(record["domains"]):
-        for lead in clients.crm_lead_search(abfrage) or []:
+    for abfrage in abfragen:
+        try:
+            treffer = clients.crm_lead_search(abfrage) or []
+        except Exception as err:
+            if _error_step(err) == "crm":
+                raise StepError("crm_sperre", str(err)) from err
+            raise
+        for lead in treffer:
             if not isinstance(lead, dict):
                 continue  # kaputte Lead-Zeile: nur diese Sperre entfällt
             lid = str(lead.get("id") or "")
             if not lid or lid == kanzlei or lid in gesehen:
                 continue
+            if not _crm_treffer_exakt(lead, mails, domains):
+                continue
             gesehen.add(lid)
-            clients.crm_lead_set_status(lid, status_id)
+            _crm_lead_sperren(cfg, clients, activity, lid, status_id)
 
 
 def _sperren(cfg, clients, activity, record):
@@ -867,10 +1243,12 @@ def _sperren(cfg, clients, activity, record):
     for mail in record["mails"]:
         clients.instantly_block(mail)
         suppress("email", mail, raw)
+        clients.leadcore_suppress("email", mail)
     for domain in record["domains"]:
         clients.instantly_block(domain)
         suppress("domain", domain, raw)
-    _crm_sperren(cfg, clients, record)
+        clients.leadcore_suppress("domain", domain)
+    _crm_sperren(cfg, clients, activity, record)
 
 
 def _sperren_filter(entry):
@@ -925,6 +1303,21 @@ def _mark_alerted(con, key):
     con.commit()
 
 
+def _processed(con, activity_id):
+    if not activity_id:
+        return False
+    return con.execute("SELECT 1 FROM processed_activities WHERE activity_id=?",
+                       (activity_id,)).fetchone() is not None
+
+
+def _mark_processed(con, activity_id):
+    if not activity_id:
+        return
+    con.execute("INSERT OR IGNORE INTO processed_activities(activity_id,processed_at) VALUES(?,?)",
+                (activity_id, _iso(_now())))
+    con.commit()
+
+
 def _failure_count(con, activity_id):
     row = con.execute("SELECT count FROM activity_failures WHERE activity_id=?", (activity_id,)).fetchone()
     return row[0] if row else 0
@@ -964,6 +1357,8 @@ def _error_step(err):
         return "gemini"
     if "instantly" in msg:
         return "instantly"
+    if "leadcore" in msg:
+        return "leadcore"
     if "agentur" in msg or "psql" in msg or "suppress" in msg or "supabase" in msg:
         return "agency_db"
     if "pitchlane" in msg:
@@ -982,9 +1377,7 @@ def _error_step(err):
 
 
 def _kanzlei_link(cfg):
-    if cfg.get("KANZLEI_LEAD_URL"):
-        return cfg["KANZLEI_LEAD_URL"]
-    return f"https://app.agentur-consulting.de/crm/leads/{cfg.get('KANZLEI_LEAD_ID', '')}"
+    return cfg["KANZLEI_LEAD_URL"]
 
 
 def _unklar_text(cfg, records):
@@ -1010,6 +1403,200 @@ def _gift_text(cfg, activity):
             f"Bitte prüfe, ob darin eine neue Abmahnung steht: {_kanzlei_link(cfg)}")
 
 
+_STICHWORTE_GEMEINSAM = ["abmahn", "spam", "zustellung einer nachricht",
+                           "rechtsanwaltliche vertretung"]
+RUECKFALL_RE = re.compile("|".join(_STICHWORTE_GEMEINSAM + [
+    "unterlassung", r"unzulassige e.?mail.?werbung"]))
+ZWEI_SCHLUESSEL_RE = re.compile("|".join(_STICHWORTE_GEMEINSAM + [
+    "unterlass", r"unzulassig\w* (e-mail-)?werbung", r"werbe-?e-?mail",
+    "zedent", "entschadigung wegen", "sperrliste", "werbewiderspruch"]))
+
+
+def _zwei_schluessel(text):
+    """Zweiter Schlüssel: Stichwort im (gefalteten) Aktivitätstext."""
+    return ZWEI_SCHLUESSEL_RE.search(_falte(text)) is not None
+
+
+def _rueckfall_anlass(activity):
+    teile = [str(activity.get(k) or "") for k in ("subject", "body_text", "body", "note", "text")]
+    for anhang in activity.get("attachments") or []:
+        if isinstance(anhang, dict) and anhang.get("filename"):
+            teile.append(str(anhang["filename"]))
+    if RUECKFALL_RE.search(_falte("\n".join(teile))):
+        return True
+    for anhang in activity.get("attachments") or []:
+        name = anhang.get("filename") if isinstance(anhang, dict) else None
+        if isinstance(name, str) and name.lower().endswith(".pdf"):
+            return True
+    return False
+
+
+def _rueckfall_text(cfg, activity):
+    dt = _parse_time(activity.get("date_created"))
+    datum = dt.strftime("%d.%m.%Y") if dt else str(activity.get("date_created") or "?")
+    betreff = str(activity.get("subject") or "").strip()
+    return (f"In einer Nachricht der Kanzlei vom {datum} („{betreff}“) könnte eine Abmahnung stehen, "
+            f"ich finde aber keinen Abmahner. Bitte prüfe sie und nenne mir Name und Website: {_kanzlei_link(cfg)}")
+
+
+def _sperre_fehlt_text(partei):
+    return (f"Abmahner {partei} ist erkannt, aber noch nicht überall gesperrt. "
+            "Bitte schreib im Master-Chat: „Abmahner-Sperre prüfen“.")
+
+
+def _pending_put(con, tabelle, partei, mails, domains, beleg, activity_id):
+    con.execute(f"INSERT OR IGNORE INTO {tabelle}"
+                "(partei, mails_json, domains_json, beleg, activity_id, first_at, attempts)"
+                " VALUES(?,?,?,?,?,?,0)",
+                (partei, json.dumps(mails), json.dumps(domains), beleg,
+                 activity_id, _iso(_now())))
+    con.commit()
+
+
+def _pending_fail(con, tabelle, partei, activity_id, err):
+    con.execute(f"UPDATE {tabelle} SET attempts=attempts+1, last_error=? WHERE partei=? AND activity_id=?",
+                (str(err)[:200], partei, activity_id))
+    con.commit()
+
+
+def _pending_done(con, tabelle, partei, activity_id):
+    con.execute(f"DELETE FROM {tabelle} WHERE partei=? AND activity_id=?", (partei, activity_id))
+    con.commit()
+
+
+def _ausstand(con, clients, tabelle, partei, activity_id, err, aktion, drossel):
+    _pending_fail(con, tabelle, partei, activity_id, err)
+    print(f"Abmahner-Wächter: {_error_step(err)}: {aktion} {partei} ausstehend: {err}",
+          file=sys.stderr)
+    _throttled_alert(con, clients, drossel,
+                     f"Abmahner-Wächter: {aktion} {partei} ausstehend: {err}")
+
+
+def _video_suchen(cfg, clients, record):
+    return (find_ac_hits(cfg, record["mails"], record["domains"]),
+            find_pitchlane_hits(cfg, clients, record["mails"], record["domains"]))
+
+
+def _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits):
+    for hit in ac_hits:
+        _protokoll_append(cfg["STATE_DIR"], {"zeit": _iso(_now()), "partei": _party(record),
+                                             "grund": hit["reason"], "wert": hit["value"], "system": "ac-video",
+                                             "kampagne": hit["campaign"], "video_id": hit["video"],
+                                             "short_id": hit["shortId"], "status": "beauftragt",
+                                             "link": hit["link"]})
+        _ensure_backup(cfg, ctx)
+        _ac_delete(cfg, clients, hit)
+        _protokoll_set(cfg["STATE_DIR"], "ac-video", hit["video"], "gelöscht")
+    for hit in pl_hits:
+        _protokoll_append(cfg["STATE_DIR"], {"zeit": _iso(_now()), "partei": _party(record),
+                                             "grund": hit["reason"], "wert": hit["value"], "system": "pitchlane",
+                                             "kampagne": hit["campaign"], "video_id": hit["video"],
+                                             "short_id": hit["shortId"] or "", "status": "beauftragt",
+                                             "link": hit["link"]})
+        con.execute("""INSERT OR IGNORE INTO pitchlane_queue
+            (video,campaign,short_id,party,reason,value,status,created_at,video_url)
+            VALUES(?,?,?,?,?,?,'open',?,?)""",
+                    (hit["video"], hit["campaign"], hit["shortId"], _party(record),
+                     hit["reason"], hit["value"], _iso(_now()), hit["link"] or None))
+    con.commit()
+
+
+def _video_phase(cfg, clients, con, ctx, record):
+    ac_hits, pl_hits = _video_suchen(cfg, clients, record)
+    _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits)
+    return ac_hits, pl_hits
+
+
+def _drain_pending_blocks(cfg, clients, con):
+    rows = con.execute("SELECT partei, mails_json, domains_json, beleg, activity_id, first_at"
+                       " FROM pending_blocks ORDER BY first_at").fetchall()
+    for partei, mails_json, domains_json, beleg, activity_id, first_at in rows:
+        record = {"firma": partei, "name": "", "mails": json.loads(mails_json),
+                  "domains": json.loads(domains_json)}
+        try:
+            _sperren(cfg, clients, {"date_created": beleg}, record)
+        except Exception as err:
+            _ausstand(con, clients, "pending_blocks", partei, activity_id, err,
+                      "Sperre", "pending_block")
+            first = _parse_time(first_at)
+            if first is not None and _now() - first > timedelta(hours=2):
+                clients.alert(_sperre_fehlt_text(partei), handlung=True)
+            continue
+        con.execute("INSERT OR IGNORE INTO pending_video_search"
+                    "(partei, mails_json, domains_json, beleg, activity_id, first_at, attempts)"
+                    " VALUES(?,?,?,?,?,?,0)",
+                    (partei, mails_json, domains_json, beleg, activity_id, first_at))
+        con.commit()
+        _pending_done(con, "pending_blocks", partei, activity_id)
+
+
+def _drain_pending_video(cfg, clients, con, ctx):
+    rows = con.execute("SELECT partei, mails_json, domains_json, beleg, activity_id"
+                       " FROM pending_video_search ORDER BY first_at").fetchall()
+    for partei, mails_json, domains_json, beleg, activity_id in rows:
+        del beleg
+        record = {"firma": partei, "name": "", "mails": json.loads(mails_json),
+                  "domains": json.loads(domains_json)}
+        try:
+            _video_phase(cfg, clients, con, ctx, record)
+        except Exception as err:
+            _ausstand(con, clients, "pending_video_search", partei, activity_id, err,
+                      "Video-Suche", "pending_video")
+            continue
+        _pending_done(con, "pending_video_search", partei, activity_id)
+
+
+def _frage_faellig(con, key):
+    row = con.execute("SELECT last_at FROM unklar_fragen WHERE party_key=?", (key,)).fetchone()
+    if not row:
+        return True
+    last = _parse_time(row[0])
+    return last is None or _now() - last > timedelta(hours=24)
+
+
+def _frage_stellen(con, clients, keys, text):
+    stamp = _iso(_now())
+    for key in keys:
+        con.execute("INSERT INTO unklar_fragen(party_key,text,first_at,last_at) VALUES(?,?,?,?)"
+                    " ON CONFLICT(party_key) DO UPDATE SET text=excluded.text, last_at=excluded.last_at",
+                    (key, text, stamp, stamp))
+    con.commit()
+    try:
+        clients.alert(text, handlung=True)
+    except Exception as err:
+        alt = _iso(_now() - timedelta(hours=25))
+        for key in keys:
+            con.execute("UPDATE unklar_fragen SET last_at=? WHERE party_key=?", (alt, key))
+        con.commit()
+        print(f"abmahner-waechter: Frage-Versand scheiterte, bleibt offen: {err}", file=sys.stderr)
+
+
+def _drain_unklar_fragen(clients, con):
+    rows = con.execute("SELECT party_key, text, last_at FROM unklar_fragen ORDER BY last_at").fetchall()
+    seen, failed = set(), set()
+    for key, text, last_at in rows:
+        if text in failed:
+            continue
+        last = _parse_time(last_at)
+        if last is not None and _now() - last <= timedelta(hours=24):
+            continue
+        if text not in seen:
+            seen.add(text)
+            try:
+                clients.alert(text, handlung=True)
+            except Exception as err:
+                failed.add(text)
+                print(f"abmahner-waechter: Frage-Versand scheiterte, bleibt offen: {err}", file=sys.stderr)
+                continue
+        if key.startswith("rueckfall:"):
+            con.execute("DELETE FROM unklar_fragen WHERE party_key=?", (key,))
+            con.execute("INSERT OR IGNORE INTO alerted_cases(case_key,alerted_at) VALUES(?,?)",
+                        (key, _iso(_now())))
+        else:
+            con.execute("UPDATE unklar_fragen SET last_at=? WHERE party_key=?", (_iso(_now()), key))
+    con.commit()
+
+
 def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     """Eine Aktivität einordnen, belegen und handeln; liefert den Status."""
     ctx = {} if ctx is None else ctx
@@ -1021,61 +1608,106 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
             "date": activity.get("date_created")}
     persons = _relevant_persons(result)
     if not persons:
-        findings.append({**base, "status": "ignoriert", "mails": [], "domains": []})
-        return "ignoriert"
+        anlass = _rueckfall_anlass(activity)
+        if anlass and not dry_run:
+            key = f"rueckfall:{activity.get('id')}"
+            if not _alerted(con, key):
+                text = _rueckfall_text(cfg, activity)
+                try:
+                    clients.alert(text, handlung=True)
+                except Exception as err:
+                    alt = _iso(_now() - timedelta(hours=25))
+                    con.execute("INSERT INTO unklar_fragen(party_key,text,first_at,last_at) VALUES(?,?,?,?)"
+                                " ON CONFLICT(party_key) DO UPDATE SET text=excluded.text, last_at=excluded.last_at",
+                                (key, text, _iso(_now()), alt))
+                    con.commit()
+                    print(f"abmahner-waechter: Frage-Versand scheiterte, bleibt offen: {err}", file=sys.stderr)
+                else:
+                    _mark_alerted(con, key)
+        findings.append({**base, "status": "rueckfall" if anlass else "ignoriert",
+                         "mails": [], "domains": []})
+        return "rueckfall" if anlass else "ignoriert"
     records = [prove_person(cfg, clients, p) for p in persons]
     proven = [r for r in records if r["mails"] or r["domains"]]
-    if len(records) == 1 and len(proven) == 1:
-        record = proven[0]
-        ac_hits = find_ac_hits(cfg, record["mails"], record["domains"])
-        pl_hits = find_pitchlane_hits(cfg, clients, record["mails"], record["domains"])
-        finding = {**base, "status": "eindeutig", "partei": _party(record),
-                   "mails": record["mails"], "domains": record["domains"],
-                   "hits": [{k: h[k] for k in ("system", "campaign", "video", "shortId", "reason", "value", "link")}
-                            for h in ac_hits + pl_hits]}
-        findings.append(finding)
-        if dry_run:
+    offen = [r for r in records if not (r["mails"] or r["domains"])]
+    if proven and not _zwei_schluessel(text):
+        offen = proven + offen  # nur Gemini, kein Stichwort: höchstens fragen
+        proven = []
+    if proven:
+        beleg = str(activity.get("date_created") or "")
+        act_id = str(activity.get("id") or "")
+        if not dry_run:
+            stamp = _iso(_now())
+            for record in proven:
+                partei = _party(record)
+                for tabelle in ("pending_blocks", "pending_video_search"):
+                    con.execute(f"INSERT OR IGNORE INTO {tabelle}"
+                                "(partei, mails_json, domains_json, beleg, activity_id, first_at, attempts)"
+                                " VALUES(?,?,?,?,?,?,0)",
+                                (partei, json.dumps(record["mails"]), json.dumps(record["domains"]),
+                                 beleg, act_id, stamp))
+            con.commit()
+            for record in proven:
+                partei = _party(record)
+                try:
+                    _sperren(cfg, clients, activity, record)
+                except Exception as err:
+                    _pending_fail(con, "pending_blocks", partei, act_id, err)
+                    raise
+                _pending_done(con, "pending_blocks", partei, act_id)
+        hits = []
+        for record in proven:
+            partei = _party(record)
+            try:
+                ac_hits, pl_hits = _video_suchen(cfg, clients, record)
+            except Exception as err:
+                if dry_run:
+                    raise
+                _pending_fail(con, "pending_video_search", partei, act_id, err)
+                print(f"Abmahner-Wächter: {_error_step(err)}: Video-Suche {partei} ausstehend: {err}",
+                      file=sys.stderr)
+                _throttled_alert(con, clients, _error_step(err),
+                                 f"Abmahner-Wächter: Video-Suche {partei} ausstehend: {err}")
+                continue
+            hits += ac_hits + pl_hits
+            if not dry_run:
+                try:
+                    _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits)
+                except Exception as err:
+                    _pending_fail(con, "pending_video_search", partei, act_id, err)
+                    raise
+                _pending_done(con, "pending_video_search", partei, act_id)
+        parteien = [_party(r) for r in proven]
+        findings.append({**base, "status": "eindeutig",
+                         "partei": parteien[0] if len(parteien) == 1 else ", ".join(parteien),
+                         "parteien": parteien,
+                         "mails": sorted({m for r in proven for m in r["mails"]}),
+                         "domains": sorted({d for r in proven for d in r["domains"]}),
+                         "hits": [{k: h[k] for k in ("system", "campaign", "video", "shortId",
+                                                     "reason", "value", "link")} for h in hits]})
+        if not offen:
             return "eindeutig"
-        _sperren(cfg, clients, activity, record)
-        for hit in ac_hits:
-            _protokoll_append(cfg["STATE_DIR"], {"zeit": _iso(_now()), "partei": _party(record),
-                                                 "grund": hit["reason"], "wert": hit["value"], "system": "ac-video",
-                                                 "kampagne": hit["campaign"], "video_id": hit["video"],
-                                                 "short_id": hit["shortId"], "status": "beauftragt",
-                                                 "link": hit["link"]})
-            _ensure_backup(cfg, ctx)
-            _ac_delete(cfg, clients, hit)
-            _protokoll_set(cfg["STATE_DIR"], "ac-video", hit["video"], "gelöscht")
-        for hit in pl_hits:
-            _protokoll_append(cfg["STATE_DIR"], {"zeit": _iso(_now()), "partei": _party(record),
-                                                 "grund": hit["reason"], "wert": hit["value"], "system": "pitchlane",
-                                                 "kampagne": hit["campaign"], "video_id": hit["video"],
-                                                 "short_id": hit["shortId"] or "", "status": "beauftragt",
-                                                 "link": hit["link"]})
-            con.execute("""INSERT OR IGNORE INTO pitchlane_queue
-                (video,campaign,short_id,party,reason,value,status,created_at,video_url)
-                VALUES(?,?,?,?,?,?,'open',?,?)""",
-                        (hit["video"], hit["campaign"], hit["shortId"], _party(record),
-                         hit["reason"], hit["value"], _iso(_now()), hit["link"] or None))
-        con.commit()
-        return "eindeutig"
-    if not dry_run:
-        keys = [f"unklar:{_norm_party(r)}" for r in records]
-        if not all(_alerted(con, key) for key in keys):
-            clients.alert(_unklar_text(cfg, records), handlung=True)
-            for key in keys:
-                _mark_alerted(con, key)
-    findings.append({**base, "status": "unklar",
-                     "parteien": [_party(r) for r in records],
-                     "mails": sorted({m for r in records for m in r["mails"]}),
-                     "domains": sorted({d for r in records for d in r["domains"]}),
-                     "candidates": [c for r in records for c in r["candidates"]]})
-    return "unklar"
+    if offen and not dry_run:
+        keys = [f"unklar:{_norm_party(r)}" for r in offen]
+        if any(_frage_faellig(con, key) for key in keys):
+            _frage_stellen(con, clients, keys, _unklar_text(cfg, offen))
+    if offen:
+        findings.append({**base, "status": "unklar",
+                         "parteien": [_party(r) for r in offen],
+                         "mails": sorted({m for r in offen for m in r["mails"]}),
+                         "domains": sorted({d for r in offen for d in r["domains"]}),
+                         "candidates": [c for r in offen for c in r["candidates"]]})
+        return "unklar"
+    return "eindeutig"
 
 
 def run(cfg, clients, dry_run=False, since=None):
     con = open_state(cfg["STATE_DIR"])
     try:
+        if not dry_run:
+            _drain_pending_blocks(cfg, clients, con)
+            _drain_pending_video(cfg, clients, con, {})
+            _drain_unklar_fragen(clients, con)
         bound = since or get_cursor(con)
         if bound is None:
             if dry_run:
@@ -1084,11 +1716,13 @@ def run(cfg, clients, dry_run=False, since=None):
             _mark_success(con)
             return 0
         bound_dt = _parse_time(bound)
+        fetch_dt = (bound_dt - timedelta(hours=24)) if bound_dt else None
+        fetch_since = _iso(fetch_dt) if fetch_dt else bound
         activities = []
         skip = 0
         while True:
             try:
-                page, has_more = clients.crm_activities(skip, since=bound)
+                page, has_more = clients.crm_activities(skip, since=fetch_since)
             except Exception as err:
                 print(f"Abmahner-Wächter: crm: {err}", file=sys.stderr)
                 if not dry_run:
@@ -1102,13 +1736,16 @@ def run(cfg, clients, dry_run=False, since=None):
         floor = datetime.min.replace(tzinfo=timezone.utc)
         fresh = sorted(
             (a for a in activities
-             if (_parse_time(a.get("date_created")) or floor) > (bound_dt or floor)),
+             if (_parse_time(a.get("date_created")) or floor) > (fetch_dt or floor)),
             key=lambda a: _parse_time(a.get("date_created")) or floor)
         findings = []
         advanced = None
         advanced_dt = None
+        abgebrochen = False
         ctx = {}
         for activity in fresh:
+            if not dry_run and _processed(con, activity.get("id")):
+                continue
             try:
                 process_activity(cfg, clients, con, activity, dry_run, findings, ctx)
             except Exception as err:
@@ -1119,6 +1756,15 @@ def run(cfg, clients, dry_run=False, since=None):
                                      "date": activity.get("date_created"), "status": "fehler",
                                      "schritt": step})
                     continue
+                if step not in ERKENNUNG_SCHRITTE:
+                    # Sperr-/Löschfehler: nie überspringen, pending-Tabellen versuchen erneut
+                    _throttled_alert(con, clients, step,
+                                     f"Abmahner-Wächter: Fehler bei Aktivität {activity.get('id')} ({activity.get('date_created')}): {err}")
+                    _mark_processed(con, activity.get("id"))
+                    advanced = activity.get("date_created")
+                    advanced_dt = _parse_time(advanced) or advanced_dt
+                    abgebrochen = True
+                    break
                 count = _failure_count(con, activity.get("id")) + 1
                 if count >= 3:
                     if count == 3:
@@ -1127,6 +1773,7 @@ def run(cfg, clients, dry_run=False, since=None):
                     findings.append({"id": activity.get("id"), "subject": activity.get("subject"),
                                      "date": activity.get("date_created"), "status": "übersprungen",
                                      "schritt": step})
+                    _mark_processed(con, activity.get("id"))
                     advanced = activity.get("date_created")
                     advanced_dt = _parse_time(advanced) or advanced_dt
                     continue
@@ -1134,6 +1781,8 @@ def run(cfg, clients, dry_run=False, since=None):
                 _throttled_alert(con, clients, step,
                                  f"Abmahner-Wächter: Fehler bei Aktivität {activity.get('id')} ({activity.get('date_created')}): {err}")
                 return 1
+            if not dry_run:
+                _mark_processed(con, activity.get("id"))
             advanced = activity.get("date_created")
             advanced_dt = _parse_time(advanced) or advanced_dt
         if dry_run:
@@ -1142,10 +1791,17 @@ def run(cfg, clients, dry_run=False, since=None):
                 json.dump({"ts": stamp, "since": bound, "activities": findings}, fh, ensure_ascii=False, indent=1)
             return 0
         if advanced:
+            jetzt = _now()
+            if advanced_dt and advanced_dt > jetzt:
+                advanced, advanced_dt = _iso(jetzt), jetzt
             old = get_cursor(con)
             old_dt = _parse_time(old) if old else None
             if old is None or (advanced_dt and (old_dt is None or advanced_dt > old_dt)):
                 set_cursor(con, advanced)
+        if abgebrochen:
+            return 1
+        if con.execute("SELECT COUNT(*) FROM pending_blocks").fetchone()[0]:
+            return 1
         _mark_success(con)
         return 0
     finally:
@@ -1178,11 +1834,11 @@ def queue_report(cfg, clients, payload):
         for entry in payload:
             if not isinstance(entry, dict) or entry.get("id") is None:
                 continue
-            row = con.execute("SELECT video, status, attempts FROM pitchlane_queue WHERE id=?",
+            row = con.execute("SELECT video, status, attempts, party, video_url FROM pitchlane_queue WHERE id=?",
                               (entry["id"],)).fetchone()
             if not row:
                 continue
-            video, _old_status, attempts = row
+            video, _old_status, attempts, party, video_url = row
             if entry.get("status") in (200, 404):
                 con.execute("UPDATE pitchlane_queue SET status='done', done_at=?, last_error=NULL WHERE id=?",
                             (_iso(_now()), entry["id"]))
@@ -1200,8 +1856,9 @@ def queue_report(cfg, clients, payload):
                         _protokoll_set(cfg["STATE_DIR"], "pitchlane", video, "fehlgeschlagen")
                     except FileNotFoundError:  # Queue-Stand zählt, fehlendes Protokoll ins Journal
                         print(f"abmahner-waechter: Protokoll fehlt für {video}", file=sys.stderr)
+                    link = video_url or "https://app.pitchlane.com"
                     try:
-                        clients.alert(f"Abmahner-Wächter: Pitchlane-Löschung {video} nach {tries} Versuchen fehlgeschlagen.")
+                        clients.alert(PITCHLANE_MANUELL_PREFIX + link, handlung=True)
                     except Exception as alarm_err:  # Alarmfehler nicht still: ins Journal
                         print(f"abmahner-waechter: Alarm scheiterte: {alarm_err}", file=sys.stderr)
                 else:
@@ -1227,12 +1884,33 @@ def _pitchlane_still_there(clients, campaign, term, video_id):
             return False
 
 
+def _instantly_recheck(clients, con):
+    last = _parse_time(_meta_get(con, "instantly_recheck_at"))
+    if last is not None and _now() - last <= timedelta(hours=24):
+        return
+    wanted = clients.agency_legal_values()
+    mails = wanted.get("emails") or []
+    domains = wanted.get("domains") or []
+    have = {str(v).strip().lower() for v in (clients.instantly_blocklist() or [])}
+    missing = [str(v).strip().lower() for v in list(mails) + list(domains)
+               if v and str(v).strip().lower() not in have]
+    for wert in missing:
+        clients.instantly_block(wert)
+    if missing:
+        clients.alert(INSTANTLY_FEHLT_TEXT)
+    _meta_set(con, "instantly_recheck_at", _iso(_now()))
+
+
 def verify(cfg, clients):
     con = open_state(cfg["STATE_DIR"])
     try:
         stale_cutoff = _iso(_now() - PITCHLANE_STALE_AFTER)
-        stale = con.execute("SELECT COUNT(*) FROM pitchlane_queue WHERE status NOT IN ('done','failed') AND created_at < ?",
+        stale = con.execute("SELECT COUNT(*) FROM pitchlane_queue WHERE status NOT IN ('done') AND created_at < ?",
                             (stale_cutoff,)).fetchone()[0]
+        rc = 0
+        if stale:
+            clients.alert(AIR_TEXT, handlung=True)  # ungedrosselt: ops-alert lässt gleichen Text 1×/24 h durch
+            rc = 1
         problems = []
         for vid, video, campaign, short, value, video_url in con.execute(
                 "SELECT id, video, campaign, short_id, value, video_url FROM pitchlane_queue WHERE status='done' AND verified_at IS NULL ORDER BY id").fetchall():
@@ -1245,18 +1923,26 @@ def verify(cfg, clients):
                 return 1
             head = clients.http_head(video_url) if video_url else 404
             if found or head != 404:
-                problems.append(f"{video} (Pitchlane-Suche findet es noch)" if found else f"{video} (HEAD {head} statt 404)")
+                problems.append(video_url or "https://app.pitchlane.com")
             else:
                 con.execute("UPDATE pitchlane_queue SET verified_at=? WHERE id=?", (_iso(_now()), vid))
+                try:
+                    _protokoll_set(cfg["STATE_DIR"], "pitchlane", video, "gelöscht")
+                except FileNotFoundError:
+                    print(f"abmahner-waechter: Protokoll fehlt für {video}", file=sys.stderr)
+                except OSError as err:
+                    print(f"abmahner-waechter: Protokoll-Update scheiterte: {err}", file=sys.stderr)
         con.commit()
-        rc = 0
-        if stale:
-            clients.alert(AIR_TEXT, handlung=True)  # ungedrosselt: ops-alert lässt gleichen Text 1×/24 h durch
-            rc = 1
         if problems:
-            _throttled_alert(con, clients, "verify",
-                             "Abmahner-Wächter: Löschung unvollständig – " + "; ".join(problems))
+            clients.alert(PITCHLANE_MANUELL_PREFIX + ", ".join(problems), handlung=True)
             rc = 1
+        try:
+            _instantly_recheck(clients, con)
+        except Exception as err:
+            _throttled_alert(con, clients, "verify",
+                             f"Abmahner-Wächter: Instantly-Nachprüfung scheiterte: {err}")
+            return 1
+        _meta_set(con, "verify_success_at", _iso(_now()))
         return rc
     finally:
         con.close()
@@ -1274,16 +1960,26 @@ def totmann(cfg, clients):
     try:
         grenze = timedelta(hours=_totmann_stunden(cfg))
         letzter = _parse_time(_meta_get(con, "last_success_at"))
-        if letzter is not None:
-            if _now() - letzter > grenze:
-                clients.alert(TOTMANN_TEXT, handlung=True)
+        if letzter is None:
+            installiert = _parse_time(_meta_get(con, "installed_at"))
+            if installiert is None or _now() - installiert <= grenze:
+                return 0  # Erstbetrieb: Timer läuft noch keine TOTMANN_STUNDEN
+            clients.alert(TOTMANN_TEXT, handlung=True)
+            return 1
+        if _now() - letzter > grenze:
+            clients.alert(TOTMANN_TEXT, handlung=True)
+            return 1
+        verify = _parse_time(_meta_get(con, "verify_success_at"))
+        if verify is None:
+            installiert = _parse_time(_meta_get(con, "installed_at"))
+            if installiert is not None and _now() - installiert > timedelta(hours=26):
+                clients.alert(VERIFY_TOTMANN_TEXT, handlung=True)
                 return 1
             return 0
-        installiert = _parse_time(_meta_get(con, "installed_at"))
-        if installiert is None or _now() - installiert <= grenze:
-            return 0  # Erstbetrieb: Timer läuft noch keine TOTMANN_STUNDEN
-        clients.alert(TOTMANN_TEXT, handlung=True)
-        return 1
+        if _now() - verify > timedelta(hours=26):
+            clients.alert(VERIFY_TOTMANN_TEXT, handlung=True)
+            return 1
+        return 0
     finally:
         con.close()
 
@@ -1329,18 +2025,60 @@ def _parse_sperren_flags(argv):
     return path, None
 
 
+def _parse_quittieren_flags(argv):
+    partei = video = None
+    if "--partei" in argv:
+        try:
+            partei = argv[argv.index("--partei") + 1]
+        except IndexError:
+            return None, None, "--partei braucht einen Namen"
+    if "--video" in argv:
+        try:
+            video = argv[argv.index("--video") + 1]
+        except IndexError:
+            return None, None, "--video braucht eine ID"
+    if bool(partei) == bool(video):
+        return None, None, "--partei oder --video angeben"
+    return partei, video, None
+
+
+def quittieren(cfg, partei=None, video=None):
+    con = open_state(cfg["STATE_DIR"])
+    try:
+        if partei:
+            key = f"unklar:{_norm_party({'firma': partei})}"
+            cur = con.execute("DELETE FROM unklar_fragen WHERE party_key=?", (key,))
+            con.commit()
+            if cur.rowcount == 0:
+                print(f"abmahner-waechter: keine offene Frage für {partei}", file=sys.stderr)
+                return 1
+            return 0
+        cur = con.execute("UPDATE pitchlane_queue SET status='done', done_at=?, verified_at=NULL,"
+                          " last_error=NULL WHERE video=? AND status='failed'",
+                          (_iso(_now()), video))
+        con.commit()
+        if cur.rowcount == 0:
+            print(f"abmahner-waechter: kein failed-Video {video}", file=sys.stderr)
+            return 1
+        return 0
+    finally:
+        con.close()
+
+
 def main(argv=None, env=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
-    if not argv or argv[0] not in ("run", "queue-export", "queue-report", "verify", "tick", "totmann", "sperren"):
-        print("Aufruf: run [--dry-run] [--since ISO] | queue-export | queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run]", file=sys.stderr)
+    if not argv or argv[0] not in ("run", "queue-export", "queue-report", "verify", "tick", "totmann", "sperren", "air-login-fehlt", "air-chrome-fehlt", "quittieren"):
+        print("Aufruf: run [--dry-run] [--since ISO] | queue-export | queue-report | verify | tick | totmann | sperren --datei <json> [--dry-run] | air-login-fehlt | air-chrome-fehlt | quittieren --partei <Name> | quittieren --video <id>", file=sys.stderr)
         return 2
     command = argv[0]
-    need = ["STATE_DIR"] if command in ("queue-export", "queue-report", "totmann") else REQUIRED_RUN
+    need = ["STATE_DIR"] if command in ("queue-export", "queue-report", "totmann", "air-login-fehlt", "air-chrome-fehlt", "quittieren") else REQUIRED_RUN
     if command == "verify":
-        need = ["STATE_DIR", "PITCHLANE_API_KEY"]
+        need = ["STATE_DIR", "PITCHLANE_API_KEY", "INSTANTLY_API_KEY", "AGENCY_PY_CMD"]
     if command == "sperren":
-        need = ["INSTANTLY_API_KEY"]
+        need = ["INSTANTLY_API_KEY", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD"]
+        if env.get("CRM_BLOCK_STATUS_ID"):
+            need += ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID"]
     cfg, missing = load_config(env, need)
     if missing:
         print(f"abmahner-waechter: {missing} fehlt", file=sys.stderr)
@@ -1362,6 +2100,16 @@ def main(argv=None, env=None):
         return sperren(cfg, clients, path, "--dry-run" in argv)
     if command == "totmann":
         return totmann(cfg, clients)
+    if command == "air-login-fehlt":
+        return air_login_fehlt(cfg, clients)
+    if command == "air-chrome-fehlt":
+        return air_chrome_fehlt(cfg, clients)
+    if command == "quittieren":
+        partei, video, flag_err = _parse_quittieren_flags(argv)
+        if flag_err:
+            print(f"abmahner-waechter: {flag_err}", file=sys.stderr)
+            return 2
+        return quittieren(cfg, partei, video)
     if command == "queue-export":
         return queue_export(cfg, clients)
     if command == "queue-report":

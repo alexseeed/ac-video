@@ -11,6 +11,8 @@ function fakeExec({ exported, failReport = false }) {
     const last = Array.isArray(cmd) ? cmd[cmd.length - 1] : String(cmd).split(' ').pop();
     if (last === 'queue-export') return { stdout: JSON.stringify(exported), code: 0 };
     if (last === 'queue-report') return { stdout: '', code: failReport ? 1 : 0 };
+    if (last === 'air-login-fehlt') return { stdout: '', code: 0 };
+    if (last === 'air-chrome-fehlt') return { stdout: '', code: 0 };
     throw new Error(`unerwarteter Befehl: ${JSON.stringify(cmd)}`);
   };
   return { execFn, calls };
@@ -50,6 +52,23 @@ function fakeWSClass({ page = null, failConnect = false } = {}) {
       let value;
       if (expr.includes('location.origin')) {
         value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
+      } else if (expr.includes('location.reload')) {
+        value = JSON.stringify('reloaded');
+      } else if (expr.includes('/api/videos/')) {
+        if (!page) {
+          value = JSON.stringify({ error: 'not-logged-in' });
+        } else if (page.throw) {
+          queueMicrotask(() => this.onerror?.(new Error('Tab abgestürzt')));
+          return;
+        } else {
+          assert.match(expr, /\/api\/videos\//);
+          const ids = JSON.parse(expr.match(/for \(const id of (\[.*?\])\)/s)[1]);
+          value = JSON.stringify({ results: page(ids) });
+        }
+      } else if (expr.includes('auth0spajs')) {
+        value = !page
+          ? JSON.stringify({ hasToken: false, expiresAt: null })
+          : JSON.stringify({ hasToken: true, expiresAt: Math.floor(Date.now() / 1000) + 3600 });
       } else if (!page) {
         value = JSON.stringify({ error: 'not-logged-in' });
       } else if (page.throw) {
@@ -176,6 +195,8 @@ function fakeExecArgv({ exported, code = 0 } = {}) {
     const last = Array.isArray(argv) ? argv[argv.length - 1] : String(argv).split(' ').pop();
     if (last === 'queue-export') return { stdout: JSON.stringify(exported), code };
     if (last === 'queue-report') return { stdout: '', code: 0 };
+    if (last === 'air-login-fehlt') return { stdout: '', code: 0 };
+    if (last === 'air-chrome-fehlt') return { stdout: '', code: 0 };
     throw new Error(`unerwarteter Befehl: ${JSON.stringify(argv)}`);
   };
   return { execFn, calls };
@@ -201,6 +222,19 @@ function fakeWSReady({ readyAfter = 1, neverReady = false, page = null } = {}) {
         value = JSON.stringify(ready
           ? { origin: 'https://app.pitchlane.com', ready: 'complete' }
           : { origin: 'https://app.pitchlane.com', ready: 'loading' });
+      } else if (expr.includes('location.reload')) {
+        value = JSON.stringify('reloaded');
+      } else if (expr.includes('/api/videos/')) {
+        if (!page) {
+          value = JSON.stringify({ error: 'not-logged-in' });
+        } else {
+          const ids = JSON.parse(expr.match(/for \(const id of (\[.*?\])\)/s)[1]);
+          value = JSON.stringify({ results: page(ids) });
+        }
+      } else if (expr.includes('auth0spajs')) {
+        value = !page
+          ? JSON.stringify({ hasToken: false, expiresAt: null })
+          : JSON.stringify({ hasToken: true, expiresAt: Math.floor(Date.now() / 1000) + 3600 });
       } else if (!page) {
         value = JSON.stringify({ error: 'not-logged-in' });
       } else {
@@ -219,7 +253,8 @@ test('A1b: ssh ohne Shell als argv, Signal-Abbruch ist Fehler', async () => {
   const { fetchFn } = fakeFetch();
   const WS = fakeWSReady({ page: (ids) => [] });
   const out = logger();
-  const code = await runJobs({ ssh: 'ssh -p 2222 host /opt/abmahner-waechter/abmahner_waechter.py', execFn, fetchFn, WS, ...out });
+  const idle = { loginStatePath: LOGIN_PATH, nowMs: NOW, fs: memFs({ [LOGIN_PATH]: JSON.stringify({ checked_at: NOW }) }) };
+  const code = await runJobs({ ssh: 'ssh -p 2222 host /opt/abmahner-waechter/abmahner_waechter.py', execFn, fetchFn, WS, ...idle, ...out });
   assert.equal(code, 0);
   assert.ok(calls.length >= 1);
   assert.ok(Array.isArray(calls[0].argv));
@@ -244,7 +279,9 @@ test('A1b: wartet auf Pitchlane-Origin und complete vor dem Löschen', async () 
   const waits = exprs.filter((e) => e.includes('location.origin'));
   assert.ok(waits.length >= 2);
   assert.ok(firstDelete > 0);
-  assert.ok(exprs.slice(0, firstDelete).every((e) => e.includes('location.origin')));
+  // A1l: vor dem Löschen zusätzlich Login-Check (auth0), kein Delete vorher
+  assert.ok(exprs.slice(0, firstDelete).every((e) => e.includes('location.origin') || e.includes('auth0spajs')));
+  assert.ok(exprs.slice(0, firstDelete).some((e) => e.includes('auth0spajs')));
 });
 
 test('A1b: Timeout beim Warten löscht nichts', async () => {
@@ -258,6 +295,104 @@ test('A1b: Timeout beim Warten löscht nichts', async () => {
   assert.ok(WS.sent.every((m) => !m.params.expression.includes('/api/videos/')));
   assert.ok(!calls.some((c) => (Array.isArray(c.argv) ? c.argv[c.argv.length - 1] : '') === 'queue-report'));
   assert.ok(web.some((c) => c.url.includes('/json/close/')));
+});
+
+function memFs(files = {}) {
+  const store = new Map(Object.entries(files));
+  return {
+    store,
+    readFile: async (p) => {
+      if (!store.has(p)) throw Object.assign(new Error('fehlt'), { code: 'ENOENT' });
+      return store.get(p);
+    },
+    writeFile: async (p, data) => { store.set(p, String(data)); },
+    mkdir: async () => {},
+  };
+}
+
+function fakeWSLogin({ login }) {
+  const sent = [];
+  return class FakeWS {
+    static sent = sent;
+    constructor(url) {
+      this.url = url;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      sent.push(msg);
+      const expr = msg.params?.expression ?? '';
+      let value;
+      if (expr.includes('location.origin')) {
+        value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
+      } else if (expr.includes('auth0spajs')) {
+        value = JSON.stringify(login);
+      } else {
+        throw new Error(`unerwarteter Ausdruck: ${expr.slice(0, 60)}`);
+      }
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: msg.id, result: { result: { value } } }) }));
+    }
+    close() {}
+  };
+}
+
+const LOGIN_PATH = '/tmp/login/abmahner-pitchlane-login.json';
+const NOW = 1790000000000;
+
+test('A1j: leere Queue prüft Login höchstens 1×/24h und schreibt Stempel', async () => {
+  const { execFn, calls } = fakeExecArgv({ exported: [] });
+  const { fetchFn, calls: web } = fakeFetch();
+  const WS = fakeWSLogin({ login: { hasToken: true, expiresAt: Math.floor(NOW / 1000) + 3600 } });
+  const fs = memFs();
+  const out = logger();
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, ...out,
+  });
+  assert.equal(code, 0);
+  assert.ok(web.some((c) => c.url.includes('/json/new?')));
+  assert.ok(web.some((c) => c.url.includes('/json/close/')));
+  assert.deepEqual(JSON.parse(fs.store.get(LOGIN_PATH)), { checked_at: NOW });
+  assert.ok(calls.every((c) => c.argv[c.argv.length - 1] !== 'air-login-fehlt'));
+  for (const line of out.lines) assert.doesNotMatch(line, /SECRET-AUTH0-TOKEN/);
+  // zweiter Lauf innert 24 h: kein Tab, kein Stempel neu
+  web.length = 0;
+  const out2 = logger();
+  const code2 = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW + 1000, fs, ...out2,
+  });
+  assert.equal(code2, 0);
+  assert.ok(!web.some((c) => c.url.includes('/json/new?')));
+});
+
+test('A1j: fehlender Login ruft air-login-fehlt und schließt Tab', async () => {
+  const { execFn, calls } = fakeExecArgv({ exported: [] });
+  const { fetchFn, calls: web } = fakeFetch();
+  const WS = fakeWSLogin({ login: { hasToken: false, expiresAt: null } });
+  const fs = memFs();
+  const out = logger();
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, ...out,
+  });
+  assert.notEqual(code, 0);
+  const login = calls.find((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt');
+  assert.ok(login);
+  assert.ok(Array.isArray(login.argv));
+  assert.ok(web.some((c) => c.url.includes('/json/close/')));
+  assert.deepEqual(JSON.parse(fs.store.get(LOGIN_PATH)), { checked_at: NOW });
+  for (const line of out.lines) assert.doesNotMatch(line, /SECRET-AUTH0-TOKEN/);
+});
+
+test('A1j: abgelaufenes Token gilt als abgemeldet', async () => {
+  const { execFn, calls } = fakeExecArgv({ exported: [] });
+  const { fetchFn } = fakeFetch();
+  const WS = fakeWSLogin({ login: { hasToken: true, expiresAt: Math.floor(NOW / 1000) - 10 } });
+  const fs = memFs();
+  const out = logger();
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, ...out,
+  });
+  assert.notEqual(code, 0);
+  assert.ok(calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
 });
 
 test('A1b: Tab ohne debuggerUrl trotzdem schließen', async () => {
@@ -275,4 +410,115 @@ test('A1b: Tab ohne debuggerUrl trotzdem schließen', async () => {
   const code = await runJobs({ ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, ...out });
   assert.notEqual(code, 0);
   assert.ok(web.some((c) => c.url.includes('/json/close/tab-9')));
+});
+
+// A1l P6: Token-Check vor dem Löschen, 401, Chrome-fehlt.
+
+function fakeExecA1l({ exported }) {
+  const calls = [];
+  const execFn = async (argv, opts = {}) => {
+    calls.push({ argv, input: opts.input ?? null });
+    const last = argv[argv.length - 1];
+    if (last === 'queue-export') return { stdout: JSON.stringify(exported), code: 0 };
+    if (last === 'queue-report') return { stdout: '', code: 0 };
+    if (last === 'air-login-fehlt') return { stdout: '', code: 0 };
+    if (last === 'air-chrome-fehlt') return { stdout: '', code: 0 };
+    throw new Error(`unerwartet: ${JSON.stringify(argv)}`);
+  };
+  return { execFn, calls };
+}
+
+function fakeWSDeleteLogin({ logins, page }) {
+  const sent = [];
+  let idx = 0;
+  let reloaded = false;
+  return class FakeWS {
+    static sent = sent;
+    static wasReloaded() { return reloaded; }
+    constructor(url) {
+      this.url = url;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      sent.push(msg);
+      const expr = msg.params?.expression ?? '';
+      let value;
+      if (expr.includes('location.origin')) {
+        value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
+      } else if (expr.includes('location.reload')) {
+        reloaded = true;
+        value = JSON.stringify('reloaded');
+      } else if (expr.includes('/api/videos/')) {
+        const ids = JSON.parse(expr.match(/for \(const id of (\[.*?\])\)/s)[1]);
+        value = JSON.stringify({ results: page(ids) });
+      } else if (expr.includes('auth0spajs')) {
+        value = JSON.stringify(logins[Math.min(idx++, logins.length - 1)]);
+      } else {
+        throw new Error(`unerwartet: ${expr.slice(0, 60)}`);
+      }
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: msg.id, result: { result: { value } } }) }));
+    }
+    close() {}
+  };
+}
+
+test('A1l: abgelaufenes Token lädt neu und löscht danach', async () => {
+  const jobs = [{ id: 1, video: 'AbC1234567-_XY', campaign: 'c1', shortId: 's1' }];
+  const { execFn, calls } = fakeExecA1l({ exported: jobs });
+  const { fetchFn, calls: web } = fakeFetch();
+  const expired = { hasToken: true, expiresAt: Math.floor(NOW / 1000) + 30 };
+  const fresh = { hasToken: true, expiresAt: Math.floor(NOW / 1000) + 3600 };
+  const seen = [];
+  const WS = fakeWSDeleteLogin({ logins: [expired, fresh], page: (ids) => { seen.push(...ids); return ids.map((video) => ({ video, status: 200, body: 'OK' })); } });
+  const out = logger();
+  const code = await runJobs({ ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, nowMs: NOW, waitMs: 100, pollMs: 5, ...out });
+  assert.equal(code, 0);
+  assert.ok(WS.wasReloaded());
+  assert.deepEqual(seen, ['AbC1234567-_XY']);
+  assert.ok(calls.some((c) => c.argv[c.argv.length - 1] === 'queue-report'));
+  assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+  assert.ok(web.some((c) => c.url.includes('/json/close/')));
+});
+
+test('A1l: weiterhin abgelaufen meldet air-login-fehlt ohne Löschung', async () => {
+  const jobs = [{ id: 1, video: 'AbC1234567-_XY', campaign: 'c1', shortId: 's1' }];
+  const { execFn, calls } = fakeExecA1l({ exported: jobs });
+  const { fetchFn, calls: web } = fakeFetch();
+  const expired = { hasToken: true, expiresAt: Math.floor(NOW / 1000) - 10 };
+  let deleted = 0;
+  const WS = fakeWSDeleteLogin({ logins: [expired, expired], page: (ids) => { deleted += ids.length; return []; } });
+  const out = logger();
+  const code = await runJobs({ ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, nowMs: NOW, waitMs: 100, pollMs: 5, ...out });
+  assert.notEqual(code, 0);
+  assert.equal(deleted, 0);
+  assert.ok(calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+  assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'queue-report'));
+  assert.ok(web.some((c) => c.url.includes('/json/close/')));
+});
+
+test('A1l: 401 beim Löschen meldet air-login-fehlt ohne Versuch', async () => {
+  const jobs = [{ id: 1, video: 'AbC1234567-_XY', campaign: 'c1', shortId: 's1' }];
+  const { execFn, calls } = fakeExecA1l({ exported: jobs });
+  const { fetchFn } = fakeFetch();
+  const fresh = { hasToken: true, expiresAt: Math.floor(NOW / 1000) + 3600 };
+  const WS = fakeWSDeleteLogin({ logins: [fresh], page: (ids) => ids.map((video) => ({ video, status: 401, body: 'unauthorized' })) });
+  const out = logger();
+  const code = await runJobs({ ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, nowMs: NOW, ...out });
+  assert.notEqual(code, 0);
+  assert.ok(calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+  assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'queue-report'));
+});
+
+test('A1l: CDP-unerreichbar bei Login-Prüfung meldet air-chrome-fehlt', async () => {
+  const { execFn, calls } = fakeExecA1l({ exported: [] });
+  const { fetchFn } = fakeFetch({ failAll: true });
+  const WS = fakeWSLogin({ login: { hasToken: true, expiresAt: 1 } });
+  const fs = memFs();
+  const out = logger();
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, ...out,
+  });
+  assert.notEqual(code, 0);
+  assert.ok(calls.some((c) => c.argv[c.argv.length - 1] === 'air-chrome-fehlt'));
 });

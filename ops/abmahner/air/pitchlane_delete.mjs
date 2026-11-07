@@ -6,11 +6,17 @@
 // melden. Nur Runtime.evaluate, kein Fetch.enable (crasht Chrome 155+).
 // Nie DELETE /api/campaigns/<id>/videos.
 import { execFile } from 'node:child_process';
+import { readFile as fsRead, writeFile as fsWrite, mkdir as fsMkdir } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 
 export const ID_RE = /^[A-Za-z0-9_-]{10,40}$/;
 const CAMPAIGNS_URL = 'https://app.pitchlane.com/campaigns';
 const READY_ORIGIN = 'https://app.pitchlane.com';
 const DELETE_GAP_MS = 250;
+const LOGIN_CHECK_GAP_MS = 24 * 3600 * 1000;
+const defaultFs = { readFile: fsRead, writeFile: fsWrite, mkdir: fsMkdir };
+const defaultLoginStatePath = () => path.join(os.homedir(), 'ac-video-worker/data/abmahner-pitchlane-login.json');
 
 function defaultExec(argv, { input } = {}) {
   return new Promise((resolve) => {
@@ -39,6 +45,25 @@ function deleteExpression(videos) {
 }
 
 const READY_EXPR = `JSON.stringify({ origin: location.origin, ready: document.readyState })`;
+
+// Meldet nur, ob ein Dashboard-Token da und gültig ist; das Token selbst nie.
+const LOGIN_EXPR = `(() => {
+  const key = Object.keys(localStorage).find((k) => k.includes('auth0spajs') && k.includes('dashboard'));
+  let expiresAt = null;
+  try {
+    const body = key ? JSON.parse(localStorage.getItem(key)).body : null;
+    expiresAt = body && typeof body.expiresAt === 'number' ? body.expiresAt : null;
+  } catch { expiresAt = null; }
+  return JSON.stringify({ hasToken: key != null, expiresAt });
+})()`;
+
+const RELOAD_EXPR = `(() => { location.reload(); return JSON.stringify('reloaded'); })()`;
+
+function tokenOk(login, nowMs, marginMs = 60000) {
+  const exp = login?.expiresAt;
+  if (login?.hasToken !== true || typeof exp !== 'number') return false;
+  return (exp > 1e12 ? exp : exp * 1000) > nowMs + marginMs;
+}
 
 async function evaluateTab(WSClass, debuggerUrl, expression) {
   const ws = new WSClass(debuggerUrl);
@@ -70,7 +95,76 @@ async function waitForReady(WSClass, debuggerUrl, waitMs, pollMs) {
   }
 }
 
-export async function runJobs({ ssh, cdp = 'http://127.0.0.1:9222', execFn = defaultExec, fetchFn = fetch, WS = WebSocket, log = console.log, err = console.error, waitMs = 30000, pollMs = 500 }) {
+async function checkIdleLogin({ parts, execFn, fetchFn, WS, cdp, waitMs, pollMs, loginStatePath, nowMs, fsOps, log, err }) {
+  let last = 0;
+  try {
+    const raw = JSON.parse(await fsOps.readFile(loginStatePath, 'utf8'));
+    if (typeof raw?.checked_at === 'number') last = raw.checked_at;
+  } catch {
+    last = 0;
+  }
+  if (nowMs - last < LOGIN_CHECK_GAP_MS) {
+    log('pitchlane_delete: keine offenen Aufträge');
+    return 0;
+  }
+  let tab;
+  try {
+    const opened = await fetchFn(`${cdp}/json/new?${encodeURIComponent(CAMPAIGNS_URL)}`, { method: 'PUT' });
+    tab = await opened.json();
+  } catch {
+    const done = await execFn([...parts, 'air-chrome-fehlt']);
+    if (done.code !== 0) {
+      err(`pitchlane_delete: air-chrome-fehlt scheiterte (Code ${done.code})`);
+    } else {
+      err('pitchlane_delete: Chrome nicht geöffnet – Meldung gesendet');
+    }
+    return 1;
+  }
+  if (!tab?.id || !tab?.webSocketDebuggerUrl) {
+    try {
+      if (tab?.id) await fetchFn(`${cdp}/json/close/${tab.id}`);
+    } catch {
+      err('pitchlane_delete: Tab ließ sich nicht schließen');
+    }
+    err('pitchlane_delete: Chrome-Tab ohne Debugger – Login ungeprüft');
+    return 0;
+  }
+  let login = null;
+  try {
+    await waitForReady(WS, tab.webSocketDebuggerUrl, waitMs, pollMs);
+    login = await evaluateTab(WS, tab.webSocketDebuggerUrl, LOGIN_EXPR);
+  } catch (error) {
+    err(`pitchlane_delete: Login-Prüfung scheiterte (${error.message})`);
+    return 0;
+  } finally {
+    try {
+      await fetchFn(`${cdp}/json/close/${tab.id}`);
+    } catch {
+      err('pitchlane_delete: Tab ließ sich nicht schließen');
+    }
+  }
+  try {
+    await fsOps.mkdir(path.dirname(loginStatePath), { recursive: true });
+    await fsOps.writeFile(loginStatePath, JSON.stringify({ checked_at: nowMs }));
+  } catch (error) {
+    err(`pitchlane_delete: Login-Stempel scheiterte (${error.message})`);
+  }
+  const exp = login?.expiresAt;
+  const ok = login?.hasToken === true && typeof exp === 'number' && (exp > 1e12 ? exp : exp * 1000) > nowMs;
+  if (!ok) {
+    const done = await execFn([...parts, 'air-login-fehlt']);
+    if (done.code !== 0) {
+      err(`pitchlane_delete: air-login-fehlt scheiterte (Code ${done.code})`);
+    } else {
+      err('pitchlane_delete: Chrome nicht bei Pitchlane eingeloggt – Meldung gesendet');
+    }
+    return 1;
+  }
+  log('pitchlane_delete: keine offenen Aufträge');
+  return 0;
+}
+
+export async function runJobs({ ssh, cdp = 'http://127.0.0.1:9222', execFn = defaultExec, fetchFn = fetch, WS = WebSocket, log = console.log, err = console.error, waitMs = 30000, pollMs = 500, loginStatePath = defaultLoginStatePath(), nowMs = Date.now(), fs: fsOps = defaultFs }) {
   if (!ssh) {
     err('pitchlane_delete: ABMAHNER_SSH fehlt');
     return 1;
@@ -110,8 +204,7 @@ export async function runJobs({ ssh, cdp = 'http://127.0.0.1:9222', execFn = def
         return 1;
       }
     }
-    log('pitchlane_delete: keine offenen Aufträge');
-    return 0;
+    return checkIdleLogin({ parts, execFn, fetchFn, WS, cdp, waitMs, pollMs, loginStatePath, nowMs, fsOps, log, err });
   }
   let tab;
   try {
@@ -136,10 +229,34 @@ export async function runJobs({ ssh, cdp = 'http://127.0.0.1:9222', execFn = def
   }
   try {
     await waitForReady(WS, tab.webSocketDebuggerUrl, waitMs, pollMs);
+    let login = await evaluateTab(WS, tab.webSocketDebuggerUrl, LOGIN_EXPR);
+    if (!tokenOk(login, nowMs)) {
+      await evaluateTab(WS, tab.webSocketDebuggerUrl, RELOAD_EXPR);
+      await waitForReady(WS, tab.webSocketDebuggerUrl, waitMs, pollMs);
+      login = await evaluateTab(WS, tab.webSocketDebuggerUrl, LOGIN_EXPR);
+      if (!tokenOk(login, nowMs)) {
+        const done = await execFn([...parts, 'air-login-fehlt']);
+        if (done.code !== 0) {
+          err(`pitchlane_delete: air-login-fehlt scheiterte (Code ${done.code})`);
+        } else {
+          err('pitchlane_delete: Chrome nicht bei Pitchlane eingeloggt – Meldung gesendet');
+        }
+        return 1;
+      }
+    }
     const byVideo = new Map(valid.map((job) => [job.video, job.id]));
     const answer = await evaluateTab(WS, tab.webSocketDebuggerUrl, deleteExpression(valid.map((job) => job.video)));
     if (answer?.error === 'not-logged-in') {
       err('pitchlane_delete: Chrome nicht bei Pitchlane eingeloggt – nichts gelöscht');
+      return 1;
+    }
+    if ((answer?.results ?? []).some((r) => r?.status === 401)) {
+      const done = await execFn([...parts, 'air-login-fehlt']);
+      if (done.code !== 0) {
+        err(`pitchlane_delete: air-login-fehlt scheiterte (Code ${done.code})`);
+      } else {
+        err('pitchlane_delete: Pitchlane-Token abgelaufen – Meldung gesendet');
+      }
       return 1;
     }
     const seen = new Set();

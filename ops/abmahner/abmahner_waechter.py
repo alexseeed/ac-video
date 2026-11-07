@@ -729,24 +729,24 @@ def _impressum_match(page_text, name, firma):
     core = _firma_core(firma)
     core_words = core.split()
     if core_words:
-        if len(core) >= 4 or len(core_words) >= 2:
+        if len(core_words) >= 2:
             if _contains_sequence(text_words, core_words):
                 return True
         else:
             firma_words = _words(firma)
             legal_here = {w for w in firma_words if w in LEGAL_TOKENS}
-            if legal_here:
-                sole = core_words[0]
-                for i, word in enumerate(text_words):
-                    if word != sole:
-                        continue
-                    neighbours = set()
-                    if i > 0:
-                        neighbours.add(text_words[i - 1])
-                    if i + 1 < len(text_words):
-                        neighbours.add(text_words[i + 1])
-                    if neighbours & legal_here:
-                        return True
+            erlaubt = legal_here or LEGAL_TOKENS  # Einwortkern: Rechtsform muss danebenstehen
+            sole = core_words[0]
+            for i, word in enumerate(text_words):
+                if word != sole:
+                    continue
+                neighbours = set()
+                if i > 0:
+                    neighbours.add(text_words[i - 1])
+                if i + 1 < len(text_words):
+                    neighbours.add(text_words[i + 1])
+                if neighbours & erlaubt:
+                    return True
     name_tokens = [t for t in _words(name) if t not in TITLE_TOKENS and len(t) > 1]
     if len(name_tokens) >= 2 and name_tokens[0] in wordset and name_tokens[-1] in wordset:
         return True
@@ -949,10 +949,7 @@ def _bekannt_tokens(text):
     return tokens
 
 
-def _bekannt_treffer(tokens, zeilen):
-    """Genau eine bekannte Partei: voller Schlüssel enthalten (a) oder Nachname (+Vorname) eindeutig (b)."""
-    if not tokens:
-        return []
+def _bekannt_schluessel(zeilen):
     schluessel = []
     for norm, mails, domains in zeilen:
         if norm == "unbekannt":
@@ -960,6 +957,14 @@ def _bekannt_treffer(tokens, zeilen):
         kandidaten = _bekannt_tokens(norm)
         if kandidaten:
             schluessel.append((kandidaten, mails, domains))
+    return schluessel
+
+
+def _bekannt_treffer(tokens, zeilen):
+    """Genau eine bekannte Partei: voller Schlüssel enthalten (a) oder Nachname (+Vorname) eindeutig (b)."""
+    if not tokens:
+        return []
+    schluessel = _bekannt_schluessel(zeilen)
     voll = list(dict.fromkeys((m, d) for k, m, d in schluessel
                               if _contains_sequence(tokens, k)))
     if len(voll) == 1:
@@ -1655,6 +1660,32 @@ def _betreff_kern(subject):
     return _BETREFF_PRAEFIX_RE.sub("", str(subject or "")).strip()
 
 
+_BETREFF_FIRMA_RE = re.compile(
+    r"((?:[A-ZÄÖÜ][\wäöüß\-]*|&)(?:\s+(?:[A-ZÄÖÜ][\wäöüß\-]*|&)){0,4}"
+    r"\s+(?i:GmbH|UG|e\.K\.?|EK|GbR|OHG|KG|AG))(?![\wäöüß])")
+
+
+def _firma_im_betreff(subject):
+    """Firmenname mit Rechtsform aus dem Betreff (erste nicht-eigene)."""
+    for treffer in _BETREFF_FIRMA_RE.finditer(subject or ""):
+        kandidat = treffer.group(1)
+        if kandidat and not _ist_wir("", kandidat):
+            return kandidat
+    return ""
+
+
+def _betreff_firma_anwenden(subject, persons):
+    """Betreff-Firmenname ersetzt Geminis Kurzform derselben Firma (Beleg und Schlüssel)."""
+    firma = _firma_im_betreff(subject)
+    if not firma:
+        return
+    voll = set(_firma_core(firma).split())
+    for person in persons:
+        kurz = set(_firma_core(person.get("firma")).split())
+        if kurz and kurz <= voll:
+            person["firma"] = firma
+
+
 def _auto_schluessel(activity):
     """Auto-Sperre nur bei Stichwort im Betreffkern; Urheber-Hinweis nie."""
     kern = _falte(_betreff_kern(activity.get("subject")))
@@ -1663,8 +1694,20 @@ def _auto_schluessel(activity):
     return ZWEI_SCHLUESSEL_RE.search(kern) is not None
 
 
+def _nachname_im_betreff(tokens, zeilen):
+    """True, wenn ein Betreff-Wort genau ein bekannter Nachname ist (≥4, eindeutig)."""
+    schluessel = _bekannt_schluessel(zeilen)
+    for wort in set(tokens):
+        if len(wort) < 4:
+            continue
+        parteien = {(m, d) for k, m, d in schluessel if k[-1] == wort}
+        if len(parteien) == 1:
+            return True
+    return False
+
+
 def _bekannte_partei_im_betreff(cfg, betreff, con=None):
-    """True, wenn genau eine bekannte Partei zum Betreff passt (a/b-Abgleich)."""
+    """True, wenn genau eine bekannte Partei zum Betreff passt (a/b-Abgleich, Nachname)."""
     if cfg is None:
         return False
     tokens = _bekannt_tokens(betreff)
@@ -1676,7 +1719,7 @@ def _bekannte_partei_im_betreff(cfg, betreff, con=None):
     finally:
         if con is None:
             conn.close()
-    return bool(_bekannt_treffer(tokens, zeilen))
+    return bool(_bekannt_treffer(tokens, zeilen)) or _nachname_im_betreff(tokens, zeilen)
 
 
 def _rueckfall_anlass(activity, cfg=None, con=None):
@@ -1867,6 +1910,7 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     base = {"id": activity.get("id"), "subject": activity.get("subject"),
             "date": activity.get("date_created")}
     persons = _relevant_persons(result)
+    _betreff_firma_anwenden(activity.get("subject"), persons)
     if not persons:
         anlass = _rueckfall_anlass(activity, cfg, con)
         if anlass and not dry_run:
@@ -1950,7 +1994,8 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
         if not offen:
             return "eindeutig"
     fraglich = [r for r in offen if not r.get("bekannt")]
-    if fraglich and not dry_run:
+    if (fraglich and not dry_run
+            and not _bekannte_partei_im_betreff(cfg, activity.get("subject"), con)):
         keys = [f"unklar:{_norm_party(r)}" for r in fraglich]
         if any(_frage_faellig(con, key) for key in keys):
             _frage_stellen(con, clients, keys, _unklar_text(cfg, fraglich))

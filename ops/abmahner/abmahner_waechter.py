@@ -692,13 +692,18 @@ def _domain_usable(domain, cfg=None):
     return bool(domain) and domain not in FREEMAIL and not _excluded_domain(domain, cfg)
 
 
-def _clean_mails(values, cfg=None):
+def _clean_mails(values, cfg=None, clients=None, con=None):
     mails = []
     for raw in values or []:
         mail = str(raw or "").strip().lower()
         if not MAIL_RE.match(mail):
             continue
-        if _excluded_domain(mail.rsplit("@", 1)[1], cfg):
+        domain = mail.rsplit("@", 1)[1]
+        if domain in FREEMAIL:
+            if mail not in mails:
+                mails.append(mail)
+            continue
+        if _domain_verworfen(cfg, clients, domain, con):
             continue
         if mail not in mails:
             mails.append(mail)
@@ -843,6 +848,17 @@ def _domain_rolle(cfg, clients, domain, con=None):
 def _ist_eigene_domain(cfg, clients, domain, con=None):
     """Eigene Domain: Liste/Env oder Impressum nennt uns; 7 Tage gecacht."""
     return _domain_rolle(cfg, clients, domain, con) == "eigen"
+
+
+def _domain_verworfen(cfg, clients, domain, con=None):
+    """True, wenn die Domain nie Beleg sein darf (Liste/Label/Impressum-Rolle)."""
+    if not domain or domain in FREEMAIL:
+        return True
+    if _excluded_domain(domain, cfg):
+        return True
+    if clients is None:
+        return False
+    return bool(_domain_rolle(cfg, clients, domain, con))
 
 
 def _crm_such_anfrage(query):
@@ -1007,24 +1023,24 @@ def _bekannt_treffer(tokens, zeilen):
     return []
 
 
-def _bekannte_werte(cfg, name, firma, con=None):
+def _bekannte_werte(cfg, name, firma, con=None, clients=None):
     """Belegte Werte bekannter Parteien (a/b-Abgleich über Firma und Name) plus Treffer-Kennzeichen."""
     conn = con if con is not None else open_state(cfg["STATE_DIR"])
     try:
         zeilen = conn.execute("SELECT norm_partei, mails_json, domains_json FROM known_parties").fetchall()
+        mails, domains, gefunden = [], [], False
+        for text in (firma, name):
+            for treffer_m, treffer_d in _bekannt_treffer(_bekannt_tokens(text), zeilen):
+                gefunden = True
+                mails += json.loads(treffer_m)
+                domains += json.loads(treffer_d)
+        mails = _clean_mails(mails, cfg, clients, conn)
+        domains = [d for d in dict.fromkeys(_norm_domain(d) for d in domains)
+                   if not _domain_verworfen(cfg, clients, d, conn)]
+        return mails, domains, gefunden
     finally:
         if con is None:
             conn.close()
-    mails, domains, gefunden = [], [], False
-    for text in (firma, name):
-        for treffer_m, treffer_d in _bekannt_treffer(_bekannt_tokens(text), zeilen):
-            gefunden = True
-            mails += json.loads(treffer_m)
-            domains += json.loads(treffer_d)
-    mails = _clean_mails(mails, cfg)
-    domains = [d for d in dict.fromkeys(_norm_domain(d) for d in domains)
-               if _domain_usable(d, cfg)]
-    return mails, domains, gefunden
 
 
 def _bekannt_speichern(con, norm, mails, domains, quelle):
@@ -1052,21 +1068,21 @@ def prove_person(cfg, clients, person, con=None):
     if (not name.strip() and not firma.strip()) or _ist_wir(name, firma):
         return {"name": name, "firma": firma, "mails": [], "domains": [],
                 "candidates": [], "bekannt": False}
-    mails = _clean_mails(person.get("mails"), cfg)
-    bekannt_mails, bekannt_domains, bekannt = _bekannte_werte(cfg, name, firma, con)
+    mails = _clean_mails(person.get("mails"), cfg, clients, con)
+    bekannt_mails, bekannt_domains, bekannt = _bekannte_werte(cfg, name, firma, con, clients)
     if bekannt:
         mails = sorted(set(mails) | set(bekannt_mails))
         domains = set(bekannt_domains)
         for mail in mails:
             dom = _norm_domain(mail.rsplit("@", 1)[1])
-            if _domain_usable(dom, cfg):
+            if not _domain_verworfen(cfg, clients, dom, con):
                 domains.add(dom)
         return {"name": name, "firma": firma, "mails": mails,
                 "domains": sorted(domains), "candidates": [], "bekannt": True}
     domains = set()
     for mail in mails:
         dom = _norm_domain(mail.rsplit("@", 1)[1])
-        if _domain_usable(dom, cfg):
+        if not _domain_verworfen(cfg, clients, dom, con):
             domains.add(dom)
     if any(m.rsplit("@", 1)[1] in FREEMAIL for m in mails):
         return {"name": name, "firma": firma, "mails": mails,
@@ -1106,7 +1122,7 @@ def prove_person(cfg, clients, person, con=None):
         if domain in seen or domain in domains or _is_platform_host(domain):
             continue
         seen.add(domain)
-        if _domain_rolle(cfg, clients, domain, con):
+        if _domain_verworfen(cfg, clients, domain, con):
             continue  # eigene oder Rechtsberufs-Domain: nie Beleg, nie Frage
         _, seiten = _impressum_seiten(clients, domain)
         ok = any(_impressum_match(page, name, firma) for page in seiten)
@@ -1477,15 +1493,23 @@ def _sperren(cfg, clients, activity, record):
     _crm_sperren(cfg, clients, activity, record)
 
 
-def _sperren_filter(entry, cfg=None):
-    mails = _clean_mails(entry.get("mails") if isinstance(entry.get("mails"), list) else [], cfg)
+def _sperren_filter(entry, cfg=None, clients=None, con=None):
+    mails = _clean_mails(entry.get("mails") if isinstance(entry.get("mails"), list) else [],
+                         cfg, clients, con)
     domains = []
     raw_domains = entry.get("domains") if isinstance(entry.get("domains"), list) else []
     for raw in raw_domains:
         domain = _norm_domain(raw)
-        if _domain_usable(domain, cfg) and not _is_platform_host(domain) and domain not in domains:
+        if not _domain_verworfen(cfg, clients, domain, con) \
+                and not _is_platform_host(domain) and domain not in domains:
             domains.append(domain)
     return mails, domains
+
+
+def _rohe_werte(entry):
+    mails = entry.get("mails") if isinstance(entry.get("mails"), list) else []
+    domains = entry.get("domains") if isinstance(entry.get("domains"), list) else []
+    return len(mails) + len(domains)
 
 
 def sperren(cfg, clients, path, dry_run=False):
@@ -1501,7 +1525,13 @@ def sperren(cfg, clients, path, dry_run=False):
     if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
         print("abmahner-waechter: Sperrdatei ungültig", file=sys.stderr)
         return 2
-    jobs = [(e.get("partei") or "Unbekannt", e.get("beleg") or "", *_sperren_filter(e, cfg)) for e in entries]
+    jobs, verworfen = [], 0
+    for e in entries:
+        mails, domains = _sperren_filter(e, cfg, clients, None)
+        verworfen += _rohe_werte(e) - len(mails) - len(domains)
+        jobs.append((e.get("partei") or "Unbekannt", e.get("beleg") or "", mails, domains))
+    if verworfen:
+        print(f"abmahner-waechter: {verworfen} Werte verworfen", file=sys.stderr)
     if dry_run:
         print(json.dumps({"eintraege": len(jobs), "mails": sum(len(m) for _, _, m, _ in jobs),
                           "domains": sum(len(d) for _, _, _, d in jobs)}))
@@ -1525,7 +1555,7 @@ def sperren(cfg, clients, path, dry_run=False):
         con.close()
 
 
-def known_import(cfg, path):
+def known_import(cfg, path, clients=None, con=None):
     """Einmal-Import bekannter Abmahner; Format wie sperren --datei."""
     try:
         with open(path, encoding="utf-8") as handle:
@@ -1537,18 +1567,22 @@ def known_import(cfg, path):
     if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
         print("abmahner-waechter: Importdatei ungültig", file=sys.stderr)
         return 2
-    con = open_state(cfg["STATE_DIR"])
+    conn = con if con is not None else open_state(cfg["STATE_DIR"])
     try:
-        count = 0
+        count, verworfen = 0, 0
         for entry in entries:
             partei = entry.get("partei") or "Unbekannt"
-            mails, domains = _sperren_filter(entry, cfg)
+            mails, domains = _sperren_filter(entry, cfg, clients, conn)
+            verworfen += _rohe_werte(entry) - len(mails) - len(domains)
             if not mails and not domains:
                 continue
-            _bekannt_speichern(con, _norm_party({"firma": partei}), mails, domains, "import")
+            _bekannt_speichern(conn, _norm_party({"firma": partei}), mails, domains, "import")
             count += 1
     finally:
-        con.close()
+        if con is None:
+            conn.close()
+    if verworfen:
+        print(f"abmahner-waechter: {verworfen} Werte verworfen", file=sys.stderr)
     print(json.dumps({"parteien": count}))
     return 0
 
@@ -2449,7 +2483,7 @@ def main(argv=None, env=None):
         if flag_err:
             print(f"abmahner-waechter: {flag_err}", file=sys.stderr)
             return 2
-        return known_import(cfg, path)
+        return known_import(cfg, path, clients)
     if command == "totmann":
         return totmann(cfg, clients)
     if command == "air-login-fehlt":

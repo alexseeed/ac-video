@@ -61,6 +61,8 @@ class FakeClients:
         return page, skip + limit < len(self.activities)
 
     def crm_lead_search(self, query):
+        if getattr(self, "crm_search_fail", None):
+            raise self.crm_search_fail
         return self.leads.get(query, [])
 
     def crm_lead_set_status(self, lead_id, status_id, legal_field=None, legal_value=None):
@@ -4174,6 +4176,68 @@ class A1mUnklarSinnvoll(Base):
         self.assertEqual(len(self.clients.alerts), 1)
         self.assertIn("eine dieser Websites", self.clients.alerts[0])
         self.assertEqual(self.clients.alerts[0].count(".example"), 3)
+
+
+class A1mCrmSucheRobust(Base):
+    def test_kandidatensuche_400_bleibt_leer_ohne_fehler(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("c9", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Spezial", "Müller Spezial GmbH mahnt ab.")]
+        self.clients.gemini = {"c9": gemini_fall(
+            "abmahnung", person("abmahner", firma="Müller Spezial GmbH"))}
+        self.clients.crm_search_fail = w.StepError("crm", "CRM-Leadsuche: HTTP 400")
+        self.clients.grounding = {"Müller": ["spezial.example"]}
+        self.clients.pages = {
+            "https://spezial.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Müller Spezial GmbH, Berlin</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(finding["domains"], ["spezial.example"])
+
+    def test_sonderzeichen_werden_bereinigt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        firma = 'Müller "Spezial" GmbH (Berlin)'
+        self.clients.activities = [
+            act("c8", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Spezial", "Spezial GmbH mahnt ab.")]
+        self.clients.gemini = {"c8": gemini_fall(
+            "abmahnung", person("abmahner", firma=firma))}
+        self.clients.leads = {"Müller Spezial GmbH Berlin": [
+            {"url": "https://spezial.example"}]}
+        self.clients.pages = {
+            "https://spezial.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Müller Spezial, Berlin</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(finding["domains"], ["spezial.example"])
+
+    def test_sperrpfad_400_bleibt_fehler(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.cfg["CRM_BLOCK_STATUS_ID"] = "status_gesperrt_fixture"
+        self.clients.activities = [
+            act("c7", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Firma C", "Firma C GmbH mahnt ab.")]
+        self.clients.gemini = {"c7": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma C GmbH",
+                                mails=["c@firma-c.example"]))}
+        self.clients.crm_search_fail = w.StepError("crm", "CRM-Leadsuche: HTTP 400")
+        self.assertEqual(w.run(self.cfg, self.clients), 1)
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            rows = con.execute("SELECT partei FROM pending_blocks").fetchall()
+        finally:
+            con.close()
+        self.assertEqual(rows, [("Firma C GmbH",)])
 
 
 if __name__ == "__main__":

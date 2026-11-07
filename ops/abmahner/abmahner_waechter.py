@@ -823,10 +823,24 @@ def _ist_eigene_domain(cfg, clients, domain, con=None):
             conn.close()
 
 
+def _crm_such_anfrage(query):
+    """Abfrage-Sonderzeichen entfernen (Volltext-Vorfilter, Exaktheit prüft das Impressum)."""
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s.\-&]", " ", query or "")).strip()
+
+
 def _crm_candidates(clients, name, firma, cfg=None):
     found = []
     for query in dict.fromkeys(q for q in (firma, name) if q):
-        for lead in clients.crm_lead_search(query) or []:
+        sauber = _crm_such_anfrage(query)
+        if not sauber:
+            continue
+        try:
+            treffer = clients.crm_lead_search(sauber) or []
+        except Exception as err:
+            if _error_step(err) == "crm" and "HTTP 400" in str(err):
+                continue  # eine kaputte Kandidaten-Anfrage: nur diese Quelle leer
+            raise
+        for lead in treffer:
             if not isinstance(lead, dict):
                 continue
             for key in ("url", "website"):

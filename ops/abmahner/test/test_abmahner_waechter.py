@@ -3976,5 +3976,20 @@ class A1mAbmahntextNurKandidaten(Base):
         self.assertEqual(record["domains"], [])
 
 
+class A1mGeminiDeterministisch(Base):
+    def test_temperature_null(self):
+        gesehen = {}
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen["body"] = body
+            return 200, {"candidates": [{"content": {"parts": [{"text": '{"faelle": []}'}]}}]}
+
+        with patch("abmahner_waechter._http_json", fake):
+            w.Clients(self.cfg).gemini_classify("Abmahnung: X\nText")
+        config = gesehen["body"]["generationConfig"]
+        self.assertEqual(config["temperature"], 0)
+        self.assertEqual(config["thinkingConfig"], {"thinkingBudget": 0})
+
+
 if __name__ == "__main__":
     unittest.main()

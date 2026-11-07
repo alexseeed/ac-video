@@ -378,6 +378,7 @@ class Clients:
         status, data = _http_step("gemini", "POST", url, {"x-goog-api-key": self.cfg["GEMINI_API_KEY"]},
                                   {"contents": [{"parts": [{"text": prompt}]}],
                                    "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema,
+                                                        "temperature": 0,
                                                         "thinkingConfig": {"thinkingBudget": 0}}},
                                   timeout=120)
         if status != 200:

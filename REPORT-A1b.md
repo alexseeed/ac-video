@@ -606,3 +606,54 @@ kleinste Korrektur (TDD, 10 Commits, nur Stdlib).
   ae-Umschrift („Rechtsanwaelte“) faltet nicht;
   Firmenwortliste endlich (sichere Richtung: fragt
   eher).
+
+## A1r Rollenprüfung auch für Mail-Domains (Trockenlauf 10) (ff2377c → HEAD)
+
+- Befund: „AW: Unvollständige Abmahnung - Seiten 4
+  bis 6 fehlen“ belegte `certalege.eu` (Kanzlei
+  CERTA LEGE) weiter als eindeutig — Gemini
+  lieferte `henkel@certalege.eu` als Abmahner-Mail,
+  Mail-Domains belegten direkt ohne die
+  Impressum-Rollenprüfung (lief nur für
+  Kandidaten-Domains).
+- Fix an der gemeinsamen Ursache: neue Stelle
+  `_domain_verworfen` (Env-/feste Listen,
+  Label-Muster via `_excluded_domain`,
+  Impressum-Rolle `eigen`/`recht` via
+  `_domain_rolle` mit 7-Tage-Cache). Jede Domain
+  aus Mail, Abmahntext, Kandidat oder
+  `known_parties` läuft hindurch (`_clean_mails`,
+  `_bekannte_werte`, Kandidaten-Schleife,
+  `_sperren_filter`). Rolle `eigen`/`recht` →
+  Domain und alle Mails dieser Domain verworfen
+  (nie Beleg, nie Sperre, nie Löschung).
+  Freemail-Mails bleiben gültig (keine
+  Domainprüfung, keine Kandidatensuche).
+- `sperren --datei` und `known-import` (jetzt
+  mit Clients) wenden dieselbe Prüfung an;
+  verworfene Werte nur als Anzahl auf stderr
+  (`N Werte verworfen`, keine Werte).
+  `known-import` ohne Clients bleibt
+  listen-basiert (Altaufrufe/Tests).
+- Tests: 5 neu (`A1rMailDomainRolle`, erst rot:
+  2 FAIL + 1 ERROR, 2 Gegenproben grün):
+  Anwalts-Mail nicht belegt (Cache `recht`),
+  normale Firmenmail belegt, Env-eigene Mail
+  verworfen ohne Abruf, sperren/known-import
+  verwerfen + melden Anzahl ohne Werte. Zwei
+  alte Tests isoliert (Cache vorbefüllt, Zweck
+  unverändert): A1e-Timeout-Zähler,
+  A1m-bekannt-ohne-Suche.
+  `python3 -m unittest discover -s
+  ops/abmahner/test` 238/238, `node --test
+  ops/abmahner/test/pitchlane_delete.test.mjs`
+  18/18. Controller: nichts zu tun (kein
+  Re-Import; alte Cache-Zeilen gelten bis TTL;
+  Nachtrag mit eigen/recht-Werten meldet Anzahl
+  auf stderr). Ungeprüft: echte
+  Trockenlauf-10-Wiederholung. Restrisiko:
+  Erstkontakt je Mail-Domain löst
+  Impressum-Abrufe aus (dann 7 Tage Cache);
+  ae-Umschrift faltet weiter nicht;
+  ungültige Importwerte zählen in der Anzahl
+  mit.

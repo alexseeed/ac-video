@@ -559,3 +559,50 @@ kleinste Korrektur (TDD, 10 Commits, nur Stdlib).
   trifft auch Firmen-Schlusswort („Consulting“),
   Eindeutigkeit schützt nur vor Mehrdeutigkeit, nicht
   vor Zufallswörtern.
+
+## A1q Befunde aus Trockenlauf 9 (45d4a33 → HEAD)
+
+- Befund 1 (Anwaltsdomain belegt): „AW:
+  Unvollständige Abmahnung - Seiten 4 bis 6 fehlen“
+  belegte `certalege.eu` (Kanzlei CERTA LEGE,
+  gegnerischer Anwalt) als eindeutig — das
+  Domain-Label-Muster kennt diesen Namen nicht. Jetzt
+  trägt jede Kandidaten- und Abmahntext-Domain eine
+  Rolle aus einer Stelle (`_domain_rolle`, wie
+  bisher Eigen-Domain): Nennt das (gefaltete)
+  Impressum `Rechtsanwalt|Rechtsanwältin|…|Kanzlei|…
+  |Notar|Inkasso|zugelassen bei` (Wortgrenzen), gilt
+  sie als Rechtsberufs-Domain und wird wie eine
+  eigene übersprungen — nie Beleg, nie Frage, also
+  auch nie Sperre und nie Löschung. Die Rolle steht
+  7 Tage in `domain_owner_cache` (neue Spalte
+  `rolle`: `recht`; Alt-DBs per ALTER migriert);
+  `_ist_eigene_domain` delegiert dorthin.
+- Befund 2 (Firmen-Schlusswort als Nachname):
+  `_nachname_im_betreff` nahm `k[-1]` jedes
+  Schlüssels, auch „consulting“ aus Firmen — fast
+  jeder Kanzlei-Betreff enthält „Heeg Consulting
+  GmbH“. Jetzt zählen nur Personen-Schlüssel
+  (mind. 2 Wörter, kein Rechtsformrest, Schlusswort
+  nicht in der Firmenwortliste); Firmenwörter und
+  eigene Namensteile sind nie Nachname, und die
+  Betreff-Tokens werden vorher um „Heeg Consulting
+  GmbH“ bereinigt. „Chrometrix Consulting GmbH“
+  allein fragt wieder; „Budow“ schweigt weiter.
+- Tests: 3 neu (`A1qRechtsberufDomain`,
+  `A1qPersonenNachname`, beide Befunde erst rot,
+  Guard grün): `python3 -m unittest discover -s
+  ops/abmahner/test` 233/233, `node --test
+  ops/abmahner/test/pitchlane_delete.test.mjs` 18/18.
+  Controller: kein Re-Import nötig; vor-A1q-
+  Cache-Zeilen ohne Rolle gelten bis TTL-Ablauf —
+  bei Bedarf `DELETE FROM domain_owner_cache
+  WHERE domain='certalege.eu'`. Ungeprüft: echte
+  Trockenlauf-9-Wiederholung mit den Live-Daten.
+  Restrisiko: Mails an Rechtsberufs-Domains ohne
+  Label-Treffer belegen weiter (kein Impressum-
+  Abruf je Mail); Nachtrag-Sperre prüft keine
+  Impressum-Rolle (manuell geprüfter Pfad);
+  ae-Umschrift („Rechtsanwaelte“) faltet nicht;
+  Firmenwortliste endlich (sichere Richtung: fragt
+  eher).

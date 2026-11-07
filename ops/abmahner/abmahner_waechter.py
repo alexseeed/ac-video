@@ -186,6 +186,7 @@ def open_state(state_dir):
     if "rolle" not in {row[1] for row in con.execute("PRAGMA table_info(domain_owner_cache)").fetchall()}:
         con.execute("ALTER TABLE domain_owner_cache ADD COLUMN rolle TEXT NOT NULL DEFAULT ''")
     con.execute("CREATE TABLE IF NOT EXISTS known_parties(norm_partei TEXT PRIMARY KEY, mails_json TEXT NOT NULL, domains_json TEXT NOT NULL, quelle TEXT NOT NULL, since TEXT NOT NULL)")
+    con.execute("CREATE TABLE IF NOT EXISTS zweitdomain_cache(d TEXT NOT NULL, z TEXT NOT NULL, is_zweit INTEGER NOT NULL, checked_at TEXT NOT NULL, PRIMARY KEY(d,z))")
     con.commit()
     return con
 
@@ -446,6 +447,14 @@ class Clients:
             return err.code  # Status ist Datum: Aufrufer vergleichen gegen 404
         except Exception:
             return None  # Netzfehler: Aufrufer werten None als Fehler (ungleich 404)
+
+    def http_final_url(self, url, timeout=HTTP_FETCH_BUDGET):
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0 abmahner-waechter"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.geturl() or url
+        except Exception:
+            return url  # nur Zweitdomain-Abgleich: Fehler heißt „kein Beleg", nie Abbruch
 
     def instantly_block(self, value):
         status, data = _http_step("instantly", "POST", "https://api.instantly.ai/api/v2/block-lists-entries",
@@ -787,15 +796,21 @@ def _impressum_urls(home_html, domain):
     return urls
 
 
-def _impressum_seiten(clients, domain):
-    """Startseite und nicht-leere Impressum-Seiten einer Domain."""
+def _impressum_seiten_urls(clients, domain):
+    """Startseite und (URL, nicht-leere Impressum-Seite) einer Domain."""
     home = clients.http_get(f"https://{domain}") or clients.http_get(f"http://{domain}")
-    seiten = []
+    fund = []
     for url in _impressum_urls(home, domain):
         page = clients.http_get(url)
         if page:
-            seiten.append(page)
-    return home, seiten
+            fund.append((url, page))
+    return home, fund
+
+
+def _impressum_seiten(clients, domain):
+    """Startseite und nicht-leere Impressum-Seiten einer Domain."""
+    home, fund = _impressum_seiten_urls(clients, domain)
+    return home, [page for _, page in fund]
 
 
 def impressum_belegt(clients, domain, name, firma):
@@ -865,6 +880,142 @@ def _domain_verworfen(cfg, clients, domain, con=None):
     if clients is None:
         return False
     return bool(_domain_rolle(cfg, clients, domain, con))
+
+
+MAIL_FIND_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+ZWEIT_MAX = 5
+
+
+def _kontakt_urls(home_html, domain):
+    links = [m for m in re.findall(r"""href=["']([^"']+)["']""", home_html or "")
+             if re.search(r"kontakt|contact", m, re.I)]
+    urls = []
+    for link in links[:1]:
+        if link.startswith("http"):
+            urls.append(link)
+        else:
+            urls.append(f"https://{domain}/{link.lstrip('/')}")
+    urls += [f"https://{domain}/kontakt", f"https://{domain}/contact"]
+    return urls
+
+
+def _mails_im_text(text):
+    mails = []
+    for treffer in MAIL_FIND_RE.findall(text or ""):
+        mail = treffer.lower()
+        if mail not in mails:
+            mails.append(mail)
+    return mails
+
+
+def _http_final(clients, url):
+    fn = getattr(clients, "http_final_url", None)
+    if not callable(fn):
+        return url
+    try:
+        return fn(url) or url
+    except Exception:
+        return url
+
+
+def _zweit_cache_lesen(con, d, z):
+    row = con.execute("SELECT is_zweit, checked_at FROM zweitdomain_cache WHERE d=? AND z=?",
+                      (d, z)).fetchone()
+    if not row:
+        return None
+    stamp = _parse_time(row[1])
+    if stamp is None or _now() - stamp >= DOMAIN_OWNER_TTL:
+        return None
+    return bool(row[0])
+
+
+def _zweit_cache_schreiben(con, d, z, is_zweit):
+    con.execute("INSERT INTO zweitdomain_cache(d,z,is_zweit,checked_at) VALUES(?,?,?,?)"
+                " ON CONFLICT(d,z) DO UPDATE SET is_zweit=excluded.is_zweit,"
+                " checked_at=excluded.checked_at",
+                (d, z, 1 if is_zweit else 0, _iso(_now())))
+    con.commit()
+
+
+def _ist_zweitdomain(cfg, clients, d, z, name, firma, d_finale, con):
+    """Zweitdomain-Beleg (7-Tage-Cache): Namensmatch oder gleiche Impressum-URL."""
+    conn = con if con is not None else open_state(cfg["STATE_DIR"])
+    try:
+        cached = _zweit_cache_lesen(conn, d, z)
+        if cached is not None:
+            return cached
+        _, fund = _impressum_seiten_urls(clients, z)
+        if any(_impressum_match(page, name, firma) for _, page in fund):
+            _zweit_cache_schreiben(conn, d, z, True)
+            return True
+        if d_finale and any(_http_final(clients, url) in d_finale for url, _ in fund):
+            _zweit_cache_schreiben(conn, d, z, True)
+            return True
+        _zweit_cache_schreiben(conn, d, z, False)
+        return False
+    finally:
+        if con is None:
+            conn.close()
+
+
+def _zweit_quellseiten(clients, domain):
+    """Start-, erste Impressum- und erste Kontaktseite (max. 3) plus Impressum-Final-URLs."""
+    home = clients.http_get(f"https://{domain}") or clients.http_get(f"http://{domain}")
+    seiten = [home] if home else []
+    finale = set()
+    for url in _impressum_urls(home, domain):
+        page = clients.http_get(url)
+        if page:
+            seiten.append(page)
+            finale.add(_http_final(clients, url))
+            break
+    for url in _kontakt_urls(home, domain):
+        if len(seiten) >= 3:
+            break
+        page = clients.http_get(url)
+        if page:
+            seiten.append(page)
+            break
+    return seiten[:3], finale
+
+
+def _zweitdomains_finden(cfg, clients, record, con=None):
+    """Belegte Zweitdomains [(Z, mails, D)] und Frage-Kandidaten [(Z, D)] eines Records."""
+    name, firma = record.get("name") or "", record.get("firma") or ""
+    belegt = set(record.get("domains") or [])
+    eigene_mails = set(record.get("mails") or [])
+    zweit, fragen, gesehen = [], [], set()
+    for d in record.get("domains") or []:
+        seiten, finale = _zweit_quellseiten(clients, d)
+        gruppen = {}
+        for mail in _mails_im_text(" ".join(seiten)):
+            z = _norm_domain(mail.rsplit("@", 1)[1])
+            if not z or z == d:
+                continue
+            gruppen.setdefault(z, [])
+            if mail not in eigene_mails and mail not in gruppen[z]:
+                gruppen[z].append(mail)
+        for z, mails in gruppen.items():
+            if z in gesehen or z in belegt:
+                continue
+            gesehen.add(z)
+            if z in FREEMAIL or _is_platform_host(z):
+                continue
+            if _domain_verworfen(cfg, clients, z, con):
+                continue  # eigen/recht/ausgeschlossen: weder Sperre noch Frage
+            if len(zweit) >= ZWEIT_MAX:
+                fragen.append((z, d))
+            elif _ist_zweitdomain(cfg, clients, d, z, name, firma, finale, con):
+                zweit.append((z, mails, d))
+            else:
+                fragen.append((z, d))
+    return zweit, fragen
+
+
+def _zweit_frage_text(cfg, partei, z):
+    return (f"Auf der Website von {partei} steht auch {z}. "
+            f"Gehört diese Website ebenfalls zu {partei}? "
+            f"Bitte antworte im Chat mit Ja oder Nein: {_kanzlei_link(cfg)}")
 
 
 def _crm_such_anfrage(query):
@@ -1862,9 +2013,15 @@ def _video_suchen(cfg, clients, record):
 
 
 def _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits):
+    zweit = record.get("zweit") or {}
+
+    def grund(hit):
+        d = zweit.get(hit["value"])
+        return f"Zweitdomain von {d}" if d else hit["reason"]
+
     for hit in ac_hits:
         _protokoll_append(cfg["STATE_DIR"], {"zeit": _iso(_now()), "partei": _party(record),
-                                             "grund": hit["reason"], "wert": hit["value"], "system": "ac-video",
+                                             "grund": grund(hit), "wert": hit["value"], "system": "ac-video",
                                              "kampagne": hit["campaign"], "video_id": hit["video"],
                                              "short_id": hit["shortId"], "status": "beauftragt",
                                              "link": hit["link"]})
@@ -1873,7 +2030,7 @@ def _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits):
         _protokoll_set(cfg["STATE_DIR"], "ac-video", hit["video"], "gelöscht")
     for hit in pl_hits:
         _protokoll_append(cfg["STATE_DIR"], {"zeit": _iso(_now()), "partei": _party(record),
-                                             "grund": hit["reason"], "wert": hit["value"], "system": "pitchlane",
+                                             "grund": grund(hit), "wert": hit["value"], "system": "pitchlane",
                                              "kampagne": hit["campaign"], "video_id": hit["video"],
                                              "short_id": hit["shortId"] or "", "status": "beauftragt",
                                              "link": hit["link"]})
@@ -1881,7 +2038,7 @@ def _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits):
             (video,campaign,short_id,party,reason,value,status,created_at,video_url)
             VALUES(?,?,?,?,?,?,'open',?,?)""",
                     (hit["video"], hit["campaign"], hit["shortId"], _party(record),
-                     hit["reason"], hit["value"], _iso(_now()), hit["link"] or None))
+                     grund(hit), hit["value"], _iso(_now()), hit["link"] or None))
     con.commit()
 
 
@@ -2023,6 +2180,27 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     if proven:
         beleg = str(activity.get("date_created") or "")
         act_id = str(activity.get("id") or "")
+        for record in proven:
+            if record.get("bekannt"):
+                continue  # bekannt bleibt abruffrei; Zweitdomains kamen beim Erstbeleg mit
+            zweit, fragen = _zweitdomains_finden(cfg, clients, record, con)
+            herkunft = record.setdefault("zweit", {})
+            for z, mails, d in zweit:
+                if z not in record["domains"]:
+                    record["domains"].append(z)
+                herkunft.setdefault(z, d)
+                for mail in mails:
+                    if mail not in record["mails"]:
+                        record["mails"].append(mail)
+                    herkunft.setdefault(mail, d)
+            record["domains"] = sorted(record["domains"])
+            if fragen and not dry_run:
+                partei = _party(record)
+                norm = _norm_party(record)
+                for z, _ in fragen:
+                    key = f"zweit:{norm}:{z}"
+                    if _frage_faellig(con, key):
+                        _frage_stellen(con, clients, [key], _zweit_frage_text(cfg, partei, z))
         if not dry_run:
             stamp = _iso(_now())
             for record in proven:
@@ -2450,8 +2628,10 @@ def quittieren(cfg, partei=None, video=None):
             alt = LEGAL_FORMS.sub(" ", partei.lower())
             alt = "unklar:" + (" ".join(t for t in _words(alt) if t not in TITLE_TOKENS) or "unbekannt")
             cur = con.execute("DELETE FROM unklar_fragen WHERE party_key IN (?,?)", (key, alt))
+            extra = con.execute("DELETE FROM unklar_fragen WHERE party_key LIKE ?",
+                                (f"zweit:{_norm_party({'firma': partei})}:%",))
             con.commit()
-            if cur.rowcount == 0:
+            if cur.rowcount + extra.rowcount == 0:
                 print(f"abmahner-waechter: keine offene Frage für {partei}", file=sys.stderr)
                 return 1
             return 0

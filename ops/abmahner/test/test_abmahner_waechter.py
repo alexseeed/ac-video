@@ -155,6 +155,9 @@ class FakeClients:
         self.head_calls.append(url)
         return self.head.get(url, self.head_default)
 
+    def http_final_url(self, url):
+        return getattr(self, "final_urls", {}).get(url, url)
+
     def instantly_block(self, value):
         if self.block_fail:
             raise RuntimeError(self.block_fail)
@@ -1685,6 +1688,11 @@ class A1eNetz(Base):
             _Resp(200, {"data": [activity], "has_more": False}),
             TimeoutError("timed out"),
             _Resp(200, envelope),
+            # A1u: Zweitdomain-Scan (Start, Impressum, Final-URL, Kontakt; ohne Mails)
+            _Resp(200, {}),
+            _Resp(200, {}),
+            _Resp(200, {}),
+            _Resp(200, {}),
             _Resp(200, {}),
             _Resp(200, {"data": [{"bl_value": "x@firma-a.example"}]}),
             _Resp(200, {}),
@@ -1703,9 +1711,9 @@ class A1eNetz(Base):
         self.assertEqual(code, 0)
         self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
         self.assertEqual(sleeps, [2])
-        self.assertEqual(fake.call_count, 11)
+        self.assertEqual(fake.call_count, 15)
         self.assertEqual([c.kwargs["timeout"] for c in fake.call_args_list],
-                         [30, 120, 120, 30, 30, 30, 30, 120, 120, 120, 30])
+                         [30, 120, 120, 25, 25, 25, 25, 30, 30, 30, 30, 120, 120, 120, 30])
 
     def test_dreimal_503_fehler_mit_schritt_gemini(self):
         import io
@@ -5055,6 +5063,165 @@ class A1sLegalBlock(Base):
         self.clients.crm_store["lead_1"] = {"id": "lead_1"}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(self.clients.crm_notes, [])
+
+
+class A1uZweitdomains(Base):
+    """A1u: Zweitdomains belegter Abmahner mitsperren (erst rot)."""
+
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def _run_case(self, act_id, subject, artist, pages, videos=(), final_urls=None):
+        self.set_cursor()
+        self.make_ac_db(list(videos))
+        self.clients.activities = [act(act_id, "2026-11-02T10:00:00+01:00", subject, "Text")]
+        self.clients.gemini = {act_id: artist}
+        self.clients.pages = dict(pages)
+        if final_urls:
+            self.clients.final_urls = dict(final_urls)
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+
+    def _cache_zeile(self, d, z):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT is_zweit FROM zweitdomain_cache WHERE d=? AND z=?",
+                               (d, z)).fetchone()
+        finally:
+            con.close()
+
+    def test_reiner_zweitdomain_wird_mitgesperrt_und_video_geloescht(self):
+        d = "reiner-itsystems.de"
+        self._run_case(
+            "u1", "Abmahnung: Reiner IT-Systems",
+            gemini_fall("abmahnung", person("abmahner", name="Alexander Reiner",
+                                            firma="Reiner IT-Systems GmbH", domains=[d])),
+            {f"https://{d}": ("<html><body>Start, Kontakt info@alexreiner.de "
+                              "<a href='/impressum'>Impressum</a> "
+                              "<a href='/kontakt'>Kontakt</a></body></html>"),
+             f"https://{d}/impressum": ("<html><body><h1>Impressum</h1><p>Reiner IT-Systems GmbH, "
+                                        "Geschäftsführer Alexander Reiner, info@alexreiner.de</p></body></html>"),
+             f"https://{d}/kontakt": "<html><body><p>Kontakt: info@alexreiner.de</p></body></html>",
+             "https://alexreiner.de": "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+             "https://alexreiner.de/impressum": ("<html><body><h1>Impressum</h1><p>Alexander Reiner, "
+                                                 "Geschäftsführer, info@alexreiner.de</p></body></html>")},
+            [{"id": "v-z", "shortId": "shortZweit11",
+              "variables": {"website": "https://alexreiner.de/kontakt"}, "originalRow": {}}])
+        self.assertEqual(set(self.clients.blocked),
+                         {"info@alexreiner.de", "alexreiner.de", "reiner-itsystems.de"})
+        self.assertEqual({(e["kind"], e["value"]) for e in self.clients.legal_posts},
+                         {("email", "info@alexreiner.de"), ("domain", "alexreiner.de"),
+                          ("domain", "reiner-itsystems.de")})
+        self.assertIn(("domain", "alexreiner.de"),
+                          {(k, v) for k, v, _ in self.clients.psql})
+        self.assertIn(("domain", "alexreiner.de"), getattr(self.clients, "leadcore", []))
+        rows = [r for r in self.protokoll() if r["video_id"] == "v-z"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["grund"], "Zweitdomain von reiner-itsystems.de")
+        self.assertEqual(rows[0]["status"], "gelöscht")
+        self.assertEqual(self.clients.alerts, [])
+        self.assertEqual(self._cache_zeile("reiner-itsystems.de", "alexreiner.de"), (1,))
+
+    def test_fremde_maildomain_fragt_einmal_statt_sperre(self):
+        d = "firma-fremd.example"
+        self._run_case(
+            "u2", "Abmahnung: Firma Fremd",
+            gemini_fall("abmahnung", person("abmahner", firma="Firma Fremd GmbH", domains=[d])),
+            {f"https://{d}": ("<html><body>Start <a href='/impressum'>Impressum</a> "
+                              "Webdesign by Studio Muster (hallo@studio-muster.example)</body></html>"),
+             f"https://{d}/impressum": "<html><body><p>Firma Fremd GmbH, Berlin</p></body></html>",
+             "https://studio-muster.example": "<html><body>Start</body></html>",
+             "https://studio-muster.example/impressum":
+                 "<html><body><p>Studio Muster, Inhaber Max Muster, Berlin</p></body></html>"})
+        self.assertEqual(self.clients.blocked, ["firma-fremd.example"])
+        self.assertEqual(self.clients.legal_posts,
+                         [{"kind": "domain", "value": "firma-fremd.example",
+                           "source": "abmahner-waechter 02.11.2026"}])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertEqual(
+            self.clients.alerts[0],
+            "Auf der Website von Firma Fremd GmbH steht auch studio-muster.example. "
+            f"Gehört diese Website ebenfalls zu Firma Fremd GmbH? "
+            f"Bitte antworte im Chat mit Ja oder Nein: {self.LINK}")
+        self.assertEqual(self.clients.handlungen, [True])
+        self.assertEqual(self._cache_zeile("firma-fremd.example", "studio-muster.example"), (0,))
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertEqual(w.quittieren(self.cfg, partei="Firma Fremd GmbH"), 0)
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = con.execute("SELECT COUNT(*) FROM unklar_fragen").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(n, 0)
+
+    def test_eigene_und_recht_domain_im_footer_ignoriert(self):
+        self.cfg["OWN_DOMAINS"] = "eigene-firma.example"
+        d = "firma-g.example"
+        self._run_case(
+            "u3", "Abmahnung: Firma G",
+            gemini_fall("abmahnung", person("abmahner", firma="Firma G GmbH", domains=[d])),
+            {f"https://{d}": ("<html><body>Start info@eigene-firma.example kanzlei@certalege.eu "
+                              "<a href='/impressum'>Impressum</a></body></html>"),
+             f"https://{d}/impressum": "<html><body><p>Firma G GmbH, Berlin</p></body></html>",
+             "https://certalege.eu/impressum": A1rMailDomainRolle.CERTA})
+        self.assertEqual(self.clients.blocked, ["firma-g.example"])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_gleiche_impressum_url_zaehlt_ohne_namensmatch(self):
+        d = "d-gleich.example"
+        self._run_case(
+            "u4", "Abmahnung: Firma Gleich",
+            gemini_fall("abmahnung", person("abmahner", firma="Firma Gleich GmbH", domains=[d])),
+            {f"https://{d}": "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+             f"https://{d}/impressum": ("<html><body><p>Firma Gleich GmbH, Berlin, "
+                                        "service@z-gleich.example</p></body></html>"),
+             "https://z-gleich.example": "<html><body>Start</body></html>",
+             "https://z-gleich.example/impressum":
+                 "<html><body><p>Domainverwaltung Z-Gleich, Berlin</p></body></html>"},
+            final_urls={"https://z-gleich.example/impressum": f"https://{d}/impressum"})
+        self.assertIn("z-gleich.example", self.clients.blocked)
+        self.assertIn("service@z-gleich.example", self.clients.blocked)
+
+    def test_hoechstens_fuenf_zweitdomains_sechste_fragt(self):
+        d = "d-cap.example"
+        mails = " ".join(f"m{i}@z{i}.example" for i in range(1, 7))
+        pages = {f"https://{d}": f"<html><body>Start {mails}</body></html>",
+                 f"https://{d}/impressum": "<html><body><p>Firma Cap GmbH, Berlin</p></body></html>"}
+        for i in range(1, 7):
+            pages[f"https://z{i}.example/impressum"] = (
+                "<html><body><p>Firma Cap GmbH, Zweigstelle, Berlin</p></body></html>")
+        self._run_case(
+            "u5", "Abmahnung: Firma Cap",
+            gemini_fall("abmahnung", person("abmahner", firma="Firma Cap GmbH", domains=[d])),
+            pages)
+        for i in range(1, 6):
+            self.assertIn(f"z{i}.example", self.clients.blocked)
+            self.assertIn(f"m{i}@z{i}.example", self.clients.blocked)
+        self.assertNotIn("z6.example", self.clients.blocked)
+        self.assertNotIn("m6@z6.example", self.clients.blocked)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("z6.example", self.clients.alerts[0])
+
+    def test_zweit_cache_gilt_ohne_neuen_abruf(self):
+        d = "d-cache.example"
+        con = w.open_state(self.state_dir)
+        try:
+            stamp = datetime.now(timezone.utc).isoformat()
+            con.execute("INSERT INTO zweitdomain_cache(d,z,is_zweit,checked_at) VALUES(?,?,?,?)",
+                        (d, "z-cache.example", 1, stamp))
+            con.execute("INSERT INTO domain_owner_cache(domain,is_own,rolle,checked_at) VALUES(?,?,?,?)",
+                        ("z-cache.example", 0, "", stamp))
+            con.commit()
+        finally:
+            con.close()
+        self._run_case(
+            "u6", "Abmahnung: Firma Cache",
+            gemini_fall("abmahnung", person("abmahner", firma="Firma Cache GmbH", domains=[d])),
+            {f"https://{d}": "<html><body>Start x@z-cache.example</body></html>",
+             f"https://{d}/impressum": "<html><body><p>Firma Cache GmbH, Berlin</p></body></html>"})
+        self.assertIn("z-cache.example", self.clients.blocked)
+        self.assertIn("x@z-cache.example", self.clients.blocked)
+        read = getattr(self.clients, "pages_read", [])
+        self.assertFalse(any("z-cache.example" in u for u in read))
 
 
 if __name__ == "__main__":

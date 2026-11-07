@@ -93,6 +93,7 @@ nie Werten.
 4. Zustand: `STATE_DIR/state.sqlite` (Cursor, `processed_activities`,
    `pitchlane_queue`, `pending_blocks`, `pending_video_search`,
    `unklar_fragen`, `known_parties`, `domain_owner_cache` (7 Tage),
+  `zweitdomain_cache` (7 Tage),
    Alarme, Stempel), `STATE_DIR/protokoll.csv` (jede
    Löschung, vor dem Löschen geschrieben), Backups unter
    `<db-ordner>/backups/`.
@@ -239,6 +240,12 @@ höchstens 1× je 24 h durch; alle Meldungen unten gehen mit
   mit Ja oder Nein: \<Link>“ (mehrere Kandidaten: „eine dieser
   Websites: a, b“, höchstens 3, nur mit Nachnamen/Firmenwort im
   Impressum; sonst: „Bitte nenne mir die Website von \<Partei>“).
+- Zweitdomain-Frage (je Partei+Domain, täglich wiederholt bis zur
+  Antwort): „Auf der Website von \<Partei> steht auch \<Domain>.
+  Gehört diese Website ebenfalls zu \<Partei>? Bitte antworte im Chat
+  mit Ja oder Nein: \<Link>“. Belegte Zweitdomains (höchstens 5 je
+  Partei) werden wie normale Belege gesperrt; Videos dazu stehen im
+  Protokoll mit „Zweitdomain von \<Domain>“.
 - Rückfall-Frage (einmal je Nachricht): „In einer Nachricht der Kanzlei
   vom \<TT.MM.JJJJ> („\<Betreff>“) könnte eine Abmahnung stehen, ich
   finde aber keinen Abmahner. Bitte prüfe sie und nenne mir Name und

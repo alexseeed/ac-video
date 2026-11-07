@@ -714,3 +714,47 @@ kleinste Korrektur (TDD, 10 Commits, nur Stdlib).
   3×120 s; GET ohne Paginierung; Route
   sperrt global (Kanzlei-Ausschluss nur in
   der Notiz-Suche).
+
+## A1u Zweitdomains mitsperren + A1t-Merge (8cdd86e → HEAD)
+
+- Zuerst `muse/abmahner-air-a1t` (eb5e48e, nur
+  `air/pitchlane_delete.mjs` + Test: `expiresAt` auf oberster Ebene)
+  in `muse/abmahner-waechter` gemergt (8cdd86e, konfliktfrei).
+- Nach dem Erstbeleg jeder Abmahner-Domain D: Start-,
+  erste Impressum- und erste Kontaktseite (max. 3, Fristen wie
+  bisher) nach Mail-Adressen scannen. Jede andere Mail-Domain Z
+  (nicht Freemail/Plattform, nicht per `_domain_verworfen`
+  eigen/recht/ausgeschlossen) ist Zweitdomain, wenn ihr Impressum
+  (gleiche `_impressum_match`-Logik) Name/Firma nennt oder ihre
+  Impressum-Final-URL (`Clients.http_final_url`, HEAD mit
+  Redirect-Folge, Fake-fallback Request-URL) mit Ds
+  Impressum-Final-URL übereinstimmt. Belegte Z (max. 5 je Partei)
+  plus ihre Mails erweitern den Record vor Pending/Sperre:
+  alle Ziele inkl. `POST /legal_block/`, Video-Suche/Löschung,
+  Protokoll- und Queue-Grund „Zweitdomain von D“, danach auch in
+  `known_parties`. Sonst je Partei+Z einmal die Handlungsfrage
+  „Auf der Website von <Partei> steht auch <Z>. Gehört diese
+  Website ebenfalls zu <Partei>? Bitte antworte im Chat mit Ja
+  oder Nein: <Link>“ (24-h-Dedup wie unklar, `quittieren
+  --partei` räumt mit ab). Entscheidung je (D,Z) 7 Tage in
+  `zweitdomain_cache` (neue Tabelle in `open_state`).
+- Bekannte Parteien bleiben abruffrei (kein Scan; Zweitdomains
+  kamen beim Erstbeleg mit und sind danach selbst bekannt).
+- Tests: 6 neu (`A1uZweitdomains`, erst rot: 4 FAIL + 1 ERROR,
+  Negativkontrolle grün): Reiner-Echtfall (`alexreiner.de` +
+  Mail gesperrt, Video gelöscht mit Protokoll-Grund, kein Alarm,
+  Cache-Zeile), Webdesigner-Footer fragt exakt einmal (keine
+  Sperre, Quittieren räumt), eigen/recht-Footer ignoriert,
+  gleiche Impressum-URL ohne Namensmatch sperrt, Cap 5 (6.
+  fragt), Cache ohne Neuabruf. 1 Alt-Test isoliert
+  (A1e-Timeout-Zähler: +4 Scan-Abrufe mit Timeout 25, Zweck
+  unverändert). `python3 -m unittest discover -s
+  ops/abmahner/test` 245/245, `node --test
+  ops/abmahner/test/pitchlane_delete.test.mjs` 22/22.
+  Controller: nichts zu tun (neue Tabelle entsteht von selbst).
+  Ungeprüft: Live-Weiterleitung `alexreiner.de` →
+  Reiner-Impressum (nur Fake-Final-URL getestet), echte
+  HEAD-Final-URLs je Server. Restrisiko: später neu auftauchende
+  Zweitdomains bekannter Parteien werden nicht erkannt (nur
+  Erstbeleg scannt); Namensmatch folgt der bestehenden strengen
+  Impressum-Logik (Zweifelsfall → Frage statt Sperre).

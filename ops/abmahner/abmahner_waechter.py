@@ -782,6 +782,18 @@ def impressum_belegt(clients, domain, name, firma):
     return any(_impressum_match(page, name, firma) for page in seiten)
 
 
+def _impressum_sinnvoll(page_text, name, firma):
+    """Schwacher Treffer: Impressum nennt wenigstens Nachnamen oder Firmenwort."""
+    wordset = set(_words(_strip_tags(page_text)))
+    if not wordset:
+        return False
+    name_tokens = [t for t in _words(name) if t not in TITLE_TOKENS and len(t) > 1]
+    if name_tokens and name_tokens[-1] in wordset:
+        return True
+    return any(len(w) > 1 and w not in LEGAL_TOKENS and w in wordset
+               for w in _firma_core(firma).split())
+
+
 def _eigener_impressum_text(text):
     gefaltet = (text or "").lower().replace("-", " ")
     return any(marke in gefaltet for marke in OWN_IMPRESSUM_MARKEN)
@@ -1019,8 +1031,10 @@ def prove_person(cfg, clients, person, con=None):
         seen.add(domain)
         if _ist_eigene_domain(cfg, clients, domain, con):
             continue  # eigene Domain: nie Beleg, nie Frage
-        ok = impressum_belegt(clients, domain, name, firma)
-        checked.append({"domain": domain, "quelle": quelle, "belegt": ok})
+        _, seiten = _impressum_seiten(clients, domain)
+        ok = any(_impressum_match(page, name, firma) for page in seiten)
+        sinnvoll = ok or any(_impressum_sinnvoll(page, name, firma) for page in seiten)
+        checked.append({"domain": domain, "quelle": quelle, "belegt": ok, "sinnvoll": sinnvoll})
         if ok:
             domains.add(domain)
     return {"name": name, "firma": firma, "mails": mails,
@@ -1550,7 +1564,8 @@ def _kanzlei_link(cfg):
 
 def _unklar_text(cfg, records):
     parteien = ", ".join(_party(r) for r in records) or "Unbekannt"
-    domains = list(dict.fromkeys(c["domain"] for r in records for c in (r.get("candidates") or [])))
+    domains = list(dict.fromkeys(c["domain"] for r in records for c in (r.get("candidates") or [])
+                                 if c.get("sinnvoll")))[:3]
     kopf = f"Neue Abmahnung von {parteien}: Ich finde keine eindeutige Website. "
     link = _kanzlei_link(cfg)
     if len(domains) == 1:

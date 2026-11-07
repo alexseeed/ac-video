@@ -367,7 +367,8 @@ class Unklar(Base):
         self.clients.grounding = {"Unbekannt": ["kandidat-fiktiv.example"]}
         self.clients.pages = {
             "https://kandidat-fiktiv.example": "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
-            "https://kandidat-fiktiv.example/impressum": "<html><body><h1>Impressum</h1><p>Ganz Andere Firma AG</p></body></html>",
+            # A1m: nur Nachname genannt → sinnvoller Kandidat, aber kein Beleg
+            "https://kandidat-fiktiv.example/impressum": "<html><body><h1>Impressum</h1><p>Familie Unbekannt, Berlin</p></body></html>",
         }
         code = w.run(self.cfg, self.clients)
         self.assertEqual(code, 0)
@@ -1844,8 +1845,9 @@ class A1gMeldungen(Base):
         pages = {}
         for domain in domains:
             pages[f"https://{domain}"] = "<html><body>Start</body></html>"
+            # A1m: nur Nachname genannt → sinnvoller Kandidat, aber kein Beleg
             pages[f"https://{domain}/impressum"] = (
-                "<html><body><p>Ganz Andere Firma AG</p></body></html>")
+                "<html><body><p>Familie Unbekannt, Berlin</p></body></html>")
         self.clients.pages = pages
         self.clients.grounding = {"Unbekannt": list(domains)}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
@@ -4127,6 +4129,51 @@ class A1mRueckfallRuhig(Base):
         self.clients.gemini = {"q3": {"faelle": []}}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(self.clients.alerts, [])
+
+
+class A1mUnklarSinnvoll(Base):
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def test_ohne_sinnvolle_kandidaten_website_fragen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("s1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Mustermann", "Mustermann IT-Systems GmbH mahnt ab.")]
+        self.clients.gemini = {"s1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Mustermann IT-Systems GmbH"))}
+        kandidaten = ["stimmhaft.example", "grove.example", "aok-medien.example"]
+        self.clients.grounding = {"Mustermann": list(kandidaten)}
+        self.clients.pages = {
+            "https://stimmhaft.example/impressum": "<html><body><p>Stimmhaft GmbH, Hamburg</p></body></html>",
+            "https://grove.example/impressum": "<html><body><p>Grove AG, Zürich</p></body></html>",
+            "https://aok-medien.example/impressum": "<html><body><p>AOK Medien GmbH, Berlin</p></body></html>",
+        }
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Bitte nenne mir die Website von Mustermann IT-Systems GmbH",
+                      self.clients.alerts[0])
+        for kandidat in kandidaten:
+            self.assertNotIn(kandidat, self.clients.alerts[0])
+
+    def test_hoechstens_drei_sinnvolle_kandidaten(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("s2", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Mustermann", "Mustermann IT-Systems GmbH mahnt ab.")]
+        self.clients.gemini = {"s2": gemini_fall(
+            "abmahnung", person("abmahner", firma="Mustermann IT-Systems GmbH"))}
+        kandidaten = [f"m{i}.example" for i in range(4)]
+        self.clients.grounding = {"Mustermann": list(kandidaten)}
+        self.clients.pages = {
+            f"https://{dom}/impressum": "<html><body><p>Mustermann, Berlin</p></body></html>"
+            for dom in kandidaten
+        }
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("eine dieser Websites", self.clients.alerts[0])
+        self.assertEqual(self.clients.alerts[0].count(".example"), 3)
 
 
 if __name__ == "__main__":

@@ -61,6 +61,8 @@ class FakeClients:
         return page, skip + limit < len(self.activities)
 
     def crm_lead_search(self, query):
+        if getattr(self, "crm_search_fail", None):
+            raise self.crm_search_fail
         return self.leads.get(query, [])
 
     def crm_lead_set_status(self, lead_id, status_id, legal_field=None, legal_value=None):
@@ -367,7 +369,8 @@ class Unklar(Base):
         self.clients.grounding = {"Unbekannt": ["kandidat-fiktiv.example"]}
         self.clients.pages = {
             "https://kandidat-fiktiv.example": "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
-            "https://kandidat-fiktiv.example/impressum": "<html><body><h1>Impressum</h1><p>Ganz Andere Firma AG</p></body></html>",
+            # A1m: nur Nachname genannt → sinnvoller Kandidat, aber kein Beleg
+            "https://kandidat-fiktiv.example/impressum": "<html><body><h1>Impressum</h1><p>Familie Unbekannt, Berlin</p></body></html>",
         }
         code = w.run(self.cfg, self.clients)
         self.assertEqual(code, 0)
@@ -847,7 +850,9 @@ class Altfaelle(Base):
             self.assertEqual(findings[fid]["status"], "ignoriert")
         # alt-09 nennt „Abmahnung“ im Text → Rückfallnetz fragt einmal nach
         self.assertEqual(findings["alt-09"]["status"], "rueckfall")
-        for fid in ("alt-01", "alt-02", "alt-03", "alt-04", "alt-05", "alt-06", "alt-11"):
+        # A1o: alt-03 („Unser Zeichen: …“) nennt das Stichwort nur im Text → Frage statt Sperre
+        self.assertEqual(findings["alt-03"]["status"], "unklar")
+        for fid in ("alt-01", "alt-02", "alt-04", "alt-05", "alt-06", "alt-11"):
             self.assertEqual(findings[fid]["status"], "eindeutig")
 
 
@@ -1369,6 +1374,7 @@ class A1cSperren(Base):
         env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
         env["AGENCY_PY_CMD"] = "docker exec -i x python3"
         env["LEADCORE_PSQL_CMD"] = "docker exec -i x psql"
+        env["OWN_DOMAINS"] = "eigene-firma.example"
         buf = io.StringIO()
         with redirect_stderr(buf):
             self.assertEqual(w.main(["sperren"], env=env), 2)
@@ -1647,6 +1653,13 @@ class A1eNetz(Base):
         from unittest.mock import patch as _patch
         self.set_cursor()
         self.make_ac_db([])
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("INSERT INTO domain_owner_cache(domain,is_own,rolle,checked_at) VALUES(?,?,?,?)",
+                        ("firma-a.example", 0, "", datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        finally:
+            con.close()
         fake_psql = os.path.join(self.tmp.name, "ok_psql.py")
         with open(fake_psql, "w", encoding="utf-8") as fh:
             fh.write("import sys; sys.stdin.read(); print('INSERT 0 1\\n 1')\n")
@@ -1843,8 +1856,9 @@ class A1gMeldungen(Base):
         pages = {}
         for domain in domains:
             pages[f"https://{domain}"] = "<html><body>Start</body></html>"
+            # A1m: nur Nachname genannt → sinnvoller Kandidat, aber kein Beleg
             pages[f"https://{domain}/impressum"] = (
-                "<html><body><p>Ganz Andere Firma AG</p></body></html>")
+                "<html><body><p>Familie Unbekannt, Berlin</p></body></html>")
         self.clients.pages = pages
         self.clients.grounding = {"Unbekannt": list(domains)}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
@@ -2462,7 +2476,8 @@ class A1jCursorUeberlappung(Base):
     def test_spaete_mail_unter_cursor_wird_trotzdem_verarbeitet(self):
         self.set_cursor("2026-11-02T10:00:00+01:00")
         self.make_ac_db([])
-        thread = act("thread-1", "2026-11-02T10:00:00.001+01:00", "Thread", "Thread mit Abmahnung")
+        # A1o: Stichwort im Betreff (ohne wäre es nur eine Frage, kein Beleg für „verarbeitet“)
+        thread = act("thread-1", "2026-11-02T10:00:00.001+01:00", "Thread: Abmahnung", "Thread mit Abmahnung")
         self.clients.activities = [thread]
         self.clients.gemini = {"thread-1": gemini_fall(
             "abmahnung", person("abmahner", firma="Firma T GmbH", mails=["t@firma-t.example"]))}
@@ -2867,6 +2882,7 @@ class A1jGeminiRueckfall(Base):
         self.assertEqual(self.clients.handlungen, [True])
 
     def test_rueckfall_bei_pdf_ohne_stichwort(self):
+        # A1m: PDF-Anhang allein löst keine Frage mehr aus
         self.set_cursor()
         self.make_ac_db([])
         self.clients.activities = [
@@ -2874,9 +2890,7 @@ class A1jGeminiRueckfall(Base):
                 attachments=("klage.pdf",))]
         self.clients.gemini = {"r2": {"faelle": []}}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
-        self.assertEqual(len(self.clients.alerts), 1)
-        self.assertIn("02.11.2026", self.clients.alerts[0])
-        self.assertIn("„Unterlagen“", self.clients.alerts[0])
+        self.assertEqual(self.clients.alerts, [])
 
     def test_rueckfall_nur_einmal_je_nachricht(self):
         self.set_cursor()
@@ -3800,6 +3814,1256 @@ class A1lLeadUrl(Base):
                 code = w.main(["run"], env=env)
         self.assertEqual(code, 1)
         self.assertIn("KANZLEI_LEAD_URL", buf.getvalue())
+
+
+class A1mWirNiemalsAbmahner(Base):
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def test_wir_marken_gelten_als_wir(self):
+        for text in ("Heeg Consulting GmbH", "Agentur Consulting GmbH",
+                     "Agentur-Consulting", "Alexander Heeg",
+                     "Melina Schneider", "Alla Ghazaryan"):
+            with self.subTest(text=text):
+                fall = gemini_fall("abmahnung", person(
+                    "abmahner", firma=text, mails=["x@belegbar.example"]))
+                self.assertEqual(w._relevant_persons(fall), [])
+                fall = gemini_fall("abmahnung", person(
+                    "abmahner", name=text, mails=["x@belegbar.example"]))
+                self.assertEqual(w._relevant_persons(fall), [])
+
+    def test_ohne_name_und_firma_verworfen(self):
+        fall = gemini_fall("abmahnung", person(
+            "abmahner", mails=["x@belegbar.example"]))
+        self.assertEqual(w._relevant_persons(fall), [])
+
+    def test_heeg_person_sperrt_eigene_domain_nicht(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("w1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Bornholm ./. Heeg Consulting GmbH",
+                "Abmahnung liegt bei.")]
+        self.clients.gemini = {"w1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Heeg Consulting GmbH",
+                                mails=["info@agentur-consulting.de"],
+                                domains=["kunden-auf-knopfdruck.de"]))}
+        self.clients.pages = {
+            "https://kunden-auf-knopfdruck.de/impressum":
+                "<html><body><h1>Impressum</h1><p>Heeg Consulting GmbH, Berlin</p></body></html>",
+        }
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.psql, [])
+        # nur wir gefunden → Rückfallfrage (Mensch prüft auf echten Abmahner)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("keinen Abmahner", self.clients.alerts[0])
+        self.assertNotIn("Neue Abmahnung von", self.clients.alerts[0])
+
+    def test_namenloser_abmahner_mit_mail_wird_verworfen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("w2", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Az 123", "Abmahnung liegt bei.")]
+        self.clients.gemini = {"w2": gemini_fall(
+            "abmahnung", person("abmahner", mails=["x@belegbar.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("keinen Abmahner", self.clients.alerts[0])
+
+
+class A1mEigeneDomains(Base):
+    KAK_IMPRESSUM = ("<html><body><h1>Impressum</h1>"
+                     "<p>Heeg Consulting GmbH, Berlin. Geschäftsführer: Alexander Heeg.</p>"
+                     "</body></html>")
+
+    def test_own_domains_env_schliesst_aus(self):
+        self.cfg["OWN_DOMAINS"] = "eigene-firma.example, shop.eigene-firma.example"
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("e1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Fremde GmbH", "Fremde GmbH mahnt ab.")]
+        self.clients.gemini = {"e1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Fremde GmbH",
+                                mails=["x@eigene-firma.example"],
+                                domains=["shop.eigene-firma.example"]))}
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "unklar")
+        self.assertEqual(finding["mails"], [])
+        self.assertEqual(finding["domains"], [])
+
+    def test_kunden_auf_knopfdruck_fest_ausgeschlossen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("e2", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Chrometrix", "Chrometrix GmbH mahnt ab.")]
+        self.clients.gemini = {"e2": gemini_fall(
+            "abmahnung", person("abmahner", firma="Chrometrix GmbH",
+                                domains=["kunden-auf-knopfdruck.de"]))}
+        self.clients.pages = {
+            "https://kunden-auf-knopfdruck.de/impressum": self.KAK_IMPRESSUM,
+        }
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.psql, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertNotIn("kunden-auf-knopfdruck.de", self.clients.alerts[0])
+
+    def test_impressum_mit_heeg_gilt_als_eigen_mit_cache(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("e3", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Fremdversand", "Fremdversand GmbH mahnt ab.")]
+        self.clients.gemini = {"e3": gemini_fall(
+            "abmahnung", person("abmahner", firma="Fremdversand GmbH",
+                                domains=["fremdversand.example"]))}
+        self.clients.pages = {
+            "https://fremdversand.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                "<p>Fremdversand GmbH, betrieben von der Heeg Consulting GmbH</p>"
+                "</body></html>",
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "unklar")
+        self.assertEqual(finding["domains"], [])
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT is_own FROM domain_owner_cache WHERE domain=?",
+                              ("fremdversand.example",)).fetchone()
+        finally:
+            con.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], 1)
+        # zweiter Lauf ohne Netz: Cache trägt, kein Abruf mehr
+        self.clients.pages = {}
+        self.clients.pages_read = []
+        code = w.run(self.cfg, self.clients, dry_run=True,
+                     since="2026-01-01T00:00:00+00:00")
+        self.assertEqual(code, 0)
+        finding = [f for f in self.dryrun_report()["activities"] if f["id"] == "e3"][0]
+        self.assertEqual(finding["domains"], [])
+        self.assertFalse(any("fremdversand.example" in url for url in self.clients.pages_read))
+
+    def test_own_domains_ist_pflicht(self):
+        import io
+        from contextlib import redirect_stderr
+        env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
+        env["CRM_BLOCK_STATUS_ID"] = "s"
+        env["AGENCY_PY_CMD"] = "c"
+        env["LEADCORE_PSQL_CMD"] = "p"
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            with patch("abmahner_waechter.Clients", lambda cfg: self.clients):
+                code = w.main(["run"], env=env)
+        self.assertEqual(code, 1)
+        self.assertIn("OWN_DOMAINS", buf.getvalue())
+
+
+class A1mAbmahntextNurKandidaten(Base):
+    def test_wir_person_belegt_auch_mit_passendem_impressum_nichts(self):
+        self.clients.pages = {
+            "https://belegbar.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Melina Schneider, Berlin</p></body></html>",
+        }
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "Melina Schneider", "firma": "",
+             "mails": [], "domains": ["belegbar.example"]})
+        self.assertEqual(record["mails"], [])
+        self.assertEqual(record["domains"], [])
+        self.assertEqual(record["candidates"], [])
+
+    def test_leere_person_belegt_nicht_einmal_mails(self):
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "", "firma": "", "mails": ["x@belegbar.example"], "domains": []})
+        self.assertEqual(record["mails"], [])
+        self.assertEqual(record["domains"], [])
+
+
+class A1mGeminiDeterministisch(Base):
+    def test_temperature_null(self):
+        gesehen = {}
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen["body"] = body
+            return 200, {"candidates": [{"content": {"parts": [{"text": '{"faelle": []}'}]}}]}
+
+        with patch("abmahner_waechter._http_json", fake):
+            w.Clients(self.cfg).gemini_classify("Abmahnung: X\nText")
+        config = gesehen["body"]["generationConfig"]
+        self.assertEqual(config["temperature"], 0)
+        self.assertEqual(config["thinkingConfig"], {"thinkingBudget": 0})
+
+
+class A1mBekannteAbmahner(Base):
+    def _import_datei(self, data):
+        path = os.path.join(self.tmp.name, "bekannt.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        return path
+
+    def test_reiner_bekannt_eindeutig_ohne_frage_ohne_suche(self):
+        import io
+        from contextlib import redirect_stdout
+        path = self._import_datei({"eindeutig": [
+            {"partei": "Reiner IT-Systems GmbH", "mails": [],
+             "domains": ["reiner-itsystems.de"], "beleg": "Akt R"}]})
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(w.known_import(self.cfg, path), 0)
+        self.set_cursor()
+        self.make_ac_db([])
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("INSERT INTO domain_owner_cache(domain,is_own,rolle,checked_at) VALUES(?,?,?,?)",
+                        ("reiner-itsystems.de", 0, "", datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        finally:
+            con.close()
+        self.clients.activities = [
+            act("r1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Reiner IT-Systems", "Reiner IT-Systems GmbH mahnt ab.")]
+        self.clients.gemini = {"r1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Reiner IT-Systems GmbH"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertIn("reiner-itsystems.de", self.clients.blocked)
+        self.assertEqual(self.clients.alerts, [])
+        self.assertEqual(getattr(self.clients, "pages_read", []), [])
+
+    def test_namens_alias_findet_bekannte_partei(self):
+        import io
+        from contextlib import redirect_stdout
+        path = self._import_datei([
+            {"partei": "Reiner IT-Systems GmbH", "mails": ["info@reiner-itsystems.de"],
+             "domains": ["reiner-itsystems.de"], "beleg": "Akt R"}])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(w.known_import(self.cfg, path), 0)
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "Reiner IT-Systems", "firma": "",
+             "mails": [], "domains": []})
+        self.assertEqual(record["domains"], ["reiner-itsystems.de"])
+        self.assertEqual(record["candidates"], [])
+
+    def test_erfolgreiche_sperre_merkt_sich_partei(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("b1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Firma B", "Firma B GmbH mahnt ab.")]
+        self.clients.gemini = {"b1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma B GmbH",
+                                mails=["y@firma-b.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT mails_json, domains_json, quelle FROM known_parties"
+                              " WHERE norm_partei=?", ("firma b",)).fetchone()
+        finally:
+            con.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(json.loads(row[0]), ["y@firma-b.example"])
+        self.assertEqual(json.loads(row[1]), ["firma-b.example"])
+        self.assertEqual(row[2], "sperre")
+        # zweite Nachricht ohne Werte: aus bekannt eindeutig, keine Frage
+        self.clients.activities = [
+            act("b2", "2026-11-02T12:00:00+01:00",
+                "Abmahnung: Firma B", "Firma B GmbH mahnt erneut ab.")]
+        self.clients.gemini["b2"] = gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma B GmbH"))
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+        self.assertGreaterEqual(self.clients.blocked.count("firma-b.example"), 2)
+
+    def test_known_import_cli(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        path = self._import_datei([{"partei": "Firma K GmbH", "mails": ["k@firma-k.example"],
+                                    "domains": [], "beleg": "Akt K"}])
+        env = {"STATE_DIR": self.state_dir, "OWN_DOMAINS": "eigene-firma.example"}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(w.main(["known-import", "--datei", path], env=env), 0)
+        self.assertEqual(json.loads(buf.getvalue()), {"parteien": 1})
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.main(["known-import"], env=env), 2)
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.main(["known-import", "--datei",
+                                     os.path.join(self.tmp.name, "fehlt.json")], env=env), 2)
+
+
+class A1mRueckfallRuhig(Base):
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def test_rueckforderung_im_betreff_fragt_nicht(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("q1", "2026-11-02T10:00:00+01:00",
+                "AW: Rückforderung: Dieter Günther K.",
+                "Anbei die Abmahnung zur Rückforderung.")]
+        self.clients.gemini = {"q1": gemini_fall(
+            "rueckforderung", person("kunde", name="Dieter Günther K."))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_abmahnung_ohne_beleg_fragt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("q2", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Unbekannte Firma Xyz", "Unterlagen anbei.")]
+        self.clients.gemini = {"q2": gemini_fall(
+            "sonstiges", person("anwalt", name="Kanzlei Fiktiv"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [
+            "In einer Nachricht der Kanzlei vom 02.11.2026 („Abmahnung: Unbekannte Firma Xyz“) "
+            "könnte eine Abmahnung stehen, ich finde aber keinen Abmahner. "
+            f"Bitte prüfe sie und nenne mir Name und Website: {self.LINK}"])
+
+    def test_bekannte_partei_im_betreff_fragt_nicht(self):
+        import io
+        from contextlib import redirect_stdout
+        path = os.path.join(self.tmp.name, "bekannt.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([{"partei": "Reiner IT-Systems GmbH", "mails": [],
+                        "domains": ["reiner-itsystems.de"], "beleg": "Akt R"}], fh)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(w.known_import(self.cfg, path), 0)
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("q3", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Reiner IT-Systems GmbH", "Abmahnung liegt bei.")]
+        self.clients.gemini = {"q3": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+
+class A1mUnklarSinnvoll(Base):
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def test_ohne_sinnvolle_kandidaten_website_fragen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("s1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Mustermann", "Mustermann IT-Systems GmbH mahnt ab.")]
+        self.clients.gemini = {"s1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Mustermann IT-Systems GmbH"))}
+        kandidaten = ["stimmhaft.example", "grove.example", "aok-medien.example"]
+        self.clients.grounding = {"Mustermann": list(kandidaten)}
+        self.clients.pages = {
+            "https://stimmhaft.example/impressum": "<html><body><p>Stimmhaft GmbH, Hamburg</p></body></html>",
+            "https://grove.example/impressum": "<html><body><p>Grove AG, Zürich</p></body></html>",
+            "https://aok-medien.example/impressum": "<html><body><p>AOK Medien GmbH, Berlin</p></body></html>",
+        }
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Bitte nenne mir die Website von Mustermann IT-Systems GmbH",
+                      self.clients.alerts[0])
+        for kandidat in kandidaten:
+            self.assertNotIn(kandidat, self.clients.alerts[0])
+
+    def test_hoechstens_drei_sinnvolle_kandidaten(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("s2", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Mustermann", "Mustermann IT-Systems GmbH mahnt ab.")]
+        self.clients.gemini = {"s2": gemini_fall(
+            "abmahnung", person("abmahner", firma="Mustermann IT-Systems GmbH"))}
+        kandidaten = [f"m{i}.example" for i in range(4)]
+        self.clients.grounding = {"Mustermann": list(kandidaten)}
+        self.clients.pages = {
+            f"https://{dom}/impressum": "<html><body><p>Mustermann, Berlin</p></body></html>"
+            for dom in kandidaten
+        }
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("eine dieser Websites", self.clients.alerts[0])
+        self.assertEqual(self.clients.alerts[0].count(".example"), 3)
+
+
+class A1mCrmSucheRobust(Base):
+    def test_kandidatensuche_400_bleibt_leer_ohne_fehler(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("c9", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Spezial", "Müller Spezial GmbH mahnt ab.")]
+        self.clients.gemini = {"c9": gemini_fall(
+            "abmahnung", person("abmahner", firma="Müller Spezial GmbH"))}
+        self.clients.crm_search_fail = w.StepError("crm", "CRM-Leadsuche: HTTP 400")
+        self.clients.grounding = {"Müller": ["spezial.example"]}
+        self.clients.pages = {
+            "https://spezial.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Müller Spezial GmbH, Berlin</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(finding["domains"], ["spezial.example"])
+
+    def test_sonderzeichen_werden_bereinigt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        firma = 'Müller "Spezial" GmbH (Berlin)'
+        self.clients.activities = [
+            act("c8", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Spezial", "Spezial GmbH mahnt ab.")]
+        self.clients.gemini = {"c8": gemini_fall(
+            "abmahnung", person("abmahner", firma=firma))}
+        self.clients.leads = {"Müller Spezial GmbH Berlin": [
+            {"url": "https://spezial.example"}]}
+        self.clients.pages = {
+            "https://spezial.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Müller Spezial, Berlin</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients, dry_run=True)
+        self.assertEqual(code, 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(finding["domains"], ["spezial.example"])
+
+    def test_sperrpfad_400_bleibt_fehler(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.cfg["CRM_BLOCK_STATUS_ID"] = "status_gesperrt_fixture"
+        self.clients.activities = [
+            act("c7", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Firma C", "Firma C GmbH mahnt ab.")]
+        self.clients.gemini = {"c7": gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma C GmbH",
+                                mails=["c@firma-c.example"]))}
+        self.clients.crm_search_fail = w.StepError("crm", "CRM-Leadsuche: HTTP 400")
+        self.assertEqual(w.run(self.cfg, self.clients), 1)
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            rows = con.execute("SELECT partei FROM pending_blocks").fetchall()
+        finally:
+            con.close()
+        self.assertEqual(rows, [("Firma C GmbH",)])
+
+
+class A1mTrockenlaufDryRun6(Base):
+    def test_regressionsset_ohne_fehlgriffe(self):
+        with open(os.path.join(FIXTURES, "dryrun6_regression.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.make_ac_db([])
+        for entry in data["activities"]:
+            self.clients.activities.append(
+                act(entry["id"], entry["date_created"], entry["subject"], entry["body_text"]))
+            self.clients.gemini[entry["id"]] = entry["gemini"]
+            for key, domains in (entry.get("grounding") or {}).items():
+                self.clients.grounding[key] = domains
+            for domain, html in (entry.get("impressum") or {}).items():
+                self.clients.pages[f"https://{domain}/impressum"] = html
+        code = w.run(self.cfg, self.clients, dry_run=True, since="2026-01-01T00:00:00+00:00")
+        self.assertEqual(code, 0)
+        alle = self.dryrun_report()["activities"]
+        nach_id = {}
+        for finding in alle:
+            nach_id.setdefault(finding["id"], []).append(finding)
+        status = {fid: [f["status"] for f in fl] for fid, fl in nach_id.items()}
+        self.assertEqual(status["dr6-01"], ["unklar"])
+        self.assertEqual(status["dr6-02"], ["unklar"])
+        self.assertEqual(status["dr6-03"], ["unklar"])
+        self.assertEqual(status["dr6-04"], ["unklar"])
+        self.assertEqual(status["dr6-05"], ["eindeutig"])
+        self.assertEqual(nach_id["dr6-05"][0]["domains"], ["musterbau-dr6.example"])
+        self.assertEqual(status["dr6-06"], ["rueckfall"])
+        for finding in alle:
+            werte = list(finding.get("mails", [])) + list(finding.get("domains", []))
+            for verboten in data["verbotene_domains"]:
+                for wert in werte:
+                    self.assertNotIn(verboten, wert, finding["id"])
+
+
+def own_domains_fixture():
+    with open(os.path.join(FIXTURES, "own_domains.txt"), encoding="utf-8") as fh:
+        return [zeile.strip() for zeile in fh if zeile.strip()]
+
+
+class A1nEigeneDomains(Base):
+    """Jede eigene Versanddomain: nie Beleg, nie Sperre, nie Löschung."""
+
+    FIRMA = "Fremdversand GmbH"
+
+    def _eigen_cfg(self):
+        self.cfg["OWN_DOMAINS"] = ",".join(own_domains_fixture())
+        return self.cfg
+
+    def _treffer_seiten(self, domains):
+        # Impressum nennt den Abmahner: würde belegen, wäre die Domain nicht eigen.
+        return {f"https://{dom}/impressum":
+                f"<html><body><h1>Impressum</h1><p>{self.FIRMA}, Berlin</p></body></html>"
+                for dom in domains}
+
+    def test_fixture_ist_eindeutig_und_gueltig(self):
+        domains = own_domains_fixture()
+        self.assertGreater(len(domains), 40)
+        self.assertEqual(len(set(domains)), len(domains))
+        for dom in domains:
+            self.assertEqual(w._norm_domain(dom), dom)
+        self.assertIn("kunden-auf-knopfdruck.de", domains)
+        self.assertIn("agentur-consulting.de", domains)
+
+    def test_gemini_domain_nie_belegt(self):
+        cfg = self._eigen_cfg()
+        domains = own_domains_fixture()
+        self.clients.pages = self._treffer_seiten(domains)
+        for dom in domains:
+            with self.subTest(domain=dom):
+                record = w.prove_person(
+                    cfg, self.clients,
+                    {"name": "", "firma": self.FIRMA, "mails": [], "domains": [dom]})
+                self.assertEqual(record["mails"], [])
+                self.assertEqual(record["domains"], [])
+                self.assertEqual(record["candidates"], [])
+
+    def test_mail_domain_nie_belegt(self):
+        cfg = self._eigen_cfg()
+        domains = own_domains_fixture()
+        record = w.prove_person(
+            cfg, self.clients,
+            {"name": "", "firma": self.FIRMA,
+             "mails": [f"info@{dom}" for dom in domains], "domains": []})
+        self.assertEqual(record["mails"], [])
+        self.assertEqual(record["domains"], [])
+
+    def test_kandidaten_quellen_nie_belegt(self):
+        cfg = self._eigen_cfg()
+        domains = own_domains_fixture()
+        self.clients.pages = self._treffer_seiten(domains)
+        self.clients.leads = {self.FIRMA: [{"url": f"https://{dom}"} for dom in domains]}
+        record = w.prove_person(
+            cfg, self.clients, {"name": "", "firma": self.FIRMA, "mails": [], "domains": []})
+        self.assertEqual(record["domains"], [], "CRM")
+        self.assertEqual(record["candidates"], [], "CRM")
+        self.clients.leads = {}
+        self.clients.instantly_leads = {self.FIRMA: [
+            {"email": f"info@{dom}", "website": f"https://{dom}"} for dom in domains]}
+        record = w.prove_person(
+            cfg, self.clients, {"name": "", "firma": self.FIRMA, "mails": [], "domains": []})
+        self.assertEqual(record["domains"], [], "Instantly")
+        self.assertEqual(record["candidates"], [], "Instantly")
+        self.clients.instantly_leads = {}
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for dom in domains:
+            con.execute("INSERT INTO candidates VALUES(?,?,?)", (
+                dom, json.dumps({"company_name": self.FIRMA}), json.dumps({})))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+        record = w.prove_person(
+            cfg, self.clients, {"name": "", "firma": self.FIRMA, "mails": [], "domains": []})
+        self.assertEqual(record["domains"], [], "Feeder")
+        self.assertEqual(record["candidates"], [], "Feeder")
+
+    def test_lauf_sperrt_und_loescht_nie(self):
+        cfg = self._eigen_cfg()
+        domains = own_domains_fixture()
+        self.set_cursor()
+        self.make_ac_db([{"id": "vid-eigen", "shortId": "eigen1", "gif": True,
+                           "variables": {"website": f"https://{domains[0]}",
+                                         "email": f"info@{domains[1]}"}}])
+        self.clients.activities = [
+            act("n1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Fremdversand", f"{self.FIRMA} mahnt ab.")]
+        self.clients.gemini = {"n1": gemini_fall(
+            "abmahnung", person("abmahner", firma=self.FIRMA,
+                                mails=[f"info@{dom}" for dom in domains],
+                                domains=list(domains)))}
+        self.clients.leads = {self.FIRMA: [{"url": f"https://{dom}"} for dom in domains]}
+        self.clients.instantly_leads = {self.FIRMA: [
+            {"email": f"info@{dom}"} for dom in domains]}
+        self.clients.pages = self._treffer_seiten(domains)
+        self.assertEqual(w.run(cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.crm_blocked, [])
+        self.assertEqual(self.clients.psql, [])
+        self.assertEqual(getattr(self.clients, "leadcore", []), [])
+        self.assertEqual(self.clients.mux_deleted, [])
+        con = sqlite3.connect(self.ac_db)
+        try:
+            row = con.execute("SELECT status FROM videos WHERE id=?", ("vid-eigen",)).fetchone()
+        finally:
+            con.close()
+        self.assertEqual(row[0], "rendered")
+        self.assertTrue(os.path.exists(os.path.join(self.gif_dir, "eigen1.gif")))
+        for alarm in self.clients.alerts:
+            text = alarm.replace(self.cfg["KANZLEI_LEAD_URL"], "")
+            for dom in domains:
+                self.assertNotIn(dom, text)
+
+    def test_sperren_datei_filtert_eigene(self):
+        cfg = self._eigen_cfg()
+        domains = own_domains_fixture()
+        path = os.path.join(self.tmp.name, "sperre.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"eindeutig": [
+                {"partei": self.FIRMA, "mails": [f"info@{dom}" for dom in domains],
+                 "domains": list(domains), "beleg": "Akt N"}]}, fh)
+        self.assertEqual(w.sperren(cfg, self.clients, path), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.psql, [])
+
+    def test_ohne_env_mit_heeg_impressum_nie_belegt(self):
+        self.assertNotIn("OWN_DOMAINS", self.cfg)
+        domain = next(dom for dom in own_domains_fixture() if dom not in w.OWN_DOMAINS)
+        self.clients.pages = {
+            f"https://{domain}/impressum":
+                f"<html><body><h1>Impressum</h1><p>{self.FIRMA}, Berlin. "
+                "Betrieben von der Heeg Consulting GmbH.</p></body></html>",
+        }
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "", "firma": self.FIRMA, "mails": [], "domains": [domain]})
+        self.assertEqual(record["domains"], [])
+        self.assertEqual(record["candidates"], [])
+
+
+class A1nHelaDdsGegenprobe(Base):
+    FIRMA = "Kantaut GmbH"
+
+    def _record(self, impressum):
+        cfg = dict(self.cfg)
+        cfg["OWN_DOMAINS"] = ",".join(own_domains_fixture())
+        self.clients.pages = {
+            "https://hela.com/impressum": impressum["hela.com"],
+            "https://dds-produktion.de/impressum": impressum["dds-produktion.de"],
+        }
+        return w.prove_person(
+            cfg, self.clients,
+            {"name": "", "firma": self.FIRMA, "mails": [],
+             "domains": ["hela.com", "dds-produktion.de"]})
+
+    def test_ohne_namen_nicht_belegt(self):
+        record = self._record({
+            "hela.com": "<html><body><h1>Impressum</h1><p>HELLA GmbH, Lippstadt</p></body></html>",
+            "dds-produktion.de": "<html><body><h1>Impressum</h1><p>DDS Produktion GmbH, München</p></body></html>",
+        })
+        self.assertEqual(record["domains"], [])
+        self.assertEqual({c["domain"] for c in record["candidates"]},
+                         {"hela.com", "dds-produktion.de"})
+        self.assertTrue(all(not c["belegt"] for c in record["candidates"]))
+
+    def test_mit_namen_belegt(self):
+        record = self._record({
+            "hela.com": f"<html><body><h1>Impressum</h1><p>{self.FIRMA}, Berlin</p></body></html>",
+            "dds-produktion.de": f"<html><body><h1>Impressum</h1><p>{self.FIRMA}, Berlin</p></body></html>",
+        })
+        self.assertEqual(record["domains"], ["dds-produktion.de", "hela.com"])
+
+
+class A1oBetreffSchluessel(Base):
+    """Befund 1: Stichwort nur im Text → höchstens Frage (Betreffe wörtlich)."""
+
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def test_pilotprojekt_stichwort_nur_im_text_fragt_statt_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("o1", "2026-11-02T10:00:00+01:00",
+                "Fwd: Pilotprojekt (erfolgsbasiert)",
+                "Anbei die Abmahnung zum gemeinsamen Pilotprojekt."),
+        ]
+        self.clients.gemini = {"o1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Pilotpartner GmbH",
+                                mails=["kontakt@pilotpartner.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Pilotpartner GmbH", self.clients.alerts[0])
+
+    def test_unser_zeichen_urheber_nur_im_text_fragt_statt_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("o2", "2026-11-02T10:00:00+01:00",
+                "Unser Zeichen: 26/08196",
+                "Unerlaubte Verwendung geschützter Materialien. "
+                "Die Abmahnung liegt zur Prüfung bei."),
+        ]
+        self.clients.gemini = {"o2": gemini_fall(
+            "abmahnung", person("abmahner", firma="Lichtbild Fiktiv GmbH",
+                                domains=["lichtbild-fiktiv.example",
+                                         "foto-fiktiv.example"]))}
+        seite = ("<html><body><h1>Impressum</h1>"
+                 "<p>Lichtbild Fiktiv GmbH, Berlin</p></body></html>")
+        self.clients.pages = {
+            "https://lichtbild-fiktiv.example/impressum": seite,
+            "https://foto-fiktiv.example/impressum": seite,
+        }
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Lichtbild Fiktiv GmbH", self.clients.alerts[0])
+
+    def test_urheber_im_betreff_sperrt_nie(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        betreffe = ["Abmahnung wegen Urheberrechtsverletzung",
+                    "Unterlassung: Bildrechte Foto",
+                    "Abmahnung Lizenzverstoß Müller",
+                    "Abmahnung: unerlaubte Verwendung geschützter Materialien"]
+        self.clients.activities = [
+            act(f"o3-{i}", f"2026-11-02T{10 + i}:00:00+01:00",
+                betreff, "Bitte um Prüfung.")
+            for i, betreff in enumerate(betreffe)
+        ]
+        for i in range(len(betreffe)):
+            self.clients.gemini[f"o3-{i}"] = gemini_fall(
+                "abmahnung", person("abmahner", firma=f"Lichtbild Fiktiv {i} GmbH",
+                                    mails=[f"info{i}@lichtbild-fiktiv.example"]))
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 4)
+
+    def test_stichwort_nach_praefix_sperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("o4a", "2026-11-02T10:00:00+01:00",
+                "Fwd: Abmahnung: Ketten GmbH", "Weitergeleitet."),
+            act("o4b", "2026-11-02T11:00:00+01:00",
+                "Re: AW: Abmahnung: Ketten GmbH", "Weitergeleitet."),
+            act("o4c", "2026-11-02T12:00:00+01:00",
+                "WG: Abmahnung: Ketten GmbH", "Weitergeleitet."),
+        ]
+        for act_id in ("o4a", "o4b", "o4c"):
+            self.clients.gemini[act_id] = gemini_fall(
+                "abmahnung", person("abmahner", firma="Ketten GmbH",
+                                    mails=["info@ketten.example"]))
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertIn("ketten.example", self.clients.blocked)
+        self.assertIn("info@ketten.example", self.clients.blocked)
+        self.assertEqual(self.clients.alerts, [])
+
+
+def a1o_bekannte():
+    """Anonymisierte known_parties (Struktur wie Trockenlauf 7)."""
+    return [
+        {"partei": "Jonas Reber (Nordlicht Studio)",
+         "mails": ["jonas@nordlicht-studio.example"],
+         "domains": ["nordlicht-studio.example"], "beleg": "Akt O1"},
+        {"partei": "Mara Lindqvist (hellblau media)",
+         "mails": ["mara@hellblau-media.example"],
+         "domains": ["hellblau-media.example"], "beleg": "Akt O2"},
+        {"partei": "Timo Krüger",
+         "mails": ["timo@krueger-beispiel.example"],
+         "domains": ["krueger-beispiel.example"], "beleg": "Akt O3"},
+        {"partei": "Felix Brandt (brandtec)",
+         "mails": ["felix@brandtec-beispiel.example"],
+         "domains": ["brandtec-beispiel.example"], "beleg": "Akt O4"},
+        {"partei": "Milan Horvat",
+         "mails": ["milan@horvat-beispiel.example"],
+         "domains": ["horvat-beispiel.example"], "beleg": "Akt O5"},
+        {"partei": "Robert Halden (halden group)",
+         "mails": ["robert@halden-group.example"],
+         "domains": ["halden-group.example"], "beleg": "Akt O6"},
+        {"partei": "Anna Berger (berger media)",
+         "mails": ["anna@berger-media.example"],
+         "domains": ["berger-media.example"], "beleg": "Akt O7"},
+        {"partei": "Tom Berger (berger labs)",
+         "mails": ["tom@berger-labs.example"],
+         "domains": ["berger-labs.example"], "beleg": "Akt O8"},
+    ]
+
+
+class A1oBekanntePartei(Base):
+    """Befund 2: alle Betreff-Varianten treffen die bekannte Partei."""
+
+    def _import(self):
+        import io
+        from contextlib import redirect_stdout
+        path = os.path.join(self.tmp.name, "bekannt.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(a1o_bekannte(), fh)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(w.known_import(self.cfg, path), 0)
+
+    def test_prove_person_uebernimmt_bekannte_werte(self):
+        self._import()
+        faelle = [
+            ("Jonas Reber", "nordlicht-studio.example"),
+            ("Lindqvist", "hellblau-media.example"),
+            ("Krüger, Timo", "krueger-beispiel.example"),
+            ("Timo Kruger", "krueger-beispiel.example"),
+            ("Felix Brandt", "brandtec-beispiel.example"),
+            ("Horvat", "horvat-beispiel.example"),
+            ("Dr. Robert Halden", "halden-group.example"),
+            ("J. Reber", "nordlicht-studio.example"),
+            ("Berger", None),
+            ("Peter Berger", None),
+            ("Peter Reber", None),
+        ]
+        for name, domain in faelle:
+            with self.subTest(name=name):
+                record = w.prove_person(
+                    self.cfg, self.clients,
+                    {"name": name, "firma": "", "mails": [], "domains": []})
+                if domain is None:
+                    self.assertEqual(record["mails"], [])
+                    self.assertEqual(record["domains"], [])
+                else:
+                    self.assertEqual(record["domains"], [domain])
+                    self.assertEqual(len(record["mails"]), 1)
+                    self.assertEqual(record["candidates"], [])
+
+    def test_rueckfall_schweigt_fuer_bekannte_fragt_fuer_mehrdeutige(self):
+        self._import()
+        self.set_cursor()
+        self.make_ac_db([])
+        betreffe = ["Jonas Reber", "Lindqvist", "Krüger, Timo",
+                    "Name Zedent: Felix Brandt", "Horvat",
+                    "Dr. Robert Halden", "Berger", "Unbekannter Zedent Xyz"]
+        self.clients.activities = [
+            act(f"o5-{i}", f"2026-11-02T{10 + i}:00:00+01:00",
+                betreff, "Anbei die Abmahnung zur Prüfung.")
+            for i, betreff in enumerate(betreffe)
+        ]
+        for i in range(len(betreffe)):
+            self.clients.gemini[f"o5-{i}"] = {"faelle": []}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 2)
+        text = "\n".join(self.clients.alerts)
+        self.assertIn("Berger", text)
+        self.assertIn("Unbekannter Zedent Xyz", text)
+        for name in ("Reber", "Lindqvist", "Krüger", "Brandt", "Horvat", "Halden"):
+            self.assertNotIn(name, text)
+
+
+class A1oUnklarBekannt(Base):
+    """Änderung 3: bekannte Partei → keine Unklar-Frage (auch ohne Sperre)."""
+
+    def _import(self):
+        import io
+        from contextlib import redirect_stdout
+        path = os.path.join(self.tmp.name, "bekannt.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(a1o_bekannte(), fh)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(w.known_import(self.cfg, path), 0)
+
+    def test_bekannte_partei_ohne_betreff_stichwort_still(self):
+        self._import()
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("o6", "2026-11-02T10:00:00+01:00",
+                "Re: Jonas Reber", "Anbei die Abmahnung zur Prüfung."),
+        ]
+        self.clients.gemini = {"o6": gemini_fall(
+            "abmahnung", person("abmahner", name="Jonas Reber"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_bekannte_partei_ohne_betreff_stichwort_status_ignoriert(self):
+        self._import()
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("o7", "2026-11-02T10:00:00+01:00",
+                "Timo Krüger", "Anbei die Abmahnung zur Prüfung."),
+        ]
+        self.clients.gemini = {"o7": gemini_fall(
+            "abmahnung", person("abmahner", name="Timo Krüger"))}
+        self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "ignoriert")
+
+    def test_quittieren_loescht_auch_vor_a1o_schluessel(self):
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("INSERT INTO unklar_fragen(party_key,text,first_at,last_at) VALUES(?,?,?,?)",
+                        ("unklar:timo krüger", "Frage",
+                         "2026-11-02T10:00:00+01:00", "2026-11-02T10:00:00+01:00"))
+            con.commit()
+        finally:
+            con.close()
+        self.assertEqual(w.quittieren(self.cfg, partei="Timo Krüger"), 0)
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = con.execute("SELECT COUNT(*) FROM unklar_fragen").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(n, 0)
+
+    def test_gemischt_nur_unbekannte_wird_gefragt(self):
+        self._import()
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("o8", "2026-11-02T10:00:00+01:00",
+                "Rückfrage", "Bitte um Stellungnahme."),
+        ]
+        self.clients.gemini = {"o8": gemini_fall(
+            "abmahnung",
+            person("abmahner", name="Jonas Reber"),
+            person("abmahner", firma="Fremd Fiktiv GmbH"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Fremd Fiktiv GmbH", self.clients.alerts[0])
+        self.assertNotIn("Reber", self.clients.alerts[0])
+
+
+def a1p_bekannte():
+    """known_parties mit den Trockenlauf-8-Nachnamen (Vornamen aus Betreff bzw. Initial)."""
+    def eintrag(partei, slug):
+        return {"partei": partei, "mails": [f"info@{slug}.example"],
+                "domains": [f"{slug}.example"], "beleg": "Akt P"}
+    return [
+        eintrag("N. Budow", "budow-beispiel"),
+        eintrag("Noah Röller", "roeller-beispiel"),
+        eintrag("N. Herz", "herz-beispiel"),
+        eintrag("N. Neu", "neu-beispiel"),
+        eintrag("N. Winzen", "winzen-beispiel"),
+        eintrag("N. Rankl", "rankl-beispiel"),
+        eintrag("N. Sochor", "sochor-beispiel"),
+        eintrag("N. Pacek", "pacek-beispiel"),
+        eintrag("N. Litwinow", "litwinow-beispiel"),
+        eintrag("Kay M. Stankov", "stankov-beispiel"),
+        eintrag("Anna Weber", "weber-a-beispiel"),
+        eintrag("Tom Weber", "weber-b-beispiel"),
+    ]
+
+
+class A1pBekannterNachname(Base):
+    """Befund 2: Nur-Nachname im Betreff trifft die bekannte Partei (Betreffe wörtlich)."""
+
+    TEMPLATE = "Rechtsanwaltliche Vertretung: {} ./. Heeg Consulting GmbH – Az: CY-{}"
+
+    def _import(self):
+        import io
+        from contextlib import redirect_stdout
+        path = os.path.join(self.tmp.name, "bekannt.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(a1p_bekannte(), fh)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(w.known_import(self.cfg, path), 0)
+
+    def test_rueckfall_schweigt_fuer_eindeutige_nachnamen(self):
+        self._import()
+        self.set_cursor()
+        self.make_ac_db([])
+        stille = ["Budow", "Röller", "Herz", "Winzen", "Rankl", "Sochor", "Pacek", "Litwinow"]
+        betreffe = ([self.TEMPLATE.format(n, 20001 + i) for i, n in enumerate(stille)]
+                    + [self.TEMPLATE.format("Neu", 20009),
+                       self.TEMPLATE.format("Weber", 20010),
+                       "26/07174, Heeg Consulting GmbH ./. Röller, Noah Unterlassung u.a.",
+                       "Unser Zeichen: CY-20012 | Name Zedent: Dr. Kay Stankov | Frist 20.11.2026"])
+        self.clients.activities = [
+            act(f"p1-{i}", f"2026-11-02T{10 + i}:00:00+01:00", betreff,
+                "Anbei die Abmahnung zur Prüfung.")
+            for i, betreff in enumerate(betreffe)
+        ]
+        for i in range(len(betreffe)):
+            self.clients.gemini[f"p1-{i}"] = {"faelle": []}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        # nur „Neu“ (< 4 Buchstaben) und der mehrdeutige „Weber“ fragen noch
+        self.assertEqual(len(self.clients.alerts), 2)
+        text = "\n".join(self.clients.alerts)
+        self.assertIn("Neu", text)
+        self.assertIn("Weber", text)
+        for name in ("Budow", "Röller", "Herz", "Winzen", "Rankl", "Sochor",
+                     "Pacek", "Litwinow", "Stankov"):
+            self.assertNotIn(name, text)
+
+    def test_unklar_schweigt_fuer_bekannten_nachnamen_im_betreff(self):
+        self._import()
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("p2", "2026-11-02T10:00:00+01:00",
+                self.TEMPLATE.format("Budow", 20001),
+                "Anbei die Abmahnung zur Prüfung."),
+        ]
+        self.clients.gemini = {"p2": gemini_fall(
+            "abmahnung", person("abmahner", firma="sturmfrei media"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_bekannte_werte_mit_betreff_stichwort_werden_gesperrt(self):
+        self._import()
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("p3", "2026-11-02T10:00:00+01:00",
+                self.TEMPLATE.format("Budow", 20001),
+                "Anbei die Abmahnung zur Prüfung."),
+        ]
+        self.clients.gemini = {"p3": gemini_fall(
+            "abmahnung", person("abmahner", name="N. Budow"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertIn("info@budow-beispiel.example", self.clients.blocked)
+        self.assertIn("budow-beispiel.example", self.clients.blocked)
+        self.assertEqual(self.clients.alerts, [])
+
+
+class A1pHomburg(Base):
+    """Befund 1: Ortsname „Homburg“ belegt keine fremden Domains (Betreff/Domains wörtlich)."""
+
+    KOI = "<html><body><h1>Impressum</h1><p>KOI Bad & Sauna, Homburg/Saar</p></body></html>"
+    WOLF = "<html><body><h1>Impressum</h1><p>Wolf Webdesign, Bad Homburg</p></body></html>"
+
+    def test_betreff_firma_schlaegt_gemini_kurzform(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("p4", "2026-11-02T10:00:00+01:00",
+                "Re: Sperrliste: Homburg Marketing GmbH",
+                "Anbei die Abmahnung zur Prüfung."),
+        ]
+        self.clients.gemini = {"p4": gemini_fall(
+            "abmahnung", person("abmahner", firma="Homburg",
+                                domains=["homburg-marketing.de", "koi-homburg.de",
+                                         "wolf-webentwicklung.de"]))}
+        self.clients.pages = {
+            "https://homburg-marketing.de/impressum":
+                "<html><body><h1>Impressum</h1><p>Homburg Marketing GmbH, Homburg</p></body></html>",
+            "https://koi-homburg.de/impressum": self.KOI,
+            "https://wolf-webentwicklung.de/impressum": self.WOLF,
+        }
+        self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(finding["domains"], ["homburg-marketing.de"])
+        self.assertEqual(finding["partei"], "Homburg Marketing GmbH")
+
+    def test_einwort_kern_ohne_rechtsform_belegt_nicht(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("p5", "2026-11-02T10:00:00+01:00",
+                "Abmahnung", "Anbei die Abmahnung zur Prüfung."),
+        ]
+        self.clients.gemini = {"p5": gemini_fall(
+            "abmahnung", person("abmahner", firma="Homburg",
+                                domains=["koi-homburg.de", "wolf-webentwicklung.de",
+                                         "homburg-beispiel.example"]))}
+        self.clients.pages = {
+            "https://koi-homburg.de/impressum": self.KOI,
+            "https://wolf-webentwicklung.de/impressum": self.WOLF,
+            "https://homburg-beispiel.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Homburg GmbH, Berlin</p></body></html>",
+        }
+        self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(finding["domains"], ["homburg-beispiel.example"])
+
+    def test_fremde_betreff_firma_ohne_bezug_ersetzt_nicht(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("p6", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Fremd GmbH", "Anbei die Abmahnung zur Prüfung."),
+        ]
+        self.clients.gemini = {"p6": gemini_fall(
+            "abmahnung", person("abmahner", firma="Homburg",
+                                domains=["koi-homburg.de"]))}
+        self.clients.pages = {"https://koi-homburg.de/impressum": self.KOI}
+        self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "unklar")
+        self.assertEqual(finding["parteien"], ["Homburg"])
+
+    def test_impressum_match_einwort_kern_braucht_rechtsform_daneben(self):
+        gmbh = "<html><body><p>Homburg GmbH, Berlin</p></body></html>"
+        self.assertFalse(w._impressum_match(self.KOI, "", "Homburg"))
+        self.assertFalse(w._impressum_match(self.WOLF, "", "Homburg"))
+        self.assertTrue(w._impressum_match(gmbh, "", "Homburg"))
+        self.assertTrue(w._impressum_match(gmbh, "", "Homburg GmbH"))
+
+    def test_firma_im_betreff_extrahiert_erste_fremde(self):
+        self.assertEqual(w._firma_im_betreff("Re: Sperrliste: Homburg Marketing GmbH"),
+                         "Homburg Marketing GmbH")
+        self.assertEqual(w._firma_im_betreff(
+            "Rechtsanwaltliche Vertretung: Budow ./. Heeg Consulting GmbH – Az: CY-20001"), "")
+        self.assertEqual(w._firma_im_betreff(
+            "26/03744, Heeg Consulting GmbH ./. Muster Werbemittel e.K. Schadensersatz"),
+            "Muster Werbemittel e.K.")
+        self.assertEqual(w._firma_im_betreff("Abmahnung wegen Spam"), "")
+        self.assertEqual(w._firma_im_betreff("Unterlassung: Müller AG"), "Müller AG")
+
+
+class A1qRechtsberufDomain(Base):
+    """Befund 1: Anwalts-Impressum belegt nie (Betreff/Domain wörtlich)."""
+
+    CERTA = ("<html><body><h1>Impressum</h1><p>CERTA LEGE Rechtsanwälte PartG mbB, Köln. "
+             "Die Rechtsanwälte sind zugelassen bei der Rechtsanwaltskammer Köln.</p></body></html>")
+
+    def test_anwaltsdomain_wird_nie_belegt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("q1", "2026-11-02T10:00:00+01:00",
+                "AW: Unvollständige Abmahnung - Seiten 4 bis 6 fehlen",
+                "Anbei die Abmahnung zur Prüfung."),
+        ]
+        self.clients.gemini = {"q1": gemini_fall(
+            "abmahnung", person("abmahner", firma="CERTA LEGE",
+                                domains=["certalege.eu"]))}
+        self.clients.pages = {"https://certalege.eu/impressum": self.CERTA}
+        self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "unklar")
+        self.assertEqual(finding["domains"], [])
+        self.assertEqual(finding["candidates"], [])
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT is_own, rolle FROM domain_owner_cache WHERE domain=?",
+                              ("certalege.eu",)).fetchone()
+        finally:
+            con.close()
+        self.assertEqual(tuple(row), (0, "recht"))
+
+
+class A1qPersonenNachname(Base):
+    """Befund 2: Firmen-Schlusswort gilt nie als bekannter Nachname."""
+
+    def _import(self, parteien):
+        import io
+        from contextlib import redirect_stdout
+        path = os.path.join(self.tmp.name, "bekannt.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(parteien, fh)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(w.known_import(self.cfg, path), 0)
+
+    def test_firmen_schlusswort_fragt_trotz_heeg_consulting_im_betreff(self):
+        self._import([{"partei": "Chrometrix Consulting GmbH", "mails": ["info@chrometrix.example"],
+                        "domains": ["chrometrix.example"], "beleg": "Akt C"}])
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("q2", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: NeueFirma GmbH ./. Heeg Consulting GmbH",
+                "Bitte um Prüfung."),
+        ]
+        self.clients.gemini = {"q2": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("NeueFirma GmbH", self.clients.alerts[0])
+
+    def test_personen_nachname_schweigt_weiter(self):
+        self._import([{"partei": "N. Budow", "mails": ["info@budow-beispiel.example"],
+                        "domains": ["budow-beispiel.example"], "beleg": "Akt P"}])
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("q3", "2026-11-02T10:00:00+01:00",
+                "Rechtsanwaltliche Vertretung: Budow ./. Heeg Consulting GmbH – Az: CY-20001",
+                "Anbei die Abmahnung zur Prüfung."),
+        ]
+        self.clients.gemini = {"q3": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+
+class A1rMailDomainRolle(Base):
+    """Befund Trockenlauf 10: Mail-Domain läuft durch dieselbe Rollenprüfung."""
+
+    CERTA = ("<html><body><h1>Impressum</h1><p>CERTA LEGE Rechtsanwälte PartG mbB, Köln. "
+             "Die Rechtsanwälte sind zugelassen bei der Rechtsanwaltskammer Köln.</p></body></html>")
+
+    def test_mail_an_rechtsberuf_domain_nicht_belegt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("r1", "2026-11-02T10:00:00+01:00",
+                "AW: Unvollständige Abmahnung - Seiten 4 bis 6 fehlen",
+                "Anbei die Abmahnung zur Prüfung."),
+        ]
+        self.clients.gemini = {"r1": gemini_fall(
+            "abmahnung", person("abmahner", name="Henkel", mails=["henkel@certalege.eu"]))}
+        self.clients.pages = {"https://certalege.eu/impressum": self.CERTA}
+        self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "unklar")
+        self.assertEqual(finding["mails"], [])
+        self.assertEqual(finding["domains"], [])
+        self.assertEqual(finding["candidates"], [])
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT is_own, rolle FROM domain_owner_cache WHERE domain=?",
+                              ("certalege.eu",)).fetchone()
+        finally:
+            con.close()
+        self.assertEqual(tuple(row), (0, "recht"))
+
+    def test_normale_firmenmail_bleibt_belegt(self):
+        self.clients.pages = {
+            "https://firma-normal.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Firma Normal GmbH, Berlin</p></body></html>",
+        }
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "", "firma": "Firma Normal GmbH",
+             "mails": ["info@firma-normal.example"], "domains": []})
+        self.assertEqual(record["mails"], ["info@firma-normal.example"])
+        self.assertEqual(record["domains"], ["firma-normal.example"])
+
+    def test_mail_an_eigene_domain_verworfen(self):
+        self.cfg["OWN_DOMAINS"] = "eigene-firma.example"
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "", "firma": "Fremd GmbH",
+             "mails": ["info@eigene-firma.example"], "domains": []})
+        self.assertEqual(record["mails"], [])
+        self.assertEqual(record["domains"], [])
+        self.assertEqual(getattr(self.clients, "pages_read", []), [])
+
+    def test_sperren_verwirft_rolle_und_meldet_nur_anzahl(self):
+        import io
+        from contextlib import redirect_stderr
+        self.clients.pages = {"https://certalege.eu/impressum": self.CERTA}
+        path = os.path.join(self.tmp.name, "sperre.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([{"partei": "Henkel", "mails": ["henkel@certalege.eu"],
+                        "domains": ["certalege.eu"], "beleg": "Akt R"}], fh)
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.sperren(self.cfg, self.clients, path), 0)
+        self.assertEqual(self.clients.blocked, [])
+        err = buf.getvalue()
+        self.assertIn("2", err)
+        self.assertNotIn("henkel@certalege.eu", err)
+        self.assertNotIn("certalege.eu", err)
+
+    def test_known_import_verwirft_rolle_und_meldet_nur_anzahl(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        self.clients.pages = {"https://certalege.eu/impressum": self.CERTA}
+        path = os.path.join(self.tmp.name, "bekannt.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([{"partei": "Henkel", "mails": ["henkel@certalege.eu"],
+                        "domains": ["certalege.eu"], "beleg": "Akt R"}], fh)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(w.known_import(self.cfg, path, self.clients), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"parteien": 0})
+        self.assertIn("2", err.getvalue())
+        self.assertNotIn("henkel@certalege.eu", err.getvalue())
+        self.assertNotIn("certalege.eu", err.getvalue())
 
 
 if __name__ == "__main__":

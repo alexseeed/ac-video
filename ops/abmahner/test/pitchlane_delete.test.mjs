@@ -346,7 +346,7 @@ test('A1j: leere Queue prüft Login höchstens 1×/24h und schreibt Stempel', as
   const fs = memFs();
   const out = logger();
   const code = await runJobs({
-    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, ...out,
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, settleMs: 1, ...out,
   });
   assert.equal(code, 0);
   assert.ok(web.some((c) => c.url.includes('/json/new?')));
@@ -367,11 +367,12 @@ test('A1j: leere Queue prüft Login höchstens 1×/24h und schreibt Stempel', as
 test('A1j: fehlender Login ruft air-login-fehlt und schließt Tab', async () => {
   const { execFn, calls } = fakeExecArgv({ exported: [] });
   const { fetchFn, calls: web } = fakeFetch();
-  const WS = fakeWSLogin({ login: { hasToken: false, expiresAt: null } });
+  const ausgeloggt = { hasToken: false, expiresAt: null };
+  const WS = fakeWSIdleLogin({ logins: [ausgeloggt, ausgeloggt] });
   const fs = memFs();
   const out = logger();
   const code = await runJobs({
-    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, ...out,
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, settleMs: 1, waitMs: 100, pollMs: 5, ...out,
   });
   assert.notEqual(code, 0);
   const login = calls.find((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt');
@@ -385,11 +386,12 @@ test('A1j: fehlender Login ruft air-login-fehlt und schließt Tab', async () => 
 test('A1j: abgelaufenes Token gilt als abgemeldet', async () => {
   const { execFn, calls } = fakeExecArgv({ exported: [] });
   const { fetchFn } = fakeFetch();
-  const WS = fakeWSLogin({ login: { hasToken: true, expiresAt: Math.floor(NOW / 1000) - 10 } });
+  const abgelaufen = { hasToken: true, expiresAt: Math.floor(NOW / 1000) - 10 };
+  const WS = fakeWSIdleLogin({ logins: [abgelaufen, abgelaufen] });
   const fs = memFs();
   const out = logger();
   const code = await runJobs({
-    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, ...out,
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, settleMs: 1, waitMs: 100, pollMs: 5, ...out,
   });
   assert.notEqual(code, 0);
   assert.ok(calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
@@ -521,4 +523,56 @@ test('A1l: CDP-unerreichbar bei Login-Prüfung meldet air-chrome-fehlt', async (
   });
   assert.notEqual(code, 0);
   assert.ok(calls.some((c) => c.argv[c.argv.length - 1] === 'air-chrome-fehlt'));
+});
+
+// A1m: Idle-Login-Prüfung mit Reload (Live-Fall: gespeichertes Token
+// abgelaufen, nach Reload 124 min gültig → keine Meldung).
+
+function fakeWSIdleLogin({ logins }) {
+  const sent = [];
+  let idx = 0;
+  let reloaded = false;
+  return class FakeWS {
+    static sent = sent;
+    static wasReloaded() { return reloaded; }
+    constructor(url) {
+      this.url = url;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      sent.push(msg);
+      const expr = msg.params?.expression ?? '';
+      let value;
+      if (expr.includes('location.origin')) {
+        value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
+      } else if (expr.includes('location.reload')) {
+        reloaded = true;
+        value = JSON.stringify('reloaded');
+      } else if (expr.includes('auth0spajs')) {
+        value = JSON.stringify(logins[Math.min(idx++, logins.length - 1)]);
+      } else {
+        throw new Error(`unerwarteter Ausdruck: ${expr.slice(0, 60)}`);
+      }
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: msg.id, result: { result: { value } } }) }));
+    }
+    close() {}
+  };
+}
+
+test('A1m: abgelaufenes Token lädt neu und meldet nichts bei frischem Token', async () => {
+  const { execFn, calls } = fakeExecA1l({ exported: [] });
+  const { fetchFn, calls: web } = fakeFetch();
+  const expired = { hasToken: true, expiresAt: Math.floor(NOW / 1000) - 10 };
+  const fresh = { hasToken: true, expiresAt: Math.floor(NOW / 1000) + 7440 };
+  const WS = fakeWSIdleLogin({ logins: [expired, fresh] });
+  const fs = memFs();
+  const out = logger();
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, settleMs: 1, waitMs: 100, pollMs: 5, ...out,
+  });
+  assert.equal(code, 0);
+  assert.ok(WS.wasReloaded());
+  assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+  assert.ok(web.some((c) => c.url.includes('/json/close/')));
 });

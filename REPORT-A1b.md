@@ -415,3 +415,245 @@ Ungeprüft: Live-Formate (Instantly-Paging, Notiz-API, flaches Rechtsfeld,
 Auth0-`expiresAt`/Refresh) nur per Fake belegt; echter Reload/401/Chrome-zu
 auf dem Air; echte Quittier-Läufe. Restrisiko: <60-s-Token löst Reload auch
 bei gesundem Refresh aus (einmalig, dann Löschung).
+
+## A1m Fehlgriffe aus Trockenlauf 6 + Live-Lauf (a1ccd61 → HEAD)
+
+Je Befund erst roter Regressionstest mit dem echten Fall, dann die
+kleinste Korrektur (TDD, 10 Commits, nur Stdlib).
+- Wir nie Abmahner: Name/Firma mit `heeg`, `agentur consulting`
+  (Bindestrich = Leerzeichen), `alexander heeg`, `melina schneider`,
+  `alla ghazaryan` gilt als `wir`; Personen ohne Name und Firma
+  verworfen — in `_relevant_persons` und als Guard in `prove_person`
+  (Abmahntext-Domains bleiben reine Kandidaten mit nicht-leerem,
+  nicht-eigenem Namen).
+- Eigene Domains hart aus: `OWN_DOMAINS`-Env (kommagetrennt,
+  Pflicht für run/tick/sperren/known-import) plus feste Liste (neu:
+  `kunden-auf-knopfdruck.de`, auch Subdomains); Kandidaten, deren
+  Impressum Heeg/Agentur Consulting nennt, gelten als eigen
+  (7-Tage-Cache `domain_owner_cache`) — nie Beleg, nie Frage.
+  Eigene Mail-Domains gehören ins Env (kein Impressums-Abruf im
+  Mail-Pfad; der exakte URL-Zähler-Test bleibt grün).
+- Gemini deterministisch: `generationConfig.temperature = 0`
+  (neben thinkingBudget 0).
+- Bekannte Abmahner zuerst: `known_parties` (norm_partei, Mails,
+  Domains, Quelle, seit), gefüllt aus jeder erfolgreichen Sperre
+  (run, Pending-Drain, Nachtrag) plus einmalig per
+  `known-import --datei <json>`; Treffer (Partei- oder Alias-Norm)
+  übernimmt die Werte ohne Kandidatensuche und Frage.
+- Rückfallnetz ruhig: Frage nur bei Zwei-Schlüssel-Stichwort und
+  ohne Stoppwort im Betreff (`rückforderung|forderung|mahnbescheid|
+  rechnung|zahlung|vergleich|insolvenz|trustpilot`) und ohne bekannte
+  Partei im Betreff; PDF allein fragt nicht mehr (`RUECKFALL_RE`
+  entfernt).
+- Unklar-Frage: höchstens 3 Kandidaten, nur mit Nachnamen- oder
+  Firmenwort-Treffer im Impressum, sonst Website-Variante.
+- Air-Idle-Check: nach `complete` 5 s warten, Token lesen,
+  abgelaufen → Reload + bis 30 s erneut prüfen, erst dann
+  `air-login-fehlt` (gleiche `tokenOk`-Regel wie vor dem Löschen).
+- CRM-Kandidatensuche: Anfrage von Sonderzeichen gesäubert;
+  HTTP-400 einer Quelle leert nur sie; Sperrpfad-400 bleibt
+  `crm_sperre`-Fehler mit Pending.
+- Abnahme: `test/fixtures/dryrun6_regression.json` (6 Fälle:
+  Chrometrix/eigene Domain, Reiner/sinnlose Kandidaten,
+  hela.com/dds-produktion.de ohne Namensnennung, Behörde, Portal,
+  namenloser Abmahner) — keine eigene/Behörden-/Portal-Domain je
+  belegt; Rot auf a1ccd61 belegt (`eindeutig` für die eigene Domain),
+  grün auf HEAD.
+- Tests: `python3 -m unittest discover -s ops/abmahner/test` 203/203,
+  `node --test ops/abmahner/test/pitchlane_delete.test.mjs` 18/18.
+  Drei alte Tests an den Spec angepasst (PDF fragt nicht, zwei
+  Phrasen-Fixtures mit Nachnamen-Treffer).
+- Controller: Skript + Air-Job deployen, `OWN_DOMAINS` in
+  `/etc/abmahner-waechter.env` setzen (Pflicht, sonst Exit 1),
+  einmal `known-import --datei` mit den belegten Sperren füttern.
+  Ungeprüft: echte Trockenlauf-6-Wiederholung, echte
+  Gemini-Determiniertheit bei Röller-Texten, echter Idle-Reload auf
+  dem Air, echte CRM-400-Anfrage. Restrisiko: unbekannte eigene
+  Domain ohne Env-Eintrag und ohne Heeg/Agentur-Impressum wird nicht
+  erkannt; Stoppwort im Betreff unterdrückt die Rückfallfrage auch
+  bei echter Abmahnung im Thread (gewollt: lieber still als
+  sinnlos — unklare Personen fragen weiterhin).
+
+## A1o Befunde aus Trockenlauf 7 (db31627 → HEAD)
+
+- Befund 1 (falsche Sperre): „Fwd: Pilotprojekt
+  (erfolgsbasiert)“ sperrte eine Geschäftspartner-Domain,
+  „Unser Zeichen: 26/08196“ (Urheberhinweis „unerlaubte
+  Verwendung geschützter Materialien“) zwei fremde Domains —
+  das Stichwort stand jeweils nur im Text. Ab jetzt sperrt
+  und löscht der Wächter nur noch automatisch, wenn das
+  Rechtsanspruchs-Stichwort im Betreffkern steht (ohne
+  AW:/WG:/Re:/Fwd:-Ketten); sonst höchstens Frage.
+  Urheber-Hinweise (geschützter Materialien, Urheberrecht,
+  Bildrechte, Lizenz) sind auch im Betreff nie automatisch.
+- Befund 2 (bekannte Abmahner nicht erkannt): „Name
+  (Firma)“-Einträge trafen weder volle Namen noch
+  „Nachname, Vorname“, Titel- oder Nur-Nachname-Betreffe —
+  Rückfallnetz und Unklar fragten unnötig. Neue
+  Normalisierung (ohne Klammern/Rechtsformen/Titel,
+  gefaltet, Nachname gedreht) für `known_parties`,
+  Betreff und Gemini-Namen; Treffer bei vollem
+  Schlüssel (a) oder eindeutigem Nachnamen mit passendem
+  oder fehlendem Vornamen (b), mehrdeutig heißt kein
+  Treffer. Gilt für `prove_person` und Rückfallnetz;
+  bekannte Parteien lösen keine Unklar-Frage mehr aus
+  (Status `ignoriert` statt Sperre ohne Betreff-Stichwort).
+- Zwei alte Tests an den neuen Vertrag angepasst:
+  `alt-03` („Unser Zeichen: …“, Stichwort nur im Text)
+  ist jetzt `unklar` statt `eindeutig` (Erwartung und
+  Fixture); A1jCursor-Thread trägt ein Betreff-Stichwort,
+  damit er weiter „verarbeitet“ belegt. `quittieren`
+  löst übergangsweise auch vor-A1o-Schlüssel.
+- Tests: `python3 -m unittest discover -s
+  ops/abmahner/test` 222/222 (10 neue A1o-Tests, rot auf
+  HEAD belegt), `node --test
+  ops/abmahner/test/pitchlane_delete.test.mjs` 18/18.
+  Controller: kein Re-Import nötig (alte Schlüssel
+  treffen weiterhin; doppelte Zeilen gleicher Werte
+  zählen als eine Partei). Ungeprüft: echte
+  Trockenlauf-7-Wiederholung mit den Live-Daten.
+  Restrisiko: Nur-Nachname in langem Betrefftext kann
+  wegen Positionsstrenge weiter fragen (sichere
+  Richtung); Firmenname aus Klammerzusatz („Name
+  (Firma)“) trifft allein nicht; ue-Umschrift
+  („Krueger“) faltet nicht auf „Krüger“.
+
+## A1p Befunde aus Trockenlauf 8 (23ad9a3 → HEAD)
+
+- Befund 1 (falsche Sperre über Ortsnamen): „Re:
+  Sperrliste: Homburg Marketing GmbH“ belegte neben
+  `homburg-marketing.de` auch `koi-homburg.de` und
+  `wolf-webentwicklung.de`, deren Impressum nur das
+  Wort „Homburg“ nennt. Zwei Korrekturen: (a) Einwort-
+  Firmenkern zählt nur noch mit Rechtsform direkt
+  daneben (unabhängig von der Wortlänge; ohne Form
+  in der Angabe zählt jede Rechtsform); Mehrwortkerne
+  weiter als ganze Wortfolge. (b) Steht im Betreff
+  ein Firmenname mit Rechtsform, ersetzt er Geminis
+  Kurzform derselben Firma für Beleg und Partei-
+  Schlüssel — nur wenn die Kurzform darin enthalten
+  ist und die Betreff-Firma nicht die eigene (sonst
+  würde „Budow ./. Heeg Consulting GmbH“ den
+  Abmahner neutralisieren).
+- Befund 2 (Rückfall-Fragen zu bekannten
+  Abmahnern): Betreffe mit Nur-Nachname („Budow“,
+  „Röller, Noah“, „Dr. Kay Stankov“ u. a.) fragten,
+  weil der (b)-Abgleich nur das letzte Betreff-Wort
+  prüfte (A1o-Restrisiko). Jetzt gilt ein Betreff-
+  Wort (≥ 4 Buchstaben), das genau einem bekannten
+  Nachnamen entspricht, als bekannte Partei — keine
+  Rückfall- und keine Unklar-Frage; mehrdeutige
+  Nachnamen fragen weiter. Bekannte Werte werden bei
+  Betreff-Stichwort gesperrt wie bisher (Test).
+  Unterdrückte Unklar-Fälle bleiben im Dry-Run als
+  `unklar` sichtbar (nur die Frage entfällt).
+- Tests: 8 neu (`A1pBekannterNachname`,
+  `A1pHomburg`, erst rot, dann grün):
+  `python3 -m unittest discover -s ops/abmahner/test`
+  230/230, `node --test
+  ops/abmahner/test/pitchlane_delete.test.mjs` 18/18.
+  Controller: nichts zu tun (kein Re-Import nötig).
+  Ungeprüft: echte Trockenlauf-8-Wiederholung mit
+  den Live-Daten. Restrisiko: Kurznachnamen (< 4,
+  z. B. „Neu“) fragen weiter (gewollt); Betreff-Wort
+  trifft auch Firmen-Schlusswort („Consulting“),
+  Eindeutigkeit schützt nur vor Mehrdeutigkeit, nicht
+  vor Zufallswörtern.
+
+## A1q Befunde aus Trockenlauf 9 (45d4a33 → HEAD)
+
+- Befund 1 (Anwaltsdomain belegt): „AW:
+  Unvollständige Abmahnung - Seiten 4 bis 6 fehlen“
+  belegte `certalege.eu` (Kanzlei CERTA LEGE,
+  gegnerischer Anwalt) als eindeutig — das
+  Domain-Label-Muster kennt diesen Namen nicht. Jetzt
+  trägt jede Kandidaten- und Abmahntext-Domain eine
+  Rolle aus einer Stelle (`_domain_rolle`, wie
+  bisher Eigen-Domain): Nennt das (gefaltete)
+  Impressum `Rechtsanwalt|Rechtsanwältin|…|Kanzlei|…
+  |Notar|Inkasso|zugelassen bei` (Wortgrenzen), gilt
+  sie als Rechtsberufs-Domain und wird wie eine
+  eigene übersprungen — nie Beleg, nie Frage, also
+  auch nie Sperre und nie Löschung. Die Rolle steht
+  7 Tage in `domain_owner_cache` (neue Spalte
+  `rolle`: `recht`; Alt-DBs per ALTER migriert);
+  `_ist_eigene_domain` delegiert dorthin.
+- Befund 2 (Firmen-Schlusswort als Nachname):
+  `_nachname_im_betreff` nahm `k[-1]` jedes
+  Schlüssels, auch „consulting“ aus Firmen — fast
+  jeder Kanzlei-Betreff enthält „Heeg Consulting
+  GmbH“. Jetzt zählen nur Personen-Schlüssel
+  (mind. 2 Wörter, kein Rechtsformrest, Schlusswort
+  nicht in der Firmenwortliste); Firmenwörter und
+  eigene Namensteile sind nie Nachname, und die
+  Betreff-Tokens werden vorher um „Heeg Consulting
+  GmbH“ bereinigt. „Chrometrix Consulting GmbH“
+  allein fragt wieder; „Budow“ schweigt weiter.
+- Tests: 3 neu (`A1qRechtsberufDomain`,
+  `A1qPersonenNachname`, beide Befunde erst rot,
+  Guard grün): `python3 -m unittest discover -s
+  ops/abmahner/test` 233/233, `node --test
+  ops/abmahner/test/pitchlane_delete.test.mjs` 18/18.
+  Controller: kein Re-Import nötig; vor-A1q-
+  Cache-Zeilen ohne Rolle gelten bis TTL-Ablauf —
+  bei Bedarf `DELETE FROM domain_owner_cache
+  WHERE domain='certalege.eu'`. Ungeprüft: echte
+  Trockenlauf-9-Wiederholung mit den Live-Daten.
+  Restrisiko: Mails an Rechtsberufs-Domains ohne
+  Label-Treffer belegen weiter (kein Impressum-
+  Abruf je Mail); Nachtrag-Sperre prüft keine
+  Impressum-Rolle (manuell geprüfter Pfad);
+  ae-Umschrift („Rechtsanwaelte“) faltet nicht;
+  Firmenwortliste endlich (sichere Richtung: fragt
+  eher).
+
+## A1r Rollenprüfung auch für Mail-Domains (Trockenlauf 10) (ff2377c → HEAD)
+
+- Befund: „AW: Unvollständige Abmahnung - Seiten 4
+  bis 6 fehlen“ belegte `certalege.eu` (Kanzlei
+  CERTA LEGE) weiter als eindeutig — Gemini
+  lieferte `henkel@certalege.eu` als Abmahner-Mail,
+  Mail-Domains belegten direkt ohne die
+  Impressum-Rollenprüfung (lief nur für
+  Kandidaten-Domains).
+- Fix an der gemeinsamen Ursache: neue Stelle
+  `_domain_verworfen` (Env-/feste Listen,
+  Label-Muster via `_excluded_domain`,
+  Impressum-Rolle `eigen`/`recht` via
+  `_domain_rolle` mit 7-Tage-Cache). Jede Domain
+  aus Mail, Abmahntext, Kandidat oder
+  `known_parties` läuft hindurch (`_clean_mails`,
+  `_bekannte_werte`, Kandidaten-Schleife,
+  `_sperren_filter`). Rolle `eigen`/`recht` →
+  Domain und alle Mails dieser Domain verworfen
+  (nie Beleg, nie Sperre, nie Löschung).
+  Freemail-Mails bleiben gültig (keine
+  Domainprüfung, keine Kandidatensuche).
+- `sperren --datei` und `known-import` (jetzt
+  mit Clients) wenden dieselbe Prüfung an;
+  verworfene Werte nur als Anzahl auf stderr
+  (`N Werte verworfen`, keine Werte).
+  `known-import` ohne Clients bleibt
+  listen-basiert (Altaufrufe/Tests).
+- Tests: 5 neu (`A1rMailDomainRolle`, erst rot:
+  2 FAIL + 1 ERROR, 2 Gegenproben grün):
+  Anwalts-Mail nicht belegt (Cache `recht`),
+  normale Firmenmail belegt, Env-eigene Mail
+  verworfen ohne Abruf, sperren/known-import
+  verwerfen + melden Anzahl ohne Werte. Zwei
+  alte Tests isoliert (Cache vorbefüllt, Zweck
+  unverändert): A1e-Timeout-Zähler,
+  A1m-bekannt-ohne-Suche.
+  `python3 -m unittest discover -s
+  ops/abmahner/test` 238/238, `node --test
+  ops/abmahner/test/pitchlane_delete.test.mjs`
+  18/18. Controller: nichts zu tun (kein
+  Re-Import; alte Cache-Zeilen gelten bis TTL;
+  Nachtrag mit eigen/recht-Werten meldet Anzahl
+  auf stderr). Ungeprüft: echte
+  Trockenlauf-10-Wiederholung. Restrisiko:
+  Erstkontakt je Mail-Domain löst
+  Impressum-Abrufe aus (dann 7 Tage Cache);
+  ae-Umschrift faltet weiter nicht;
+  ungültige Importwerte zählen in der Anzahl
+  mit.

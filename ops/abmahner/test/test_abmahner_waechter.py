@@ -4240,5 +4240,39 @@ class A1mCrmSucheRobust(Base):
         self.assertEqual(rows, [("Firma C GmbH",)])
 
 
+class A1mTrockenlaufDryRun6(Base):
+    def test_regressionsset_ohne_fehlgriffe(self):
+        with open(os.path.join(FIXTURES, "dryrun6_regression.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.make_ac_db([])
+        for entry in data["activities"]:
+            self.clients.activities.append(
+                act(entry["id"], entry["date_created"], entry["subject"], entry["body_text"]))
+            self.clients.gemini[entry["id"]] = entry["gemini"]
+            for key, domains in (entry.get("grounding") or {}).items():
+                self.clients.grounding[key] = domains
+            for domain, html in (entry.get("impressum") or {}).items():
+                self.clients.pages[f"https://{domain}/impressum"] = html
+        code = w.run(self.cfg, self.clients, dry_run=True, since="2026-01-01T00:00:00+00:00")
+        self.assertEqual(code, 0)
+        alle = self.dryrun_report()["activities"]
+        nach_id = {}
+        for finding in alle:
+            nach_id.setdefault(finding["id"], []).append(finding)
+        status = {fid: [f["status"] for f in fl] for fid, fl in nach_id.items()}
+        self.assertEqual(status["dr6-01"], ["unklar"])
+        self.assertEqual(status["dr6-02"], ["unklar"])
+        self.assertEqual(status["dr6-03"], ["unklar"])
+        self.assertEqual(status["dr6-04"], ["unklar"])
+        self.assertEqual(status["dr6-05"], ["eindeutig"])
+        self.assertEqual(nach_id["dr6-05"][0]["domains"], ["musterbau-dr6.example"])
+        self.assertEqual(status["dr6-06"], ["rueckfall"])
+        for finding in alle:
+            werte = list(finding.get("mails", [])) + list(finding.get("domains", []))
+            for verboten in data["verbotene_domains"]:
+                for wert in werte:
+                    self.assertNotIn(verboten, wert, finding["id"])
+
+
 if __name__ == "__main__":
     unittest.main()

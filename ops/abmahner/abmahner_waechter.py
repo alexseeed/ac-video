@@ -46,6 +46,9 @@ EXCLUDED_DOMAINS = {"cyfire.de", "palebridge.com", "clpr.eu", "anwalt-kg.de",
                     "copecart.com", "qonto.com", "instagram.com", "google.com",
                     "kp-recht.de"}
 EXCLUDED_RE = re.compile(r"(^|[.-])(ra|rae|rechtsanw\w*|anwalt\w*|anwaelte|anwaltskanzlei\w*|kanzlei\w*|inkasso\w*|justiz|gericht\w*|notar\w*)([.-]|$)")
+RECHTSBERUF_RE = re.compile(r"(?<![a-z0-9])(rechtsanwaltskammer|rechtsanwaltin|rechtsanwalte|"
+                            r"rechtsanwalt|anwaltskanzlei|kanzlei|notar|inkasso|"
+                            r"zugelassen bei)(?![a-z0-9])")
 RECHTSPORTALE = frozenset({"jurawelt.com", "anwalt.de", "juraforum.de", "frag-einen-anwalt.de",
                            "kanzleien.de", "rechtsanwalt.com", "haufe.de", "lto.de"})
 BEHOERDEN_ENDUNGEN = frozenset({"gv.at", "gov", "bund.de", "admin.ch", "europa.eu",
@@ -68,6 +71,11 @@ WIR_MARKEN = ("heeg", "agentur consulting", "alexander heeg",
               "melina schneider", "alla ghazaryan")
 LEGAL_TOKENS = {"gmbh", "ug", "ek", "e", "k", "gbr", "ohg", "kg", "ag",
                 "haftungsbeschränkt", "haftungsbeschraenkt"}
+FIRMENWORTE = frozenset({"consulting", "marketing", "media", "digital", "agentur", "agency",
+                         "design", "webdesign", "services", "service", "solutions", "software",
+                         "studio", "studios", "recruiting", "personal", "management",
+                         "production", "produktion", "verlag", "group", "gruppe", "systems",
+                         "it", "gmbh", "ug", "heeg", "alexander"})
 LEGAL_FORMS = re.compile(r"\b(gmbh|ug|e\.k\.|ek|haftungsbeschr.nkt|gbr|ohg|kg|ag|gmbh\s*&\s*co\.?\s*kg)\b", re.I)
 RELEVANT_ARTEN = {"abmahnung", "unterlassung_werbung", "schadensersatz_spam"}
 MAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
@@ -174,7 +182,9 @@ def open_state(state_dir):
         party_key TEXT PRIMARY KEY, text TEXT NOT NULL,
         first_at TEXT NOT NULL, last_at TEXT NOT NULL)""")
     con.execute("CREATE TABLE IF NOT EXISTS processed_activities(activity_id TEXT PRIMARY KEY, processed_at TEXT NOT NULL)")
-    con.execute("CREATE TABLE IF NOT EXISTS domain_owner_cache(domain TEXT PRIMARY KEY, is_own INTEGER NOT NULL, checked_at TEXT NOT NULL)")
+    con.execute("CREATE TABLE IF NOT EXISTS domain_owner_cache(domain TEXT PRIMARY KEY, is_own INTEGER NOT NULL, rolle TEXT NOT NULL DEFAULT '', checked_at TEXT NOT NULL)")
+    if "rolle" not in {row[1] for row in con.execute("PRAGMA table_info(domain_owner_cache)").fetchall()}:
+        con.execute("ALTER TABLE domain_owner_cache ADD COLUMN rolle TEXT NOT NULL DEFAULT ''")
     con.execute("CREATE TABLE IF NOT EXISTS known_parties(norm_partei TEXT PRIMARY KEY, mails_json TEXT NOT NULL, domains_json TEXT NOT NULL, quelle TEXT NOT NULL, since TEXT NOT NULL)")
     con.commit()
     return con
@@ -799,28 +809,40 @@ def _eigener_impressum_text(text):
     return any(marke in gefaltet for marke in OWN_IMPRESSUM_MARKEN)
 
 
-def _ist_eigene_domain(cfg, clients, domain, con=None):
-    """Eigene Domain: Liste/Env oder Impressum nennt uns; 7 Tage gecacht."""
+def _rechtsberuf_impressum(page_text):
+    """True, wenn das (gefaltete) Impressum einen Rechtsberuf nennt."""
+    return RECHTSBERUF_RE.search(_falte(_strip_tags(page_text))) is not None
+
+
+def _domain_rolle(cfg, clients, domain, con=None):
+    """Domain-Rolle per Liste oder Impressum ('eigen'/'recht'/''), 7 Tage gecacht."""
     if _own_domain(domain, cfg):
-        return True
+        return "eigen"
     conn = con if con is not None else open_state(cfg["STATE_DIR"])
     try:
-        row = conn.execute("SELECT is_own, checked_at FROM domain_owner_cache WHERE domain=?",
+        row = conn.execute("SELECT is_own, rolle, checked_at FROM domain_owner_cache WHERE domain=?",
                            (domain,)).fetchone()
         if row:
-            stamp = _parse_time(row[1])
+            stamp = _parse_time(row[2])
             if stamp is not None and _now() - stamp < DOMAIN_OWNER_TTL:
-                return bool(row[0])
+                return "eigen" if row[0] else (row[1] or "")
         home, seiten = _impressum_seiten(clients, domain)
         eigen = any(_eigener_impressum_text(t) for t in ([home] if home else []) + seiten)
-        conn.execute("INSERT INTO domain_owner_cache(domain,is_own,checked_at) VALUES(?,?,?)"
-                     " ON CONFLICT(domain) DO UPDATE SET is_own=excluded.is_own, checked_at=excluded.checked_at",
-                     (domain, 1 if eigen else 0, _iso(_now())))
+        rolle = "eigen" if eigen else ("recht" if any(_rechtsberuf_impressum(p) for p in seiten) else "")
+        conn.execute("INSERT INTO domain_owner_cache(domain,is_own,rolle,checked_at) VALUES(?,?,?,?)"
+                     " ON CONFLICT(domain) DO UPDATE SET is_own=excluded.is_own,"
+                     " rolle=excluded.rolle, checked_at=excluded.checked_at",
+                     (domain, 1 if eigen else 0, rolle, _iso(_now())))
         conn.commit()
-        return eigen
+        return rolle
     finally:
         if con is None:
             conn.close()
+
+
+def _ist_eigene_domain(cfg, clients, domain, con=None):
+    """Eigene Domain: Liste/Env oder Impressum nennt uns; 7 Tage gecacht."""
+    return _domain_rolle(cfg, clients, domain, con) == "eigen"
 
 
 def _crm_such_anfrage(query):
@@ -1084,8 +1106,8 @@ def prove_person(cfg, clients, person, con=None):
         if domain in seen or domain in domains or _is_platform_host(domain):
             continue
         seen.add(domain)
-        if _ist_eigene_domain(cfg, clients, domain, con):
-            continue  # eigene Domain: nie Beleg, nie Frage
+        if _domain_rolle(cfg, clients, domain, con):
+            continue  # eigene oder Rechtsberufs-Domain: nie Beleg, nie Frage
         _, seiten = _impressum_seiten(clients, domain)
         ok = any(_impressum_match(page, name, firma) for page in seiten)
         sinnvoll = ok or any(_impressum_sinnvoll(page, name, firma) for page in seiten)
@@ -1695,10 +1717,12 @@ def _auto_schluessel(activity):
 
 
 def _nachname_im_betreff(tokens, zeilen):
-    """True, wenn ein Betreff-Wort genau ein bekannter Nachname ist (≥4, eindeutig)."""
-    schluessel = _bekannt_schluessel(zeilen)
+    """True, wenn ein Betreff-Wort genau ein bekannter Personen-Nachname ist (≥4, eindeutig)."""
+    stop = FIRMENWORTE | set(_bekannt_tokens("Heeg Consulting GmbH"))
+    schluessel = [(k, m, d) for k, m, d in _bekannt_schluessel(zeilen)
+                  if len(k) >= 2 and not (set(k) & LEGAL_TOKENS) and k[-1] not in FIRMENWORTE]
     for wort in set(tokens):
-        if len(wort) < 4:
+        if len(wort) < 4 or wort in stop:
             continue
         parteien = {(m, d) for k, m, d in schluessel if k[-1] == wort}
         if len(parteien) == 1:

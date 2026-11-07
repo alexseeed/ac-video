@@ -517,3 +517,45 @@ kleinste Korrektur (TDD, 10 Commits, nur Stdlib).
   Richtung); Firmenname aus Klammerzusatz („Name
   (Firma)“) trifft allein nicht; ue-Umschrift
   („Krueger“) faltet nicht auf „Krüger“.
+
+## A1p Befunde aus Trockenlauf 8 (23ad9a3 → HEAD)
+
+- Befund 1 (falsche Sperre über Ortsnamen): „Re:
+  Sperrliste: Homburg Marketing GmbH“ belegte neben
+  `homburg-marketing.de` auch `koi-homburg.de` und
+  `wolf-webentwicklung.de`, deren Impressum nur das
+  Wort „Homburg“ nennt. Zwei Korrekturen: (a) Einwort-
+  Firmenkern zählt nur noch mit Rechtsform direkt
+  daneben (unabhängig von der Wortlänge; ohne Form
+  in der Angabe zählt jede Rechtsform); Mehrwortkerne
+  weiter als ganze Wortfolge. (b) Steht im Betreff
+  ein Firmenname mit Rechtsform, ersetzt er Geminis
+  Kurzform derselben Firma für Beleg und Partei-
+  Schlüssel — nur wenn die Kurzform darin enthalten
+  ist und die Betreff-Firma nicht die eigene (sonst
+  würde „Budow ./. Heeg Consulting GmbH“ den
+  Abmahner neutralisieren).
+- Befund 2 (Rückfall-Fragen zu bekannten
+  Abmahnern): Betreffe mit Nur-Nachname („Budow“,
+  „Röller, Noah“, „Dr. Kay Stankov“ u. a.) fragten,
+  weil der (b)-Abgleich nur das letzte Betreff-Wort
+  prüfte (A1o-Restrisiko). Jetzt gilt ein Betreff-
+  Wort (≥ 4 Buchstaben), das genau einem bekannten
+  Nachnamen entspricht, als bekannte Partei — keine
+  Rückfall- und keine Unklar-Frage; mehrdeutige
+  Nachnamen fragen weiter. Bekannte Werte werden bei
+  Betreff-Stichwort gesperrt wie bisher (Test).
+  Unterdrückte Unklar-Fälle bleiben im Dry-Run als
+  `unklar` sichtbar (nur die Frage entfällt).
+- Tests: 8 neu (`A1pBekannterNachname`,
+  `A1pHomburg`, erst rot, dann grün):
+  `python3 -m unittest discover -s ops/abmahner/test`
+  230/230, `node --test
+  ops/abmahner/test/pitchlane_delete.test.mjs` 18/18.
+  Controller: nichts zu tun (kein Re-Import nötig).
+  Ungeprüft: echte Trockenlauf-8-Wiederholung mit
+  den Live-Daten. Restrisiko: Kurznachnamen (< 4,
+  z. B. „Neu“) fragen weiter (gewollt); Betreff-Wort
+  trifft auch Firmen-Schlusswort („Consulting“),
+  Eindeutigkeit schützt nur vor Mehrdeutigkeit, nicht
+  vor Zufallswörtern.

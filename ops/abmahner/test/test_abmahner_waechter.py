@@ -2868,6 +2868,7 @@ class A1jGeminiRueckfall(Base):
         self.assertEqual(self.clients.handlungen, [True])
 
     def test_rueckfall_bei_pdf_ohne_stichwort(self):
+        # A1m: PDF-Anhang allein löst keine Frage mehr aus
         self.set_cursor()
         self.make_ac_db([])
         self.clients.activities = [
@@ -2875,9 +2876,7 @@ class A1jGeminiRueckfall(Base):
                 attachments=("klage.pdf",))]
         self.clients.gemini = {"r2": {"faelle": []}}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
-        self.assertEqual(len(self.clients.alerts), 1)
-        self.assertIn("02.11.2026", self.clients.alerts[0])
-        self.assertIn("„Unterlagen“", self.clients.alerts[0])
+        self.assertEqual(self.clients.alerts, [])
 
     def test_rueckfall_nur_einmal_je_nachricht(self):
         self.set_cursor()
@@ -4080,6 +4079,54 @@ class A1mBekannteAbmahner(Base):
         with redirect_stderr(buf):
             self.assertEqual(w.main(["known-import", "--datei",
                                      os.path.join(self.tmp.name, "fehlt.json")], env=env), 2)
+
+
+class A1mRueckfallRuhig(Base):
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def test_rueckforderung_im_betreff_fragt_nicht(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("q1", "2026-11-02T10:00:00+01:00",
+                "AW: Rückforderung: Dieter Günther K.",
+                "Anbei die Abmahnung zur Rückforderung.")]
+        self.clients.gemini = {"q1": gemini_fall(
+            "rueckforderung", person("kunde", name="Dieter Günther K."))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_abmahnung_ohne_beleg_fragt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("q2", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Unbekannte Firma Xyz", "Unterlagen anbei.")]
+        self.clients.gemini = {"q2": gemini_fall(
+            "sonstiges", person("anwalt", name="Kanzlei Fiktiv"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [
+            "In einer Nachricht der Kanzlei vom 02.11.2026 („Abmahnung: Unbekannte Firma Xyz“) "
+            "könnte eine Abmahnung stehen, ich finde aber keinen Abmahner. "
+            f"Bitte prüfe sie und nenne mir Name und Website: {self.LINK}"])
+
+    def test_bekannte_partei_im_betreff_fragt_nicht(self):
+        import io
+        from contextlib import redirect_stdout
+        path = os.path.join(self.tmp.name, "bekannt.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([{"partei": "Reiner IT-Systems GmbH", "mails": [],
+                        "domains": ["reiner-itsystems.de"], "beleg": "Akt R"}], fh)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(w.known_import(self.cfg, path), 0)
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("q3", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Reiner IT-Systems GmbH", "Abmahnung liegt bei.")]
+        self.clients.gemini = {"q3": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
 
 
 if __name__ == "__main__":

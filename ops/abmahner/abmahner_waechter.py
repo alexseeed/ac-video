@@ -1573,11 +1573,11 @@ def _gift_text(cfg, activity):
 
 _STICHWORTE_GEMEINSAM = ["abmahn", "spam", "zustellung einer nachricht",
                            "rechtsanwaltliche vertretung"]
-RUECKFALL_RE = re.compile("|".join(_STICHWORTE_GEMEINSAM + [
-    "unterlassung", r"unzulassige e.?mail.?werbung"]))
 ZWEI_SCHLUESSEL_RE = re.compile("|".join(_STICHWORTE_GEMEINSAM + [
     "unterlass", r"unzulassig\w* (e-mail-)?werbung", r"werbe-?e-?mail",
     "zedent", "entschadigung wegen", "sperrliste", "werbewiderspruch"]))
+RUECKFALL_STOPP_RE = re.compile("ruckforderung|rueckforderung|forderung|mahnbescheid|"
+                                "rechnung|zahlung|vergleich|insolvenz|trustpilot")
 
 
 def _zwei_schluessel(text):
@@ -1585,18 +1585,33 @@ def _zwei_schluessel(text):
     return ZWEI_SCHLUESSEL_RE.search(_falte(text)) is not None
 
 
-def _rueckfall_anlass(activity):
-    teile = [str(activity.get(k) or "") for k in ("subject", "body_text", "body", "note", "text")]
-    for anhang in activity.get("attachments") or []:
-        if isinstance(anhang, dict) and anhang.get("filename"):
-            teile.append(str(anhang["filename"]))
-    if RUECKFALL_RE.search(_falte("\n".join(teile))):
-        return True
-    for anhang in activity.get("attachments") or []:
-        name = anhang.get("filename") if isinstance(anhang, dict) else None
-        if isinstance(name, str) and name.lower().endswith(".pdf"):
+def _bekannte_partei_im_betreff(cfg, betreff, con=None):
+    """True, wenn eine bekannte Partei im (gefalteten) Betreff vorkommt."""
+    if cfg is None:
+        return False
+    conn = con if con is not None else open_state(cfg["STATE_DIR"])
+    try:
+        zeilen = conn.execute("SELECT norm_partei FROM known_parties").fetchall()
+    finally:
+        if con is None:
+            conn.close()
+    text = betreff.replace("-", " ")
+    for (norm,) in zeilen:
+        if not norm or norm == "unbekannt" or len(norm) < 4:
+            continue
+        if _falte(norm) in text:
             return True
     return False
+
+
+def _rueckfall_anlass(activity, cfg=None, con=None):
+    """Frage nur bei Stichwort, ohne Stoppwort und ohne bekannte Partei."""
+    if not _zwei_schluessel(activity_text(activity)):
+        return False
+    betreff = _falte(str(activity.get("subject") or ""))
+    if RUECKFALL_STOPP_RE.search(betreff):
+        return False
+    return not _bekannte_partei_im_betreff(cfg, betreff, con)
 
 
 def _rueckfall_text(cfg, activity):
@@ -1778,7 +1793,7 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
             "date": activity.get("date_created")}
     persons = _relevant_persons(result)
     if not persons:
-        anlass = _rueckfall_anlass(activity)
+        anlass = _rueckfall_anlass(activity, cfg, con)
         if anlass and not dry_run:
             key = f"rueckfall:{activity.get('id')}"
             if not _alerted(con, key):

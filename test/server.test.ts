@@ -108,7 +108,20 @@ test('Landing HTML escapes variables, enforces host, redirects fixed thumbnails;
   assert.equal(pngHead.status, 302); assert.equal(pngHead.headers.get('location'), 'https://image.mux.com/playback-local/thumbnail.png?time=0&width=600');
   const jpgHead = await app.request(`/thumbnail/${video.shortId}.jpg`, { method: 'HEAD' });
   assert.equal(jpgHead.status, 302); assert.equal(jpgHead.headers.get('location'), 'https://image.mux.com/playback-local/thumbnail.jpg?time=0&width=600');
-  assert.equal((await app.request(`/video/${video.shortId}`, { method: 'HEAD' })).status, 404);
+  const eventsBeforeHead = (app.store.db.prepare('SELECT count(*) n FROM events').get() as any).n;
+  const head = await app.request(`/video/${video.shortId}`, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(head.headers.get('cache-control'), 'no-store');
+  assert.equal(head.headers.get('set-cookie'), null);
+  assert.equal(await head.text(), '');
+  assert.equal((app.store.db.prepare('SELECT count(*) n FROM events').get() as any).n, eventsBeforeHead);
+  const unknownHead = await app.request('/video/UnknownVideo', { method: 'HEAD' });
+  assert.equal(unknownHead.status, 404); assert.equal(await unknownHead.text(), '');
+  const wrongHostHead = await app.request(`/video/${video.shortId}`, { method: 'HEAD', headers: { host: 'wrong.invalid' } });
+  assert.equal(wrongHostHead.status, 404); assert.equal(await wrongHostHead.text(), '');
+  const internalHead = await app.request(`/video/${video.shortId}?internal=offline-internal`, { method: 'HEAD' });
+  assert.equal(internalHead.status, 200); assert.equal(internalHead.headers.get('set-cookie'), null);
 });
 
 test('worker GIF upload validates lease and content; stored GIF is served for GET and HEAD', async t => {

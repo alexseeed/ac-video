@@ -657,3 +657,104 @@ kleinste Korrektur (TDD, 10 Commits, nur Stdlib).
   ae-Umschrift faltet weiter nicht;
   ungültige Importwerte zählen in der Anzahl
   mit.
+
+## A1s CRM-Sperre über POST /legal_block/ (d10eb7b → HEAD)
+
+- Neue Route (live seit 07.11.): je ein
+  `POST {CRM_API_BASE}/legal_block/` pro
+  belegter Mail (`kind=email`) und Domain
+  (`kind=domain`), Body strikt
+  `{"kind","value","source"}` mit
+  `source="abmahner-waechter <TT.MM.JJJJ>"`,
+  Basic Auth, Timeout 120 s. Danach ein
+  `GET /legal_block/` als Read-back (einmal
+  je Sperre, für alle Werte der Partei):
+  fehlt ein Wert (klein, mit passendem
+  `kind`), Fehler `crm_sperre` → Pending wie
+  bisher. Trigger setzt Status + Felder.
+- Filter in `_crm_sperren` (defensiv,
+  zusätzlich zum Beleg): Freemail-Domains
+  nie als `domain`; Rolle `eigen`/`recht`
+  via `_domain_verworfen` nie an die Route;
+  Freemail-Mails als `email` erlaubt.
+  `sperren --datei` nutzt dieselbe Route.
+- Entfallen: `CRM_BLOCK_STATUS_ID` (aus
+  `REQUIRED_RUN`), Status-`PUT`,
+  `crm_lead_set_status`/`crm_lead_get`,
+  `CRM_LEGAL_FIELD`/`_feld_wert`; `sperren`
+  braucht immer `CRM_API_BASE`/`CRM_API_KEY`.
+  ANWALTSFALL-Notiz nur noch wenn
+  `CRM_ANWALTSFALL_NOTIZ=1` (sonst keine;
+  Prüfung/Dedup wie bisher, Kanzlei-Lead
+  nie). README angepasst.
+- Tests: 8 neu (`A1sLegalBlock`, erst rot:
+  1 FAIL, dann grün): POST-Body exakt ohne
+  Zusatzfelder, Timeout/Auth/GET-Vertrag,
+  400/403 → Fehler + Pending, Read-back
+  fehlt → Pending, Freemail/eigen/recht nie
+  gesendet, Idempotenz (2. Lauf 200, kein
+  Fehler), `sperren --datei`, keine Notiz
+  ohne Opt-in. Alt-Tests angepasst (Notiz
+  nur mit Opt-in, Sperrschritt/400 über
+  Route, Timeout-Zähler +3 Aufrufe,
+  Pflicht-Envs ohne Status-ID) bzw.
+  entfernt (PUT/Exakt/Flachfeld, 7 Fälle).
+  `python3 -m unittest discover -s
+  ops/abmahner/test` 239/239, `node --test
+  ops/abmahner/test/pitchlane_delete.test.mjs`
+  18/18. Controller: `CRM_BLOCK_STATUS_ID`
+  und `CRM_LEGAL_FIELD` aus dem Env
+  entfernen (ungenutzt); nur bei Wunsch
+  `CRM_ANWALTSFALL_NOTIZ=1`. Ungeprüft:
+  Live-Route (keine Netzaufrufe), echte
+  400/403/Read-back gegen Live-CRM.
+  Restrisiko: GET einmal je Partei (nicht
+  je Tick mit N Parteien — sonst Batch
+  nötig); POST-Retry bei Timeout bis
+  3×120 s; GET ohne Paginierung; Route
+  sperrt global (Kanzlei-Ausschluss nur in
+  der Notiz-Suche).
+
+## A1u Zweitdomains mitsperren + A1t-Merge (8cdd86e → HEAD)
+
+- Zuerst `muse/abmahner-air-a1t` (eb5e48e, nur
+  `air/pitchlane_delete.mjs` + Test: `expiresAt` auf oberster Ebene)
+  in `muse/abmahner-waechter` gemergt (8cdd86e, konfliktfrei).
+- Nach dem Erstbeleg jeder Abmahner-Domain D: Start-,
+  erste Impressum- und erste Kontaktseite (max. 3, Fristen wie
+  bisher) nach Mail-Adressen scannen. Jede andere Mail-Domain Z
+  (nicht Freemail/Plattform, nicht per `_domain_verworfen`
+  eigen/recht/ausgeschlossen) ist Zweitdomain, wenn ihr Impressum
+  (gleiche `_impressum_match`-Logik) Name/Firma nennt oder ihre
+  Impressum-Final-URL (`Clients.http_final_url`, HEAD mit
+  Redirect-Folge, Fake-fallback Request-URL) mit Ds
+  Impressum-Final-URL übereinstimmt. Belegte Z (max. 5 je Partei)
+  plus ihre Mails erweitern den Record vor Pending/Sperre:
+  alle Ziele inkl. `POST /legal_block/`, Video-Suche/Löschung,
+  Protokoll- und Queue-Grund „Zweitdomain von D“, danach auch in
+  `known_parties`. Sonst je Partei+Z einmal die Handlungsfrage
+  „Auf der Website von <Partei> steht auch <Z>. Gehört diese
+  Website ebenfalls zu <Partei>? Bitte antworte im Chat mit Ja
+  oder Nein: <Link>“ (24-h-Dedup wie unklar, `quittieren
+  --partei` räumt mit ab). Entscheidung je (D,Z) 7 Tage in
+  `zweitdomain_cache` (neue Tabelle in `open_state`).
+- Bekannte Parteien bleiben abruffrei (kein Scan; Zweitdomains
+  kamen beim Erstbeleg mit und sind danach selbst bekannt).
+- Tests: 6 neu (`A1uZweitdomains`, erst rot: 4 FAIL + 1 ERROR,
+  Negativkontrolle grün): Reiner-Echtfall (`alexreiner.de` +
+  Mail gesperrt, Video gelöscht mit Protokoll-Grund, kein Alarm,
+  Cache-Zeile), Webdesigner-Footer fragt exakt einmal (keine
+  Sperre, Quittieren räumt), eigen/recht-Footer ignoriert,
+  gleiche Impressum-URL ohne Namensmatch sperrt, Cap 5 (6.
+  fragt), Cache ohne Neuabruf. 1 Alt-Test isoliert
+  (A1e-Timeout-Zähler: +4 Scan-Abrufe mit Timeout 25, Zweck
+  unverändert). `python3 -m unittest discover -s
+  ops/abmahner/test` 245/245, `node --test
+  ops/abmahner/test/pitchlane_delete.test.mjs` 22/22.
+  Controller: nichts zu tun (neue Tabelle entsteht von selbst).
+  Ungeprüft: Live-Weiterleitung `alexreiner.de` →
+  Reiner-Impressum (nur Fake-Final-URL getestet), echte
+  HEAD-Final-URLs je Server. Restrisiko: später neu auftauchende
+  Zweitdomains bekannter Parteien werden nicht erkannt (nur
+  Erstbeleg scannt); Namensmatch folgt der bestehenden strengen
+  Impressum-Logik (Zweifelsfall → Frage statt Sperre).

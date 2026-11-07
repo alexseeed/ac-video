@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 REQUIRED_RUN = ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID", "KANZLEI_LEAD_URL", "GEMINI_API_KEY",
                 "INSTANTLY_API_KEY", "PITCHLANE_API_KEY", "MUX_TOKEN_ID",
                 "MUX_TOKEN_SECRET", "AC_VIDEO_DB", "AC_VIDEO_GIF_DIR",
-                "CRM_BLOCK_STATUS_ID", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD",
+                "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD",
                 "OWN_DOMAINS"]
 DEFAULTS = {"GEMINI_MODEL": "gemini-3.8-flash",
             "AC_VIDEO_PUBLIC_BASE": "https://videos.agentur-consulting.de",
@@ -186,6 +186,7 @@ def open_state(state_dir):
     if "rolle" not in {row[1] for row in con.execute("PRAGMA table_info(domain_owner_cache)").fetchall()}:
         con.execute("ALTER TABLE domain_owner_cache ADD COLUMN rolle TEXT NOT NULL DEFAULT ''")
     con.execute("CREATE TABLE IF NOT EXISTS known_parties(norm_partei TEXT PRIMARY KEY, mails_json TEXT NOT NULL, domains_json TEXT NOT NULL, quelle TEXT NOT NULL, since TEXT NOT NULL)")
+    con.execute("CREATE TABLE IF NOT EXISTS zweitdomain_cache(d TEXT NOT NULL, z TEXT NOT NULL, is_zweit INTEGER NOT NULL, checked_at TEXT NOT NULL, PRIMARY KEY(d,z))")
     con.commit()
     return con
 
@@ -328,21 +329,27 @@ class Clients:
             raise StepError("crm", f"CRM-Leadsuche: HTTP {status}")
         return data.get("data", [])
 
-    def crm_lead_set_status(self, lead_id, status_id, legal_field=None, legal_value=None):
-        url, headers = _crm_req(self.cfg, f"/lead/{urllib.parse.quote(str(lead_id))}/")
-        body = {"status_id": status_id}
-        if legal_field and legal_value is not None:
-            body[str(legal_field)] = legal_value
-        status, _ = _http_step("crm_sperre", "PUT", url, headers, body)
+    def crm_legal_block(self, kind, value, source):
+        url, headers = _crm_req(self.cfg, "/legal_block/")
+        status, data = _http_step("crm_sperre", "POST", url, headers,
+                                  {"kind": kind, "value": value, "source": source},
+                                  timeout=120)
         if status != 200:
-            raise StepError("crm_sperre", f"CRM-Statussperre: HTTP {status}")
-
-    def crm_lead_get(self, lead_id):
-        url, headers = _crm_req(self.cfg, f"/lead/{urllib.parse.quote(str(lead_id))}/")
-        status, data = _http_step("crm_sperre", "GET", url, headers)
-        if status != 200 or not isinstance(data, dict):
-            raise StepError("crm_sperre", f"CRM-Read-back: HTTP {status}")
+            raise StepError("crm_sperre", f"CRM-Sperre: HTTP {status}")
         return data
+
+    def crm_legal_blocks(self):
+        url, headers = _crm_req(self.cfg, "/legal_block/")
+        status, data = _http_step("crm_sperre", "GET", url, headers, timeout=120)
+        if status != 200:
+            raise StepError("crm_sperre", f"CRM-Sperre: HTTP {status}")
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for key in ("data", "items", "entries", "results", "blocks"):
+                if isinstance(data.get(key), list):
+                    return data[key]
+        raise StepError("crm_sperre", "CRM-Read-back: Antwort ungültig")
 
     def crm_lead_add_note(self, lead_id, text):
         url, headers = _crm_req(self.cfg, "/activity/note/")
@@ -440,6 +447,14 @@ class Clients:
             return err.code  # Status ist Datum: Aufrufer vergleichen gegen 404
         except Exception:
             return None  # Netzfehler: Aufrufer werten None als Fehler (ungleich 404)
+
+    def http_final_url(self, url, timeout=HTTP_FETCH_BUDGET):
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0 abmahner-waechter"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.geturl() or url
+        except Exception:
+            return url  # nur Zweitdomain-Abgleich: Fehler heißt „kein Beleg", nie Abbruch
 
     def instantly_block(self, value):
         status, data = _http_step("instantly", "POST", "https://api.instantly.ai/api/v2/block-lists-entries",
@@ -781,15 +796,21 @@ def _impressum_urls(home_html, domain):
     return urls
 
 
-def _impressum_seiten(clients, domain):
-    """Startseite und nicht-leere Impressum-Seiten einer Domain."""
+def _impressum_seiten_urls(clients, domain):
+    """Startseite und (URL, nicht-leere Impressum-Seite) einer Domain."""
     home = clients.http_get(f"https://{domain}") or clients.http_get(f"http://{domain}")
-    seiten = []
+    fund = []
     for url in _impressum_urls(home, domain):
         page = clients.http_get(url)
         if page:
-            seiten.append(page)
-    return home, seiten
+            fund.append((url, page))
+    return home, fund
+
+
+def _impressum_seiten(clients, domain):
+    """Startseite und nicht-leere Impressum-Seiten einer Domain."""
+    home, fund = _impressum_seiten_urls(clients, domain)
+    return home, [page for _, page in fund]
 
 
 def impressum_belegt(clients, domain, name, firma):
@@ -859,6 +880,142 @@ def _domain_verworfen(cfg, clients, domain, con=None):
     if clients is None:
         return False
     return bool(_domain_rolle(cfg, clients, domain, con))
+
+
+MAIL_FIND_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+ZWEIT_MAX = 5
+
+
+def _kontakt_urls(home_html, domain):
+    links = [m for m in re.findall(r"""href=["']([^"']+)["']""", home_html or "")
+             if re.search(r"kontakt|contact", m, re.I)]
+    urls = []
+    for link in links[:1]:
+        if link.startswith("http"):
+            urls.append(link)
+        else:
+            urls.append(f"https://{domain}/{link.lstrip('/')}")
+    urls += [f"https://{domain}/kontakt", f"https://{domain}/contact"]
+    return urls
+
+
+def _mails_im_text(text):
+    mails = []
+    for treffer in MAIL_FIND_RE.findall(text or ""):
+        mail = treffer.lower()
+        if mail not in mails:
+            mails.append(mail)
+    return mails
+
+
+def _http_final(clients, url):
+    fn = getattr(clients, "http_final_url", None)
+    if not callable(fn):
+        return url
+    try:
+        return fn(url) or url
+    except Exception:
+        return url
+
+
+def _zweit_cache_lesen(con, d, z):
+    row = con.execute("SELECT is_zweit, checked_at FROM zweitdomain_cache WHERE d=? AND z=?",
+                      (d, z)).fetchone()
+    if not row:
+        return None
+    stamp = _parse_time(row[1])
+    if stamp is None or _now() - stamp >= DOMAIN_OWNER_TTL:
+        return None
+    return bool(row[0])
+
+
+def _zweit_cache_schreiben(con, d, z, is_zweit):
+    con.execute("INSERT INTO zweitdomain_cache(d,z,is_zweit,checked_at) VALUES(?,?,?,?)"
+                " ON CONFLICT(d,z) DO UPDATE SET is_zweit=excluded.is_zweit,"
+                " checked_at=excluded.checked_at",
+                (d, z, 1 if is_zweit else 0, _iso(_now())))
+    con.commit()
+
+
+def _ist_zweitdomain(cfg, clients, d, z, name, firma, d_finale, con):
+    """Zweitdomain-Beleg (7-Tage-Cache): Namensmatch oder gleiche Impressum-URL."""
+    conn = con if con is not None else open_state(cfg["STATE_DIR"])
+    try:
+        cached = _zweit_cache_lesen(conn, d, z)
+        if cached is not None:
+            return cached
+        _, fund = _impressum_seiten_urls(clients, z)
+        if any(_impressum_match(page, name, firma) for _, page in fund):
+            _zweit_cache_schreiben(conn, d, z, True)
+            return True
+        if d_finale and any(_http_final(clients, url) in d_finale for url, _ in fund):
+            _zweit_cache_schreiben(conn, d, z, True)
+            return True
+        _zweit_cache_schreiben(conn, d, z, False)
+        return False
+    finally:
+        if con is None:
+            conn.close()
+
+
+def _zweit_quellseiten(clients, domain):
+    """Start-, erste Impressum- und erste Kontaktseite (max. 3) plus Impressum-Final-URLs."""
+    home = clients.http_get(f"https://{domain}") or clients.http_get(f"http://{domain}")
+    seiten = [home] if home else []
+    finale = set()
+    for url in _impressum_urls(home, domain):
+        page = clients.http_get(url)
+        if page:
+            seiten.append(page)
+            finale.add(_http_final(clients, url))
+            break
+    for url in _kontakt_urls(home, domain):
+        if len(seiten) >= 3:
+            break
+        page = clients.http_get(url)
+        if page:
+            seiten.append(page)
+            break
+    return seiten[:3], finale
+
+
+def _zweitdomains_finden(cfg, clients, record, con=None):
+    """Belegte Zweitdomains [(Z, mails, D)] und Frage-Kandidaten [(Z, D)] eines Records."""
+    name, firma = record.get("name") or "", record.get("firma") or ""
+    belegt = set(record.get("domains") or [])
+    eigene_mails = set(record.get("mails") or [])
+    zweit, fragen, gesehen = [], [], set()
+    for d in record.get("domains") or []:
+        seiten, finale = _zweit_quellseiten(clients, d)
+        gruppen = {}
+        for mail in _mails_im_text(" ".join(seiten)):
+            z = _norm_domain(mail.rsplit("@", 1)[1])
+            if not z or z == d:
+                continue
+            gruppen.setdefault(z, [])
+            if mail not in eigene_mails and mail not in gruppen[z]:
+                gruppen[z].append(mail)
+        for z, mails in gruppen.items():
+            if z in gesehen or z in belegt:
+                continue
+            gesehen.add(z)
+            if z in FREEMAIL or _is_platform_host(z):
+                continue
+            if _domain_verworfen(cfg, clients, z, con):
+                continue  # eigen/recht/ausgeschlossen: weder Sperre noch Frage
+            if len(zweit) >= ZWEIT_MAX:
+                fragen.append((z, d))
+            elif _ist_zweitdomain(cfg, clients, d, z, name, firma, finale, con):
+                zweit.append((z, mails, d))
+            else:
+                fragen.append((z, d))
+    return zweit, fragen
+
+
+def _zweit_frage_text(cfg, partei, z):
+    return (f"Auf der Website von {partei} steht auch {z}. "
+            f"Gehört diese Website ebenfalls zu {partei}? "
+            f"Bitte antworte im Chat mit Ja oder Nein: {_kanzlei_link(cfg)}")
 
 
 def _crm_such_anfrage(query):
@@ -1405,17 +1562,6 @@ def _abmahn_datum(beleg):
     return dt.strftime("%d.%m.%Y")
 
 
-def _feld_wert(obj, pfad):
-    if isinstance(obj, dict) and str(pfad) in obj:
-        return obj[str(pfad)]
-    wert = obj
-    for teil in str(pfad).split("."):
-        if not isinstance(wert, dict):
-            return None
-        wert = wert.get(teil)
-    return wert
-
-
 def _anwaltsfall_notiz_da(notizen):
     if not isinstance(notizen, list):
         return False
@@ -1429,36 +1575,15 @@ def _anwaltsfall_notiz_da(notizen):
     return False
 
 
-def _crm_lead_sperren(cfg, clients, activity, lid, status_id):
-    datum = _abmahn_datum(activity.get("date_created"))
-    feld = (cfg.get("CRM_LEGAL_FIELD") or "").strip()
-    wert = f"Abmahnung {datum} (abmahner-waechter)" if feld else None
-    clients.crm_lead_set_status(lid, status_id, feld or None, wert)
-    voll = clients.crm_lead_get(lid)
-    if not isinstance(voll, dict) or str(voll.get("status_id") or "") != status_id:
-        raise StepError("crm_sperre", "CRM-Read-back: Status stimmt nicht")
-    if feld and _feld_wert(voll, feld) != wert:
-        raise StepError("crm_sperre", "CRM-Read-back: Rechtsfeld stimmt nicht")
-    if not _anwaltsfall_notiz_da(clients.crm_lead_notes(lid)):
-        clients.crm_lead_add_note(
-            lid, f"⚖️ ANWALTSFALL – DAUERHAFT AUF BLACKLIST (Abmahnung {datum}, automatisch)")
-
-
-def _crm_sperren(cfg, clients, activity, record):
-    """CRM-Leads des Abmahners auf den Sperrstatus setzen; leer = aus.
-
-    Treffer nur bei exakter Mail, exakter Mail-Domain oder exaktem Host von
-    lead.url (Volltext liefert nur Kandidaten). Kanzlei-Lead wird nie angefasst.
-    """
-    status_id = (cfg.get("CRM_BLOCK_STATUS_ID") or "").strip()
-    if not status_id:
-        return
+def _crm_notizen(cfg, clients, activity, mails, domains):
+    """Optionale ANWALTSFALL-Notiz je exakt getroffenem Lead (nur wenn Env=1)."""
     kanzlei = str(cfg.get("KANZLEI_LEAD_ID") or "")
-    mails = {m.lower() for m in record["mails"]}
-    domains = set(record["domains"])
-    abfragen = [f'email:"{m}"' for m in record["mails"]]
-    abfragen += [f'email:"@{d}"' for d in record["domains"]]
-    abfragen += list(record["domains"])
+    mailset = {m.lower() for m in mails}
+    domainset = set(domains)
+    abfragen = [f'email:"{m}"' for m in mails]
+    abfragen += [f'email:"@{d}"' for d in domains]
+    abfragen += list(domains)
+    datum = _abmahn_datum(activity.get("date_created"))
     gesehen = set()
     for abfrage in abfragen:
         try:
@@ -1469,17 +1594,68 @@ def _crm_sperren(cfg, clients, activity, record):
             raise
         for lead in treffer:
             if not isinstance(lead, dict):
-                continue  # kaputte Lead-Zeile: nur diese Sperre entfällt
+                continue  # kaputte Lead-Zeile: nur diese Notiz entfällt
             lid = str(lead.get("id") or "")
             if not lid or lid == kanzlei or lid in gesehen:
                 continue
-            if not _crm_treffer_exakt(lead, mails, domains):
+            if not _crm_treffer_exakt(lead, mailset, domainset):
                 continue
             gesehen.add(lid)
-            _crm_lead_sperren(cfg, clients, activity, lid, status_id)
+            if not _anwaltsfall_notiz_da(clients.crm_lead_notes(lid)):
+                clients.crm_lead_add_note(
+                    lid, f"⚖️ ANWALTSFALL – DAUERHAFT AUF BLACKLIST (Abmahnung {datum}, automatisch)")
 
 
-def _sperren(cfg, clients, activity, record):
+def _crm_sperren(cfg, clients, activity, record, con=None):
+    """Je ein POST /legal_block/ pro Mail/Domain, danach ein GET-Read-back.
+
+    Freemail-Domains und Rolle eigen/recht gehen nie an die Route (gleiche
+    Prüfung wie überall); Freemail-Mails als kind=email bleiben erlaubt.
+    """
+    mails = []
+    for raw in record.get("mails") or []:
+        mail = str(raw or "").strip().lower()
+        if not mail or "@" not in mail or mail in mails:
+            continue
+        dom = mail.rsplit("@", 1)[1]
+        if dom not in FREEMAIL and _domain_verworfen(cfg, clients, dom, con):
+            continue
+        mails.append(mail)
+    domains = []
+    for raw in record.get("domains") or []:
+        domain = str(raw or "").strip().lower()
+        if not domain or domain in domains or domain in FREEMAIL:
+            continue
+        if _domain_verworfen(cfg, clients, domain, con):
+            continue
+        domains.append(domain)
+    quelle = f"abmahner-waechter {_abmahn_datum(activity.get('date_created'))}"
+    gesendet = []
+    for mail in mails:
+        clients.crm_legal_block("email", mail, quelle)
+        gesendet.append(("email", mail))
+    for domain in domains:
+        clients.crm_legal_block("domain", domain, quelle)
+        gesendet.append(("domain", domain))
+    if gesendet:
+        eintraege = clients.crm_legal_blocks() or []
+        if isinstance(eintraege, dict):
+            for key in ("data", "items", "entries", "results", "blocks"):
+                if isinstance(eintraege.get(key), list):
+                    eintraege = eintraege[key]
+                    break
+            else:
+                eintraege = []
+        vorhanden = {(str(e.get("kind") or ""), str(e.get("value") or "").strip().lower())
+                     for e in eintraege if isinstance(e, dict)}
+        for kind, wert in gesendet:
+            if (kind, wert.lower()) not in vorhanden:
+                raise StepError("crm_sperre", "CRM-Read-back: Wert fehlt")
+    if str(cfg.get("CRM_ANWALTSFALL_NOTIZ") or "") == "1" and (mails or domains):
+        _crm_notizen(cfg, clients, activity, mails, domains)
+
+
+def _sperren(cfg, clients, activity, record, con=None):
     raw = json.dumps({"partei": _party(record), "datum": activity.get("date_created")}, ensure_ascii=False)
     suppress = getattr(clients, "agency_suppress", None) or clients.psql_suppress
     for mail in record["mails"]:
@@ -1490,7 +1666,7 @@ def _sperren(cfg, clients, activity, record):
         clients.instantly_block(domain)
         suppress("domain", domain, raw)
         clients.leadcore_suppress("domain", domain)
-    _crm_sperren(cfg, clients, activity, record)
+    _crm_sperren(cfg, clients, activity, record, con)
 
 
 def _sperren_filter(entry, cfg=None, clients=None, con=None):
@@ -1541,7 +1717,7 @@ def sperren(cfg, clients, path, dry_run=False):
         for partei, beleg, mails, domains in jobs:
             try:
                 _sperren(cfg, clients, {"date_created": beleg},
-                         {"firma": partei, "name": "", "mails": mails, "domains": domains})
+                         {"firma": partei, "name": "", "mails": mails, "domains": domains}, con)
             except Exception as err:
                 try:
                     clients.alert(f"Abmahner-Wächter: Nachtrag-Sperre scheiterte bei {partei}: {err}")
@@ -1837,9 +2013,15 @@ def _video_suchen(cfg, clients, record):
 
 
 def _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits):
+    zweit = record.get("zweit") or {}
+
+    def grund(hit):
+        d = zweit.get(hit["value"])
+        return f"Zweitdomain von {d}" if d else hit["reason"]
+
     for hit in ac_hits:
         _protokoll_append(cfg["STATE_DIR"], {"zeit": _iso(_now()), "partei": _party(record),
-                                             "grund": hit["reason"], "wert": hit["value"], "system": "ac-video",
+                                             "grund": grund(hit), "wert": hit["value"], "system": "ac-video",
                                              "kampagne": hit["campaign"], "video_id": hit["video"],
                                              "short_id": hit["shortId"], "status": "beauftragt",
                                              "link": hit["link"]})
@@ -1848,7 +2030,7 @@ def _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits):
         _protokoll_set(cfg["STATE_DIR"], "ac-video", hit["video"], "gelöscht")
     for hit in pl_hits:
         _protokoll_append(cfg["STATE_DIR"], {"zeit": _iso(_now()), "partei": _party(record),
-                                             "grund": hit["reason"], "wert": hit["value"], "system": "pitchlane",
+                                             "grund": grund(hit), "wert": hit["value"], "system": "pitchlane",
                                              "kampagne": hit["campaign"], "video_id": hit["video"],
                                              "short_id": hit["shortId"] or "", "status": "beauftragt",
                                              "link": hit["link"]})
@@ -1856,7 +2038,7 @@ def _video_ausfuehren(cfg, clients, con, ctx, record, ac_hits, pl_hits):
             (video,campaign,short_id,party,reason,value,status,created_at,video_url)
             VALUES(?,?,?,?,?,?,'open',?,?)""",
                     (hit["video"], hit["campaign"], hit["shortId"], _party(record),
-                     hit["reason"], hit["value"], _iso(_now()), hit["link"] or None))
+                     grund(hit), hit["value"], _iso(_now()), hit["link"] or None))
     con.commit()
 
 
@@ -1873,7 +2055,7 @@ def _drain_pending_blocks(cfg, clients, con):
         record = {"firma": partei, "name": "", "mails": json.loads(mails_json),
                   "domains": json.loads(domains_json)}
         try:
-            _sperren(cfg, clients, {"date_created": beleg}, record)
+            _sperren(cfg, clients, {"date_created": beleg}, record, con)
         except Exception as err:
             _ausstand(con, clients, "pending_blocks", partei, activity_id, err,
                       "Sperre", "pending_block")
@@ -1998,6 +2180,27 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     if proven:
         beleg = str(activity.get("date_created") or "")
         act_id = str(activity.get("id") or "")
+        for record in proven:
+            if record.get("bekannt"):
+                continue  # bekannt bleibt abruffrei; Zweitdomains kamen beim Erstbeleg mit
+            zweit, fragen = _zweitdomains_finden(cfg, clients, record, con)
+            herkunft = record.setdefault("zweit", {})
+            for z, mails, d in zweit:
+                if z not in record["domains"]:
+                    record["domains"].append(z)
+                herkunft.setdefault(z, d)
+                for mail in mails:
+                    if mail not in record["mails"]:
+                        record["mails"].append(mail)
+                    herkunft.setdefault(mail, d)
+            record["domains"] = sorted(record["domains"])
+            if fragen and not dry_run:
+                partei = _party(record)
+                norm = _norm_party(record)
+                for z, _ in fragen:
+                    key = f"zweit:{norm}:{z}"
+                    if _frage_faellig(con, key):
+                        _frage_stellen(con, clients, [key], _zweit_frage_text(cfg, partei, z))
         if not dry_run:
             stamp = _iso(_now())
             for record in proven:
@@ -2012,7 +2215,7 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
             for record in proven:
                 partei = _party(record)
                 try:
-                    _sperren(cfg, clients, activity, record)
+                    _sperren(cfg, clients, activity, record, con)
                 except Exception as err:
                     _pending_fail(con, "pending_blocks", partei, act_id, err)
                     raise
@@ -2425,8 +2628,10 @@ def quittieren(cfg, partei=None, video=None):
             alt = LEGAL_FORMS.sub(" ", partei.lower())
             alt = "unklar:" + (" ".join(t for t in _words(alt) if t not in TITLE_TOKENS) or "unbekannt")
             cur = con.execute("DELETE FROM unklar_fragen WHERE party_key IN (?,?)", (key, alt))
+            extra = con.execute("DELETE FROM unklar_fragen WHERE party_key LIKE ?",
+                                (f"zweit:{_norm_party({'firma': partei})}:%",))
             con.commit()
-            if cur.rowcount == 0:
+            if cur.rowcount + extra.rowcount == 0:
                 print(f"abmahner-waechter: keine offene Frage für {partei}", file=sys.stderr)
                 return 1
             return 0
@@ -2453,10 +2658,8 @@ def main(argv=None, env=None):
     if command == "verify":
         need = ["STATE_DIR", "PITCHLANE_API_KEY", "INSTANTLY_API_KEY", "AGENCY_PY_CMD"]
     if command == "sperren":
-        need = ["INSTANTLY_API_KEY", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD"]
-        if env.get("CRM_BLOCK_STATUS_ID"):
-            need += ["CRM_API_BASE", "CRM_API_KEY", "KANZLEI_LEAD_ID"]
-        need += ["OWN_DOMAINS"]
+        need = ["INSTANTLY_API_KEY", "AGENCY_PY_CMD", "LEADCORE_PSQL_CMD",
+                "CRM_API_BASE", "CRM_API_KEY", "OWN_DOMAINS"]
     if command == "known-import":
         need = ["OWN_DOMAINS"]
     cfg, missing = load_config(env, need)

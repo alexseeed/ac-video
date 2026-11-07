@@ -60,7 +60,6 @@ Pflicht für `run`/`tick`: `CRM_API_BASE`, `CRM_API_KEY`, `KANZLEI_LEAD_ID`,
 `KANZLEI_LEAD_URL` (Link zum Kanzlei-Lead, z. B. `https://…/leads/<id>`),
 `GEMINI_API_KEY`, `INSTANTLY_API_KEY`, `PITCHLANE_API_KEY`, `MUX_TOKEN_ID`,
 `MUX_TOKEN_SECRET`, `AC_VIDEO_DB`, `AC_VIDEO_GIF_DIR`,
-`CRM_BLOCK_STATUS_ID` (Blacklist-Status, z. B. `stat_c4pf…`),
 `AGENCY_PY_CMD` (z. B. `docker exec -i agency-anreicherung-api python3`),
 `LEADCORE_PSQL_CMD` (z. B. `docker exec -i -u postgres leadcore-pg psql
 -X -q -v ON_ERROR_STOP=1 -d leadcore`), `OWN_DOMAINS` (kommagetrennt,
@@ -69,14 +68,12 @@ Nach neuen Versanddomains aktualisieren (Quelle: Instantly-Konten).
 Pflicht für `verify`:
 `STATE_DIR`, `PITCHLANE_API_KEY`, `INSTANTLY_API_KEY`, `AGENCY_PY_CMD`.
 Pflicht für `sperren`: `INSTANTLY_API_KEY`, `AGENCY_PY_CMD`,
-`LEADCORE_PSQL_CMD`, `OWN_DOMAINS`, plus
-`CRM_API_BASE`/`CRM_API_KEY`/`KANZLEI_LEAD_ID`
-wenn `CRM_BLOCK_STATUS_ID` gesetzt ist.
+`LEADCORE_PSQL_CMD`, `CRM_API_BASE`, `CRM_API_KEY`, `OWN_DOMAINS`.
 Pflicht für `known-import`: `OWN_DOMAINS`.
 Optional: `GEMINI_MODEL` (Standard `gemini-3.8-flash`),
 `AC_VIDEO_PUBLIC_BASE`, `FEEDER_STATE_DBS` (kommagetrennt, nur lesend),
-`CRM_LEGAL_FIELD` (z. B. `custom.cf_legal_block_reason`: bekommt
-`Abmahnung <TT.MM.JJJJ> (abmahner-waechter)`),
+`CRM_ANWALTSFALL_NOTIZ` (`1` = ANWALTSFALL-Notiz je Lead, sonst keine —
+Feld `cf_legal_block_*` ist maßgeblich),
 `STATE_DIR` (Standard `/var/lib/abmahner-waechter`), `OPS_ALERT_BIN`,
 `TOTMANN_STUNDEN` (Standard `2.5`). Air-Job: `ABMAHNER_SSH`
 (ssh-Basisbefehl bis zum Skript), `ABMAHNER_CDP` (Standard
@@ -96,6 +93,7 @@ nie Werten.
 4. Zustand: `STATE_DIR/state.sqlite` (Cursor, `processed_activities`,
    `pitchlane_queue`, `pending_blocks`, `pending_video_search`,
    `unklar_fragen`, `known_parties`, `domain_owner_cache` (7 Tage),
+  `zweitdomain_cache` (7 Tage),
    Alarme, Stempel), `STATE_DIR/protokoll.csv` (jede
    Löschung, vor dem Löschen geschrieben), Backups unter
    `<db-ordner>/backups/`.
@@ -186,18 +184,19 @@ Notfall-Unit ohne Python. Gleicher Text geht max. 1× je 24 h raus
   solche mit Nachnamen/Firmenwort im Impressum.
 - CRM-Kandidatensuche säubert Anfragen (Sonderzeichen raus); ein
   HTTP-400 dieser Suche leert nur die Quelle. Im Sperrpfad bleibt
-  ein 400 ein Fehler (`crm_sperre`, Pending).
+  ein 400/403 der Route ein Fehler (`crm_sperre`, Pending).
 - Instantly-Blockliste blättert mit `starting_after`
   (`next_starting_after`), nicht mit `page`; `?search=` liefert den
   exakten Eintrag.
-- Anwaltsfall-Notizen werden über `GET /activity/note/?lead_id=…`
-  geprüft (`GET /lead/…` liefert keine `notes`); keine zweite Notiz bei
+- CRM-Sperre je ein `POST /legal_block/` mit
+  `{"kind":"email"|"domain","value":…,"source":"abmahner-waechter
+  <TT.MM.JJJJ>"}` (Timeout 120 s), danach ein `GET /legal_block/` als
+  Read-back; ein DB-Trigger setzt Status und `cf_legal_block_*`.
+- Anwaltsfall-Notiz nur wenn `CRM_ANWALTSFALL_NOTIZ=1` (sonst keine);
+  Prüfung über `GET /activity/note/?lead_id=…`, keine zweite Notiz bei
   erneutem Sperrlauf.
-- Rechtsfeld flach schreiben (`PUT /lead/…` mit
-  `{"status_id":…, "custom.cf_…": wert}`); Read-back liest zuerst den
-  flachen Schlüssel, sonst `custom["cf_…"]`.
-- CRM-Suche im Sperrpfad läuft als `crm_sperre`, nie als `crm`
-  (keine Gift-Logik für Sperrfehler).
+- CRM-Sperre (Route und optionale Notiz-Suche) läuft als `crm_sperre`,
+  nie als `crm` (keine Gift-Logik für Sperrfehler).
 - `tick` läuft im Timer: `verify` läuft auch, wenn `run` scheitert.
 - Pitchlane-404 beim Löschen gilt als erledigt (danach `verify` per Suche);
   nach 5 Fehlern Status `failed` mit Handlungsmeldung, kein weiterer
@@ -206,9 +205,10 @@ Notfall-Unit ohne Python. Gleicher Text geht max. 1× je 24 h raus
   das Protokoll bei Bestätigung auf `gelöscht`.
 - `verify` prüft erledigte Pitchlane-Löschungen per Suche + HEAD auf den
   gespeicherten Pitchlane-Link (nur HEAD, kein Viewer-Ereignis).
-- CRM-Sperre trifft nur exakte Treffer (Kontakt-Mail, Mail-Domain, Host
-  von `lead.url`); der Kanzlei-Lead wird nie angefasst. Anwaltskanzleien
-  in eigener Sache bleiben über `EXCLUDED_DOMAINS` ausgenommen.
+- CRM-Sperre trifft serverseitig exakte Kontakt-Mails bzw.
+  Mail-Domains und Website-Hosts (gleich/Subdomain, Freemail nie);
+  Freemail-Domains und Rolle `eigen`/`recht` gehen nie an die Route.
+  Die optionale Notiz-Suche fasst den Kanzlei-Lead nie an.
 - LeadCore bekommt von Mails nur den sha256-Hash (nie Klartext).
 
 ## Was ignoriert wird
@@ -240,6 +240,12 @@ höchstens 1× je 24 h durch; alle Meldungen unten gehen mit
   mit Ja oder Nein: \<Link>“ (mehrere Kandidaten: „eine dieser
   Websites: a, b“, höchstens 3, nur mit Nachnamen/Firmenwort im
   Impressum; sonst: „Bitte nenne mir die Website von \<Partei>“).
+- Zweitdomain-Frage (je Partei+Domain, täglich wiederholt bis zur
+  Antwort): „Auf der Website von \<Partei> steht auch \<Domain>.
+  Gehört diese Website ebenfalls zu \<Partei>? Bitte antworte im Chat
+  mit Ja oder Nein: \<Link>“. Belegte Zweitdomains (höchstens 5 je
+  Partei) werden wie normale Belege gesperrt; Videos dazu stehen im
+  Protokoll mit „Zweitdomain von \<Domain>“.
 - Rückfall-Frage (einmal je Nachricht): „In einer Nachricht der Kanzlei
   vom \<TT.MM.JJJJ> („\<Betreff>“) könnte eine Abmahnung stehen, ich
   finde aber keinen Abmahner. Bitte prüfe sie und nenne mir Name und

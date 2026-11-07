@@ -47,13 +47,15 @@ class FakeClients:
         self.handlungen = []  # je alerts-Eintrag: handlung-Flag
         self.psql = []
         self.head_default = 404
-        self.crm_blocked = []  # (lead_id, status_id)
-        self.crm_fail = None
         self.pl_fail = None
-        self.crm_store = {}  # lead_id -> lead-dict für GET-Read-back
-        self.crm_gets = []
-        self.crm_sets = []  # (lead_id, status_id, legal_field, legal_value)
+        self.crm_store = {}  # lead_id -> {"notes": [...]} für optionale ANWALTSFALL-Notiz
         self.crm_notes = []  # (lead_id, text)
+        self.legal_posts = []  # [{"kind","value","source"}] im belegten POST-Format
+        self.legal_store = {}  # (kind,value.lower()) -> {"kind","value","source"}
+        self.legal_gets = 0
+        self.legal_fail = None
+        self.legal_list_override = None
+        self.legal_list_fail = None
 
     def crm_activities(self, skip, limit=100, since=None):
         del since
@@ -64,18 +66,6 @@ class FakeClients:
         if getattr(self, "crm_search_fail", None):
             raise self.crm_search_fail
         return self.leads.get(query, [])
-
-    def crm_lead_set_status(self, lead_id, status_id, legal_field=None, legal_value=None):
-        if self.crm_fail:
-            raise w.StepError("crm_sperre", self.crm_fail)
-        self.crm_blocked.append((lead_id, status_id))
-        self.crm_sets.append((lead_id, status_id, legal_field, legal_value))
-
-    def crm_lead_get(self, lead_id):
-        self.crm_gets.append(lead_id)
-        if lead_id not in self.crm_store:
-            raise w.StepError("crm_sperre", "Lead fehlt")
-        return json.loads(json.dumps(self.crm_store[lead_id]))
 
     def crm_lead_add_note(self, lead_id, text):
         self.crm_notes.append((lead_id, text))
@@ -88,6 +78,28 @@ class FakeClients:
             if lid == lead_id:
                 out.append({"body_text": text})
         return json.loads(json.dumps(out))
+
+    def crm_legal_block(self, kind, value, source):
+        if self.legal_fail:
+            raise w.StepError("crm_sperre", self.legal_fail)
+        body = {"kind": kind, "value": value, "source": source}
+        self.legal_posts.append(body)
+        key = (kind, str(value).lower())
+        neu = key not in self.legal_store
+        if neu:
+            self.legal_store[key] = {"kind": kind, "value": str(value).lower(),
+                                     "source": source}
+        return {"kind": kind, "value": value, "source": source,
+                "blocked": 1 if neu else 0}
+
+    def crm_legal_blocks(self):
+        self.legal_gets += 1
+        if self.legal_list_fail:
+            raise w.StepError("crm_sperre", self.legal_list_fail)
+        if self.legal_list_override is not None:
+            return json.loads(json.dumps(self.legal_list_override))
+        return [{"kind": e["kind"], "value": e["value"]}
+                for e in self.legal_store.values()]
 
     def instantly_has(self, value):
         return value in self.blocked
@@ -142,6 +154,9 @@ class FakeClients:
         self.head_calls = getattr(self, "head_calls", [])
         self.head_calls.append(url)
         return self.head.get(url, self.head_default)
+
+    def http_final_url(self, url):
+        return getattr(self, "final_urls", {}).get(url, url)
 
     def instantly_block(self, value):
         if self.block_fail:
@@ -1668,14 +1683,26 @@ class A1eNetz(Base):
         faelle = gemini_fall("abmahnung", person(
             "abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))
         envelope = {"candidates": [{"content": {"parts": [{"text": json.dumps(faelle)}]}}]}
+        quelle = "abmahner-waechter 02.11.2026"
         antworten = [
             _Resp(200, {"data": [activity], "has_more": False}),
             TimeoutError("timed out"),
             _Resp(200, envelope),
+            # A1u: Zweitdomain-Scan (Start, Impressum, Final-URL, Kontakt; ohne Mails)
+            _Resp(200, {}),
+            _Resp(200, {}),
+            _Resp(200, {}),
+            _Resp(200, {}),
             _Resp(200, {}),
             _Resp(200, {"data": [{"bl_value": "x@firma-a.example"}]}),
             _Resp(200, {}),
             _Resp(200, {"data": [{"bl_value": "firma-a.example"}]}),
+            _Resp(200, {"kind": "email", "value": "x@firma-a.example",
+                        "source": quelle, "blocked": 1}),
+            _Resp(200, {"kind": "domain", "value": "firma-a.example",
+                        "source": quelle, "blocked": 1}),
+            _Resp(200, [{"kind": "email", "value": "x@firma-a.example"},
+                        {"kind": "domain", "value": "firma-a.example"}]),
             _Resp(200, []),
         ]
         sleeps = self._ohne_schlaf()
@@ -1684,9 +1711,9 @@ class A1eNetz(Base):
         self.assertEqual(code, 0)
         self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
         self.assertEqual(sleeps, [2])
-        self.assertEqual(fake.call_count, 8)
+        self.assertEqual(fake.call_count, 15)
         self.assertEqual([c.kwargs["timeout"] for c in fake.call_args_list],
-                         [30, 120, 120, 30, 30, 30, 30, 30])
+                         [30, 120, 120, 25, 25, 25, 25, 30, 30, 30, 30, 120, 120, 120, 30])
 
     def test_dreimal_503_fehler_mit_schritt_gemini(self):
         import io
@@ -2084,7 +2111,7 @@ class A1hAir(Base):
 
 
 class A1hCrmSperre(Base):
-    SID = "status_gesperrt_fixture"
+    # A1s: PUT-Status + Lead-Suche entfallen (Route POST /legal_block/); Verträge in A1sLegalBlock.
 
     def _mail_case(self, act_id="a1"):
         self.set_cursor()
@@ -2094,62 +2121,15 @@ class A1hCrmSperre(Base):
         self.clients.gemini = {act_id: gemini_fall(
             "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
 
-    def test_aus_standard_keine_crm_aenderung(self):
-        self._mail_case()
-        self.clients.leads = {'email:"x@firma-a.example"': [{"id": "lead_1"}]}
-        self.assertEqual(w.run(self.cfg, self.clients), 0)
-        self.assertEqual(self.clients.crm_blocked, [])
-
-    def test_an_sperrt_leads_ohne_kanzlei_ohne_doppel(self):
-        self._mail_case()
-        self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
-        self.clients.leads = {
-            'email:"x@firma-a.example"': [{"id": "lead_1", "emails": ["x@firma-a.example"]}],
-            "firma-a.example": [{"id": "lead_2", "url": "https://firma-a.example"},
-                                {"id": "lead_fixture", "emails": ["x@firma-a.example"]},
-                                {"id": "lead_1", "emails": ["x@firma-a.example"]},
-                                {"noid": True}],
-        }
-        for lid in ("lead_1", "lead_2"):
-            self.clients.crm_store[lid] = {"id": lid, "status_id": self.SID}
-        self.assertEqual(w.run(self.cfg, self.clients), 0)
-        self.assertEqual(self.clients.crm_blocked, [("lead_1", self.SID), ("lead_2", self.SID)])
-
     def test_crm_fehler_ist_lauffehler_pending(self):
         import io
         from contextlib import redirect_stderr
         self._mail_case()
-        self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
-        self.clients.leads = {'email:"x@firma-a.example"': [
-            {"id": "lead_1", "emails": ["x@firma-a.example"]}]}
-        self.clients.crm_fail = "CRM down"
+        self.clients.legal_fail = "CRM down"
         with redirect_stderr(io.StringIO()):
             code = w.run(self.cfg, self.clients)
         self.assertNotEqual(code, 0)
         self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
-
-    def test_put_vertrag_und_fehler(self):
-        gesehen = {}
-
-        def fake(method, url, headers=None, body=None, timeout=30):
-            gesehen.update(method=method, url=url, headers=headers, body=body)
-            return 200, {"id": "lead_1"}
-
-        with patch("abmahner_waechter._http_json", fake):
-            w.Clients(self.cfg).crm_lead_set_status("lead_1", self.SID)
-        self.assertEqual(gesehen["method"], "PUT")
-        self.assertTrue(gesehen["url"].endswith("/lead/lead_1/"))
-        self.assertEqual(gesehen["body"], {"status_id": self.SID})
-        self.assertTrue(gesehen["headers"]["Authorization"].startswith("Basic "))
-        self.assertNotIn("FIXTURE-CRM-KEY", gesehen["headers"]["Authorization"])
-
-        def kaputt(method, url, headers=None, body=None, timeout=30):
-            return 500, {}
-
-        with patch("abmahner_waechter._http_json", kaputt):
-            with self.assertRaises(w.StepError) as ctx:
-                w.Clients(self.cfg).crm_lead_set_status("lead_1", self.SID)
-        self.assertEqual(ctx.exception.step, "crm_sperre")
 
 
 class A1hInstantlyFund(Base):
@@ -2506,126 +2486,48 @@ class A1jCursorUeberlappung(Base):
 
 
 class A1jCrmExakt(Base):
-    SID = "status_gesperrt_fixture"
+    # A1s: Exakt-Treffer/PUT/Read-back serverseitig (POST /legal_block/); nur Notiz-Opt-in bleibt.
 
     def _mail_case(self, act_id="a1", mail="x@firma-a.example", firma="Firma A GmbH"):
         self.set_cursor()
         self.make_ac_db([])
-        self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
         self.clients.activities = [
             act(act_id, "2026-11-02T10:00:00+01:00", f"Abmahnung: {firma}", f"{firma} mahnt ab")]
         self.clients.gemini = {act_id: gemini_fall(
             "abmahnung", person("abmahner", firma=firma, mails=[mail]))}
 
-    def test_nur_exakte_treffer_volltext_zaehlt_nicht(self):
-        self._mail_case()
-        self.clients.leads = {
-            'email:"x@firma-a.example"': [
-                {"id": "lead_mail", "emails": ["x@firma-a.example"]}],
-            'email:"@firma-a.example"': [
-                {"id": "lead_domain", "emails": ["info@firma-a.example"]}],
-            "firma-a.example": [
-                {"id": "lead_url", "url": "https://www.firma-a.example/landing"},
-                {"id": "lead_fremd", "emails": ["a@fremd.example"],
-                 "url": "https://fremd.example"},
-                {"id": "lead_fixture", "emails": ["x@firma-a.example"]},
-                {"id": "lead_mail", "emails": ["x@firma-a.example"]},
-                {"noid": True}],
-        }
-        for lid in ("lead_mail", "lead_domain", "lead_url"):
-            self.clients.crm_store[lid] = {"id": lid, "status_id": self.SID}
-        self.assertEqual(w.run(self.cfg, self.clients), 0)
-        self.assertEqual(self.clients.crm_blocked,
-                         [("lead_mail", self.SID), ("lead_domain", self.SID), ("lead_url", self.SID)])
-        self.assertEqual(sorted(lid for lid, _ in self.clients.crm_notes),
-                         ["lead_domain", "lead_mail", "lead_url"])
-
-    def test_legal_feld_notiz_readback(self):
-        self._mail_case()
-        self.cfg["CRM_LEGAL_FIELD"] = "custom.cf_legal_block_reason"
-        self.clients.leads = {'email:"x@firma-a.example"': [
-            {"id": "lead_1", "emails": ["X@Firma-A.example"]}]}
-        self.clients.crm_store["lead_1"] = {
-            "id": "lead_1", "status_id": self.SID,
-            "custom": {"cf_legal_block_reason": "Abmahnung 02.11.2026 (abmahner-waechter)"}}
-        self.assertEqual(w.run(self.cfg, self.clients), 0)
-        self.assertEqual(self.clients.crm_sets,
-                         [("lead_1", self.SID, "custom.cf_legal_block_reason",
-                           "Abmahnung 02.11.2026 (abmahner-waechter)")])
-        self.assertEqual(self.clients.crm_gets, ["lead_1"])
-        self.assertEqual(self.clients.crm_notes,
-                         [("lead_1", "⚖️ ANWALTSFALL – DAUERHAFT AUF BLACKLIST "
-                                     "(Abmahnung 02.11.2026, automatisch)")])
-
     def test_notiz_nur_wenn_noch_keine_da(self):
         self._mail_case()
+        self.cfg["CRM_ANWALTSFALL_NOTIZ"] = "1"
         self.clients.leads = {'email:"x@firma-a.example"': [
             {"id": "lead_1", "emails": ["x@firma-a.example"]},
             {"id": "lead_2", "emails": ["x@firma-a.example"]}]}
-        self.clients.crm_store["lead_1"] = {"id": "lead_1", "status_id": self.SID, "notes": []}
-        self.clients.crm_store["lead_2"] = {"id": "lead_2", "status_id": self.SID, "notes": [
+        self.clients.crm_store["lead_1"] = {"id": "lead_1", "notes": []}
+        self.clients.crm_store["lead_2"] = {"id": "lead_2", "notes": [
             "⚖️ ANWALTSFALL – DAUERHAFT AUF BLACKLIST (Abmahnung 01.01.2026, automatisch)"]}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual([lid for lid, _ in self.clients.crm_notes], ["lead_1"])
 
-    def test_readback_abweichung_ist_fehler_mit_pending(self):
-        import io
-        from contextlib import redirect_stderr
-        self._mail_case()
-        self.clients.leads = {'email:"x@firma-a.example"': [
-            {"id": "lead_1", "emails": ["x@firma-a.example"]}]}
-        self.clients.crm_store["lead_1"] = {"id": "lead_1", "status_id": "status_terminierung"}
-        with redirect_stderr(io.StringIO()):
-            code = w.run(self.cfg, self.clients)
-        self.assertNotEqual(code, 0)
-        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
-        state = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
-        try:
-            n = state.execute("SELECT COUNT(*) FROM pending_blocks").fetchone()[0]
-        finally:
-            state.close()
-        self.assertEqual(n, 1)
-
-    def test_http_vertraege_put_get_note(self):
-        import urllib.parse
+    def test_http_vertrag_notiz(self):
         gesehen = []
 
         def fake(method, url, headers=None, body=None, timeout=30):
             gesehen.append((method, url, body))
-            if method == "PUT":
-                return 200, {"id": "lead_1"}
-            if method == "GET":
-                return 200, {"id": "lead_1", "status_id": self.SID}
             return 201, {"id": "note_1"}
 
         with patch("abmahner_waechter._http_json", fake):
-            w.Clients(self.cfg).crm_lead_set_status(
-                "lead_1", self.SID, "custom.cf_legal_block_reason", "Abmahnung 02.11.2026 (x)")
-            lead = w.Clients(self.cfg).crm_lead_get("lead_1")
             w.Clients(self.cfg).crm_lead_add_note("lead_1", "Notiztext")
-        self.assertEqual(lead["status_id"], self.SID)
-        put = gesehen[0]
-        self.assertEqual(put[0], "PUT")
-        self.assertTrue(put[1].endswith("/lead/lead_1/"))
-        self.assertEqual(put[2], {"status_id": self.SID,
-                                 "custom.cf_legal_block_reason": "Abmahnung 02.11.2026 (x)"})
-        get = gesehen[1]
-        self.assertEqual(get[0], "GET")
-        self.assertTrue(get[1].endswith("/lead/lead_1/"))
-        note = gesehen[2]
-        self.assertEqual(note[0], "POST")
-        self.assertTrue(note[1].endswith("/activity/note/"))
-        self.assertEqual(note[2], {"lead_id": "lead_1", "body_text": "Notiztext"})
+        self.assertEqual(gesehen[0][0], "POST")
+        self.assertTrue(gesehen[0][1].endswith("/activity/note/"))
+        self.assertEqual(gesehen[0][2], {"lead_id": "lead_1", "body_text": "Notiztext"})
 
         def kaputt(method, url, headers=None, body=None, timeout=30):
             return 500, {}
 
         with patch("abmahner_waechter._http_json", kaputt):
-            for fn in (lambda: w.Clients(self.cfg).crm_lead_get("lead_1"),
-                       lambda: w.Clients(self.cfg).crm_lead_add_note("lead_1", "t")):
-                with self.assertRaises(w.StepError) as ctx:
-                    fn()
-                self.assertEqual(ctx.exception.step, "crm_sperre")
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(self.cfg).crm_lead_add_note("lead_1", "t")
+            self.assertEqual(ctx.exception.step, "crm_sperre")
 
     def test_pflicht_env_run(self):
         import io
@@ -2634,11 +2536,7 @@ class A1jCrmExakt(Base):
         buf = io.StringIO()
         with redirect_stderr(buf):
             self.assertEqual(w.main(["run"], env=env), 1)
-        self.assertIn("CRM_BLOCK_STATUS_ID", buf.getvalue())
-        env["CRM_BLOCK_STATUS_ID"] = self.SID
-        buf = io.StringIO()
-        with redirect_stderr(buf):
-            self.assertEqual(w.main(["run"], env=env), 1)
+        # A1s: CRM_BLOCK_STATUS_ID entfallen, nächste Lücke ist AGENCY_PY_CMD
         self.assertIn("AGENCY_PY_CMD", buf.getvalue())
 
 
@@ -3143,7 +3041,6 @@ class A1jLeadCore(Base):
         import io
         from contextlib import redirect_stderr
         env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
-        env["CRM_BLOCK_STATUS_ID"] = "status_x"
         env["AGENCY_PY_CMD"] = "docker exec -i x python3"
         buf = io.StringIO()
         with redirect_stderr(buf):
@@ -3324,22 +3221,16 @@ class A1lMehrparteienPending(Base):
 
 
 class A1lSperrSchritt(Base):
-    SID = "status_gesperrt_fixture"
-
-    def test_crm_suche_im_sperrpfad_nie_gift(self):
+    def test_crm_sperre_im_sperrpfad_nie_gift(self):
         import io
         from contextlib import redirect_stderr
         self.set_cursor()
         self.make_ac_db([])
-        self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
         self.clients.activities = [
             act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
         self.clients.gemini = {"a1": gemini_fall(
             "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
-
-        def boom(query):
-            raise w.StepError("crm", "CRM down")
-        self.clients.crm_lead_search = boom
+        self.clients.legal_fail = "CRM down"
         for lauf in range(3):
             with redirect_stderr(io.StringIO()):
                 code = w.run(self.cfg, self.clients)
@@ -3385,19 +3276,17 @@ class A1lInstantlyPaging(Base):
 
 
 class A1lNotizPruefung(Base):
-    SID = "status_gesperrt_fixture"
-
     def test_zweiter_sperrlauf_keine_zweite_notiz(self):
         self.set_cursor()
         self.make_ac_db([])
-        self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
+        self.cfg["CRM_ANWALTSFALL_NOTIZ"] = "1"
         self.clients.activities = [
             act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
         self.clients.gemini = {"a1": gemini_fall(
             "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
         self.clients.leads = {'email:"x@firma-a.example"': [
             {"id": "lead_1", "emails": ["x@firma-a.example"]}]}
-        self.clients.crm_store["lead_1"] = {"id": "lead_1", "status_id": self.SID}
+        self.clients.crm_store["lead_1"] = {"id": "lead_1"}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(len(self.clients.crm_notes), 1)
         con = w.open_state(self.state_dir)
@@ -3429,46 +3318,10 @@ class A1lNotizPruefung(Base):
 
 
 class A1lRechtsfeldFlach(Base):
-    SID = "status_gesperrt_fixture"
-    FELD = "custom.cf_legal_block_reason"
-
-    def test_put_schreibt_flach(self):
-        gesehen = {}
-
-        def fake(method, url, headers=None, body=None, timeout=30):
-            gesehen["body"] = body
-            return 200, {"id": "lead_1"}
-
-        with patch("abmahner_waechter._http_json", fake):
-            w.Clients(self.cfg).crm_lead_set_status("lead_1", self.SID, self.FELD, "Wert X")
-        self.assertEqual(gesehen["body"], {"status_id": self.SID, self.FELD: "Wert X"})
-
-    def test_readback_flach_vor_nested(self):
-        self.set_cursor()
-        self.make_ac_db([])
-        self.cfg["CRM_BLOCK_STATUS_ID"] = self.SID
-        self.cfg["CRM_LEGAL_FIELD"] = self.FELD
-        self.clients.activities = [
-            act("a1", "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
-        self.clients.gemini = {"a1": gemini_fall(
-            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
-        self.clients.leads = {'email:"x@firma-a.example"': [
-            {"id": "lead_1", "emails": ["x@firma-a.example"]}]}
-        wert = "Abmahnung 02.11.2026 (abmahner-waechter)"
-        self.clients.crm_store["lead_1"] = {"id": "lead_1", "status_id": self.SID, self.FELD: wert}
-        self.assertEqual(w.run(self.cfg, self.clients), 0)
-        # nur nested geht weiter (Fallback)
-        self.clients.crm_notes.clear()
-        self.clients.crm_store["lead_1"] = {"id": "lead_1", "status_id": self.SID,
-                                             "custom": {"cf_legal_block_reason": wert}}
-        con = w.open_state(self.state_dir)
-        try:
-            con.execute("DELETE FROM processed_activities")
-            con.commit()
-            w.set_cursor(con, "2026-01-01T00:00:00+00:00")
-        finally:
-            con.close()
-        self.assertEqual(w.run(self.cfg, self.clients), 0)
+    # A1s: Rechtsfeld setzt der CRM-Trigger serverseitig; kein PUT, kein Read-back.
+    def test_entfallen_durch_trigger(self):
+        self.assertFalse(hasattr(w.Clients, "crm_lead_set_status"))
+        self.assertNotIn("CRM_BLOCK_STATUS_ID", w.REQUIRED_RUN)
 
 
 class A1lAirChromeFehlt(Base):
@@ -3575,12 +3428,11 @@ class A1lSperrenEnv(Base):
         self.assertIn("LEADCORE_PSQL_CMD", buf.getvalue())
         self.assertEqual(self.clients.blocked, [])
 
-    def test_crm_gesetzt_braucht_crm_env(self):
+    def test_sperren_braucht_immer_crm_env(self):
         import io
         from contextlib import redirect_stderr
         path = self._datei()
-        env = {"INSTANTLY_API_KEY": "k", "AGENCY_PY_CMD": "c", "LEADCORE_PSQL_CMD": "p",
-               "CRM_BLOCK_STATUS_ID": "s"}
+        env = {"INSTANTLY_API_KEY": "k", "AGENCY_PY_CMD": "c", "LEADCORE_PSQL_CMD": "p"}
         buf = io.StringIO()
         with redirect_stderr(buf):
             with __import__("unittest.mock", fromlist=["patch"]).patch(
@@ -3802,7 +3654,6 @@ class A1lLeadUrl(Base):
         import io
         from contextlib import redirect_stderr
         env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
-        env["CRM_BLOCK_STATUS_ID"] = "s"
         env["AGENCY_PY_CMD"] = "c"
         env["LEADCORE_PSQL_CMD"] = "p"
         env["STATE_DIR"] = self.state_dir
@@ -3956,7 +3807,6 @@ class A1mEigeneDomains(Base):
         import io
         from contextlib import redirect_stderr
         env = {k: v for k, v in self.cfg.items() if isinstance(v, str)}
-        env["CRM_BLOCK_STATUS_ID"] = "s"
         env["AGENCY_PY_CMD"] = "c"
         env["LEADCORE_PSQL_CMD"] = "p"
         buf = io.StringIO()
@@ -4238,16 +4088,16 @@ class A1mCrmSucheRobust(Base):
         self.assertEqual(finding["domains"], ["spezial.example"])
 
     def test_sperrpfad_400_bleibt_fehler(self):
+        # A1s: 400 der Route POST /legal_block/ (nicht mehr der Lead-Suche); Fall in A1sLegalBlock.
         self.set_cursor()
         self.make_ac_db([])
-        self.cfg["CRM_BLOCK_STATUS_ID"] = "status_gesperrt_fixture"
         self.clients.activities = [
             act("c7", "2026-11-02T10:00:00+01:00",
                 "Abmahnung: Firma C", "Firma C GmbH mahnt ab.")]
         self.clients.gemini = {"c7": gemini_fall(
             "abmahnung", person("abmahner", firma="Firma C GmbH",
                                 mails=["c@firma-c.example"]))}
-        self.clients.crm_search_fail = w.StepError("crm", "CRM-Leadsuche: HTTP 400")
+        self.clients.legal_fail = "CRM-Sperre: HTTP 400"
         self.assertEqual(w.run(self.cfg, self.clients), 1)
         con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
         try:
@@ -4394,7 +4244,7 @@ class A1nEigeneDomains(Base):
         self.clients.pages = self._treffer_seiten(domains)
         self.assertEqual(w.run(cfg, self.clients), 0)
         self.assertEqual(self.clients.blocked, [])
-        self.assertEqual(self.clients.crm_blocked, [])
+        self.assertEqual(self.clients.legal_posts, [])
         self.assertEqual(self.clients.psql, [])
         self.assertEqual(getattr(self.clients, "leadcore", []), [])
         self.assertEqual(self.clients.mux_deleted, [])
@@ -5064,6 +4914,314 @@ class A1rMailDomainRolle(Base):
         self.assertIn("2", err.getvalue())
         self.assertNotIn("henkel@certalege.eu", err.getvalue())
         self.assertNotIn("certalege.eu", err.getvalue())
+
+
+class A1sLegalBlock(Base):
+    """A1s: CRM-Sperre über POST /legal_block/ (rote Tests zuerst)."""
+
+    QUELLE = "abmahner-waechter 02.11.2026"
+
+    def _mail_case(self, act_id="a1"):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act(act_id, "2026-11-02T10:00:00+01:00", "Abmahnung: Firma A", "Firma A mahnt ab")]
+        self.clients.gemini = {act_id: gemini_fall(
+            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))}
+
+    def test_run_postet_mail_und_domain_und_liest_zurueck(self):
+        self._mail_case()
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.legal_posts,
+                         [{"kind": "email", "value": "x@firma-a.example", "source": self.QUELLE},
+                          {"kind": "domain", "value": "firma-a.example", "source": self.QUELLE}])
+        self.assertEqual(self.clients.legal_gets, 1)
+
+    def test_http_vertrag_post_get_timeout_auth(self):
+        gesehen = []
+
+        def fake(method, url, headers=None, body=None, timeout=30):
+            gesehen.append((method, url, body, timeout, headers))
+            if method == "POST":
+                return 200, {"kind": body["kind"], "value": body["value"],
+                             "source": body["source"], "blocked": 1}
+            return 200, [{"kind": "email", "value": "x@firma-a.example"}]
+
+        with patch("abmahner_waechter._http_json", fake):
+            w.Clients(self.cfg).crm_legal_block("email", "x@firma-a.example", self.QUELLE)
+            w.Clients(self.cfg).crm_legal_block("domain", "firma-a.example", self.QUELLE)
+            w.Clients(self.cfg).crm_legal_blocks()
+        post_mail, post_domain, get = gesehen
+        self.assertEqual(post_mail[0], "POST")
+        self.assertTrue(post_mail[1].endswith("/legal_block/"))
+        self.assertEqual(post_mail[2], {"kind": "email", "value": "x@firma-a.example",
+                                        "source": self.QUELLE})
+        self.assertEqual(post_domain[2], {"kind": "domain", "value": "firma-a.example",
+                                          "source": self.QUELLE})
+        self.assertEqual((post_mail[3], post_domain[3], get[3]), (120, 120, 120))
+        self.assertEqual(get[0], "GET")
+        self.assertTrue(get[1].endswith("/legal_block/"))
+        for _, _, _, _, headers in gesehen:
+            self.assertTrue(headers["Authorization"].startswith("Basic "))
+            self.assertNotIn("FIXTURE-CRM-KEY", headers["Authorization"])
+
+    def test_400_und_403_sind_fehler_mit_pending(self):
+        import io
+        from contextlib import redirect_stderr
+
+        def kaputt(status):
+            def fake(method, url, headers=None, body=None, timeout=30):
+                if method == "POST":
+                    return status, {"error": "Ungültige Felder"}
+                return 200, []
+            return fake
+
+        for status in (400, 403):
+            with patch("abmahner_waechter._http_json", kaputt(status)):
+                with self.assertRaises(w.StepError) as ctx:
+                    w.Clients(self.cfg).crm_legal_block("email", "x@firma-a.example", self.QUELLE)
+            self.assertEqual(ctx.exception.step, "crm_sperre")
+        self._mail_case()
+        self.clients.legal_fail = "CRM-Sperre: HTTP 400"
+        with redirect_stderr(io.StringIO()):
+            code = w.run(self.cfg, self.clients)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = con.execute("SELECT COUNT(*) FROM pending_blocks").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(n, 1)
+
+    def test_readback_fehlt_ist_fehler_mit_pending(self):
+        import io
+        from contextlib import redirect_stderr
+        self._mail_case()
+        self.clients.legal_list_override = [
+            {"kind": "email", "value": "x@firma-a.example"}]
+        with redirect_stderr(io.StringIO()):
+            code = w.run(self.cfg, self.clients)
+        self.assertNotEqual(code, 0)
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = con.execute("SELECT COUNT(*) FROM pending_blocks").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(n, 1)
+
+    def test_freemail_eigen_recht_nie_gesendet(self):
+        self.cfg["OWN_DOMAINS"] = "eigene-firma.example"
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("INSERT INTO domain_owner_cache(domain,is_own,rolle,checked_at) VALUES(?,?,?,?)",
+                        ("certalege.eu", 0, "recht", datetime.now(timezone.utc).isoformat()))
+            con.commit()
+            w._crm_sperren(self.cfg, self.clients, {"date_created": "2026-11-02T10:00:00+01:00"},
+                           {"mails": ["a@gmail.com", "x@eigene-firma.example", "h@certalege.eu",
+                                      "ok@firma-a.example"],
+                            "domains": ["gmail.com", "eigene-firma.example", "certalege.eu",
+                                        "firma-a.example"]}, con)
+        finally:
+            con.close()
+        self.assertEqual(self.clients.legal_posts,
+                         [{"kind": "email", "value": "a@gmail.com", "source": self.QUELLE},
+                          {"kind": "email", "value": "ok@firma-a.example", "source": self.QUELLE},
+                          {"kind": "domain", "value": "firma-a.example", "source": self.QUELLE}])
+
+    def test_idempotent_zweiter_lauf_kein_fehler(self):
+        self._mail_case()
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.legal_posts), 2)
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("DELETE FROM processed_activities")
+            con.commit()
+            w.set_cursor(con, "2026-01-01T00:00:00+00:00")
+        finally:
+            con.close()
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.legal_posts), 4)
+        self.assertEqual(len(self.clients.legal_store), 2)
+
+    def test_sperren_datei_nutzt_gleiche_route(self):
+        path = os.path.join(self.tmp.name, "nachtrag.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([{"partei": "Firma S GmbH", "mails": ["s@firma-s.example"],
+                        "domains": ["firma-s.example"], "beleg": "2026-11-02T10:00:00+01:00"}], fh)
+        self.assertEqual(w.sperren(self.cfg, self.clients, path), 0)
+        self.assertEqual(self.clients.legal_posts,
+                         [{"kind": "email", "value": "s@firma-s.example",
+                           "source": self.QUELLE},
+                          {"kind": "domain", "value": "firma-s.example",
+                           "source": self.QUELLE}])
+
+    def test_keine_notiz_ohne_opt_in(self):
+        self._mail_case()
+        self.clients.leads = {'email:"x@firma-a.example"': [
+            {"id": "lead_1", "emails": ["x@firma-a.example"]}]}
+        self.clients.crm_store["lead_1"] = {"id": "lead_1"}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.crm_notes, [])
+
+
+class A1uZweitdomains(Base):
+    """A1u: Zweitdomains belegter Abmahner mitsperren (erst rot)."""
+
+    LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
+
+    def _run_case(self, act_id, subject, artist, pages, videos=(), final_urls=None):
+        self.set_cursor()
+        self.make_ac_db(list(videos))
+        self.clients.activities = [act(act_id, "2026-11-02T10:00:00+01:00", subject, "Text")]
+        self.clients.gemini = {act_id: artist}
+        self.clients.pages = dict(pages)
+        if final_urls:
+            self.clients.final_urls = dict(final_urls)
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+
+    def _cache_zeile(self, d, z):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT is_zweit FROM zweitdomain_cache WHERE d=? AND z=?",
+                               (d, z)).fetchone()
+        finally:
+            con.close()
+
+    def test_reiner_zweitdomain_wird_mitgesperrt_und_video_geloescht(self):
+        d = "reiner-itsystems.de"
+        self._run_case(
+            "u1", "Abmahnung: Reiner IT-Systems",
+            gemini_fall("abmahnung", person("abmahner", name="Alexander Reiner",
+                                            firma="Reiner IT-Systems GmbH", domains=[d])),
+            {f"https://{d}": ("<html><body>Start, Kontakt info@alexreiner.de "
+                              "<a href='/impressum'>Impressum</a> "
+                              "<a href='/kontakt'>Kontakt</a></body></html>"),
+             f"https://{d}/impressum": ("<html><body><h1>Impressum</h1><p>Reiner IT-Systems GmbH, "
+                                        "Geschäftsführer Alexander Reiner, info@alexreiner.de</p></body></html>"),
+             f"https://{d}/kontakt": "<html><body><p>Kontakt: info@alexreiner.de</p></body></html>",
+             "https://alexreiner.de": "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+             "https://alexreiner.de/impressum": ("<html><body><h1>Impressum</h1><p>Alexander Reiner, "
+                                                 "Geschäftsführer, info@alexreiner.de</p></body></html>")},
+            [{"id": "v-z", "shortId": "shortZweit11",
+              "variables": {"website": "https://alexreiner.de/kontakt"}, "originalRow": {}}])
+        self.assertEqual(set(self.clients.blocked),
+                         {"info@alexreiner.de", "alexreiner.de", "reiner-itsystems.de"})
+        self.assertEqual({(e["kind"], e["value"]) for e in self.clients.legal_posts},
+                         {("email", "info@alexreiner.de"), ("domain", "alexreiner.de"),
+                          ("domain", "reiner-itsystems.de")})
+        self.assertIn(("domain", "alexreiner.de"),
+                          {(k, v) for k, v, _ in self.clients.psql})
+        self.assertIn(("domain", "alexreiner.de"), getattr(self.clients, "leadcore", []))
+        rows = [r for r in self.protokoll() if r["video_id"] == "v-z"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["grund"], "Zweitdomain von reiner-itsystems.de")
+        self.assertEqual(rows[0]["status"], "gelöscht")
+        self.assertEqual(self.clients.alerts, [])
+        self.assertEqual(self._cache_zeile("reiner-itsystems.de", "alexreiner.de"), (1,))
+
+    def test_fremde_maildomain_fragt_einmal_statt_sperre(self):
+        d = "firma-fremd.example"
+        self._run_case(
+            "u2", "Abmahnung: Firma Fremd",
+            gemini_fall("abmahnung", person("abmahner", firma="Firma Fremd GmbH", domains=[d])),
+            {f"https://{d}": ("<html><body>Start <a href='/impressum'>Impressum</a> "
+                              "Webdesign by Studio Muster (hallo@studio-muster.example)</body></html>"),
+             f"https://{d}/impressum": "<html><body><p>Firma Fremd GmbH, Berlin</p></body></html>",
+             "https://studio-muster.example": "<html><body>Start</body></html>",
+             "https://studio-muster.example/impressum":
+                 "<html><body><p>Studio Muster, Inhaber Max Muster, Berlin</p></body></html>"})
+        self.assertEqual(self.clients.blocked, ["firma-fremd.example"])
+        self.assertEqual(self.clients.legal_posts,
+                         [{"kind": "domain", "value": "firma-fremd.example",
+                           "source": "abmahner-waechter 02.11.2026"}])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertEqual(
+            self.clients.alerts[0],
+            "Auf der Website von Firma Fremd GmbH steht auch studio-muster.example. "
+            f"Gehört diese Website ebenfalls zu Firma Fremd GmbH? "
+            f"Bitte antworte im Chat mit Ja oder Nein: {self.LINK}")
+        self.assertEqual(self.clients.handlungen, [True])
+        self.assertEqual(self._cache_zeile("firma-fremd.example", "studio-muster.example"), (0,))
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertEqual(w.quittieren(self.cfg, partei="Firma Fremd GmbH"), 0)
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            n = con.execute("SELECT COUNT(*) FROM unklar_fragen").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(n, 0)
+
+    def test_eigene_und_recht_domain_im_footer_ignoriert(self):
+        self.cfg["OWN_DOMAINS"] = "eigene-firma.example"
+        d = "firma-g.example"
+        self._run_case(
+            "u3", "Abmahnung: Firma G",
+            gemini_fall("abmahnung", person("abmahner", firma="Firma G GmbH", domains=[d])),
+            {f"https://{d}": ("<html><body>Start info@eigene-firma.example kanzlei@certalege.eu "
+                              "<a href='/impressum'>Impressum</a></body></html>"),
+             f"https://{d}/impressum": "<html><body><p>Firma G GmbH, Berlin</p></body></html>",
+             "https://certalege.eu/impressum": A1rMailDomainRolle.CERTA})
+        self.assertEqual(self.clients.blocked, ["firma-g.example"])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_gleiche_impressum_url_zaehlt_ohne_namensmatch(self):
+        d = "d-gleich.example"
+        self._run_case(
+            "u4", "Abmahnung: Firma Gleich",
+            gemini_fall("abmahnung", person("abmahner", firma="Firma Gleich GmbH", domains=[d])),
+            {f"https://{d}": "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+             f"https://{d}/impressum": ("<html><body><p>Firma Gleich GmbH, Berlin, "
+                                        "service@z-gleich.example</p></body></html>"),
+             "https://z-gleich.example": "<html><body>Start</body></html>",
+             "https://z-gleich.example/impressum":
+                 "<html><body><p>Domainverwaltung Z-Gleich, Berlin</p></body></html>"},
+            final_urls={"https://z-gleich.example/impressum": f"https://{d}/impressum"})
+        self.assertIn("z-gleich.example", self.clients.blocked)
+        self.assertIn("service@z-gleich.example", self.clients.blocked)
+
+    def test_hoechstens_fuenf_zweitdomains_sechste_fragt(self):
+        d = "d-cap.example"
+        mails = " ".join(f"m{i}@z{i}.example" for i in range(1, 7))
+        pages = {f"https://{d}": f"<html><body>Start {mails}</body></html>",
+                 f"https://{d}/impressum": "<html><body><p>Firma Cap GmbH, Berlin</p></body></html>"}
+        for i in range(1, 7):
+            pages[f"https://z{i}.example/impressum"] = (
+                "<html><body><p>Firma Cap GmbH, Zweigstelle, Berlin</p></body></html>")
+        self._run_case(
+            "u5", "Abmahnung: Firma Cap",
+            gemini_fall("abmahnung", person("abmahner", firma="Firma Cap GmbH", domains=[d])),
+            pages)
+        for i in range(1, 6):
+            self.assertIn(f"z{i}.example", self.clients.blocked)
+            self.assertIn(f"m{i}@z{i}.example", self.clients.blocked)
+        self.assertNotIn("z6.example", self.clients.blocked)
+        self.assertNotIn("m6@z6.example", self.clients.blocked)
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("z6.example", self.clients.alerts[0])
+
+    def test_zweit_cache_gilt_ohne_neuen_abruf(self):
+        d = "d-cache.example"
+        con = w.open_state(self.state_dir)
+        try:
+            stamp = datetime.now(timezone.utc).isoformat()
+            con.execute("INSERT INTO zweitdomain_cache(d,z,is_zweit,checked_at) VALUES(?,?,?,?)",
+                        (d, "z-cache.example", 1, stamp))
+            con.execute("INSERT INTO domain_owner_cache(domain,is_own,rolle,checked_at) VALUES(?,?,?,?)",
+                        ("z-cache.example", 0, "", stamp))
+            con.commit()
+        finally:
+            con.close()
+        self._run_case(
+            "u6", "Abmahnung: Firma Cache",
+            gemini_fall("abmahnung", person("abmahner", firma="Firma Cache GmbH", domains=[d])),
+            {f"https://{d}": "<html><body>Start x@z-cache.example</body></html>",
+             f"https://{d}/impressum": "<html><body><p>Firma Cache GmbH, Berlin</p></body></html>"})
+        self.assertIn("z-cache.example", self.clients.blocked)
+        self.assertIn("x@z-cache.example", self.clients.blocked)
+        read = getattr(self.clients, "pages_read", [])
+        self.assertFalse(any("z-cache.example" in u for u in read))
 
 
 if __name__ == "__main__":

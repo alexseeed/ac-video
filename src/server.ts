@@ -192,6 +192,11 @@ export function createApp(options: AppOptions) {
           res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
           return res.end(method === 'HEAD' ? undefined : statusPage('Video nicht gefunden'));
         }
+        if (video.status === 'expired') {
+          if (thumbnailMatch) throw new HttpError(404, { error: 'video_not_ready' });
+          res.writeHead(410, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          return res.end(method === 'HEAD' ? undefined : statusPage('Dieses Video ist nicht mehr verfügbar'));
+        }
         if (pageMatch && method === 'HEAD') {
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end();
         }

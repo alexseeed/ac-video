@@ -219,6 +219,31 @@ test('Only valid human beacons track, FIRST once; dedupe 30m and internal cookie
   assert.equal((await (await send({ ...fresh, type: 'VIEWED' }, { cookie: `${cookie}; ${internalCookie}` })).json()).accepted, false);
 });
 
+test('Expired videos answer 410 on the page, 404 for thumbnails, and reject retry/cancel', async t => {
+  const app = await setup(t); const id = campaignFixture().id;
+  const video = app.ready();
+  const stored = app.store.video(video.id);
+  delete stored.playbackId; delete stored.muxAssetId; delete stored.videoFileUrl;
+  stored.status = 'expired'; stored.expiredAt = '2026-10-15T00:00:00.000Z';
+  app.store.db.prepare("UPDATE videos SET status='expired',data=?,lease_until=NULL,lease_token=NULL WHERE id=?").run(JSON.stringify(stored), video.id);
+  const before = (app.store.db.prepare('SELECT count(*) n FROM events').get() as any).n;
+  const page = await app.request(`/video/${video.shortId}`);
+  assert.equal(page.status, 410);
+  assert.equal(page.headers.get('cache-control'), 'no-store');
+  assert.equal(page.headers.get('set-cookie'), null);
+  assert.match(await page.text(), /Dieses Video ist nicht mehr verfügbar/);
+  const head = await app.request(`/video/${video.shortId}`, { method: 'HEAD' });
+  assert.equal(head.status, 410); assert.equal(await head.text(), '');
+  for (const ext of ['gif', 'jpg', 'png']) assert.equal((await app.request(`/thumbnail/${video.shortId}.${ext}`)).status, 404);
+  assert.equal((await app.request(`/thumbnail/${video.shortId}.gif`, { method: 'HEAD' })).status, 404);
+  assert.equal((await app.request(`/video/${video.shortId}`, { headers: { host: 'wrong.invalid' } })).status, 404);
+  assert.equal((app.store.db.prepare('SELECT count(*) n FROM events').get() as any).n, before);
+  assert.throws(() => app.store.retryVideo(id, video.id), (error: any) => error.status === 409);
+  assert.throws(() => app.store.cancelVideo(id, video.id), (error: any) => error.status === 409);
+  assert.equal(app.store.platformCampaign(id).counts.expired, 1);
+  assert.equal(app.store.platformOps().queue.expired, 1);
+});
+
 test('Outbox sends persisted JSON, rejects redirects, retries without exposing token', async t => {
   const app = await setup(t); let received: any; let calls = 0;
   const sink = http.createServer(async (req, res) => { calls++; const chunks = []; for await (const c of req) chunks.push(c); received = JSON.parse(Buffer.concat(chunks).toString()); res.writeHead(calls === 1 ? 302 : 204, { location: 'http://127.0.0.1:1/never-follow' }); res.end(); });

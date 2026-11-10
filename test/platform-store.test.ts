@@ -42,7 +42,7 @@ test('platform campaign projections contain exact safe fields and all status cou
   store.db.prepare("UPDATE videos SET status='failed' WHERE id=?").run(failed.id);
   const summary = store.platformCampaigns().find(row => row.id === id)!;
   assert.deepEqual(Object.keys(summary).sort(), ['id', 'name', 'createdAt', 'domain', 'durationSec', 'pageCount', 'counts'].sort());
-  assert.deepEqual(summary.counts, { total: 5, created: 1, queued: 1, rendering: 1, rendered: 1, failed: 1, cancelled: 0, deferred: 0 });
+  assert.deepEqual(summary.counts, { total: 5, created: 1, queued: 1, rendering: 1, rendered: 1, failed: 1, cancelled: 0, deferred: 0, expired: 0 });
   assert.equal(summary.pageCount, 1); assert.equal(summary.domain, 'videos.example.invalid');
   const detail = store.platformCampaign(id); assert.deepEqual(detail.leadSchemaMapping, { website: 'capture_url' });
   assert.deepEqual(detail.variableSchema, store.schema(id, 'schema').variableSchema);

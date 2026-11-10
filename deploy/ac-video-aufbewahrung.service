@@ -1,0 +1,11 @@
+[Unit]
+Description=ac-video Mux retention (90 days)
+Wants=network-online.target
+After=network-online.target
+OnFailure=ac-video-aufbewahrung-alarm.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1800
+EnvironmentFile=/opt/ac-video/.env
+ExecStart=/usr/local/sbin/ops-ac-video-aufbewahrung

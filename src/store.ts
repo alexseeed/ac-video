@@ -124,7 +124,7 @@ export class Store {
   private platformCampaignRow(campaign: Campaign & { durationSec: number }) {
     const counts: any = this.db.prepare(`SELECT count(*) total,coalesce(sum(status='created'),0) created,coalesce(sum(status='queued'),0) queued,
       coalesce(sum(status='rendering'),0) rendering,coalesce(sum(status='rendered'),0) rendered,coalesce(sum(status='failed'),0) failed,
-      coalesce(sum(status='cancelled'),0) cancelled,coalesce(sum(status='deferred'),0) deferred FROM videos WHERE campaign_id=?`).get(campaign.id);
+      coalesce(sum(status='cancelled'),0) cancelled,coalesce(sum(status='deferred'),0) deferred,coalesce(sum(status='expired'),0) expired FROM videos WHERE campaign_id=?`).get(campaign.id);
     return { id: campaign.id, name: campaign.name, createdAt: campaign.createdAt, domain: campaign.domain ?? null, durationSec: campaign.durationSec, pageCount: campaign.pages.length, counts };
   }
   platformCampaigns() {
@@ -276,7 +276,7 @@ export class Store {
   platformOps() {
     const queue: any = this.db.prepare(`SELECT coalesce(sum(status='created'),0) created,coalesce(sum(status='queued'),0) queued,
       coalesce(sum(status='rendering'),0) rendering,coalesce(sum(status='failed'),0) failed,coalesce(sum(status='cancelled'),0) cancelled,
-      coalesce(sum(status='deferred'),0) deferred,
+      coalesce(sum(status='deferred'),0) deferred,coalesce(sum(status='expired'),0) expired,
       min(CASE WHEN status='created' THEN json_extract(data,'$.createdAt') END) oldestCreatedAt,
       min(CASE WHEN status='queued' THEN json_extract(data,'$.queuedAt') END) oldestQueuedAt,
       min(CASE WHEN status='deferred' THEN json_extract(data,'$.deferredAt') END) oldestDeferredAt FROM videos`).get();

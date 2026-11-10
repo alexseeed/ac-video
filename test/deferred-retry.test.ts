@@ -52,7 +52,7 @@ test('listed campaign defers after three render failures and still looks waiting
   assert.deepEqual(store.db.prepare('SELECT count(*) n FROM events WHERE video_id=?').get(video.id), { n: 1 });
   assert.equal(store.platformVideo('fallback', video.id).status, 'deferred');
   assert.equal(store.platformVideos('fallback', { status: 'deferred' }).videos[0].id, video.id);
-  assert.deepEqual(store.platformCampaign('fallback').counts, { total: 1, created: 0, queued: 0, rendering: 0, rendered: 0, failed: 0, cancelled: 0, deferred: 1 });
+  assert.deepEqual(store.platformCampaign('fallback').counts, { total: 1, created: 0, queued: 0, rendering: 0, rendered: 0, failed: 0, cancelled: 0, deferred: 1, expired: 0 });
   assert.equal(store.platformStats('fallback').videos.deferred, 1);
   assert.deepEqual(store.platformOps().queue.deferred, 1);
   assert.equal(store.platformOps().queue.oldestDeferredAt, stored.deferredAt);

@@ -1,0 +1,6 @@
+[Unit]
+Description=ac-video Mux retention failure alarm
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ops-alert --handlung "Die tägliche Löschung alter ac-video-Videos bei Mux ist fehlgeschlagen. Bitte im Master-Chat melden: „ac-video Aufbewahrung prüfen“."

@@ -176,3 +176,28 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.agentur-consu
 ```
 
 Rückweg: `DEFERRED_RETRY_CAMPAIGNS` auf dem Server leeren (neue Videos scheitern dann wieder sofort endgültig), danach alle noch `deferred` liegenden Videos per Freigabe-Endpunkt oder `retry` abarbeiten, bis die Zählung 0 zeigt. Niemals `deferred` Videos liegen lassen — sie würden ewig als wartend gemeldet.
+
+## VPS: Mux-Aufbewahrung 90 Tage
+
+Mux-Videos von ac-video werden 90 Tage aufbewahrt, danach gelöscht (Entscheidung Alexander 10.11.2026). `deploy/ac-video-aufbewahrung.py` (nur Python-Standardbibliothek) läuft täglich auf dem VPS: Videos mit `created_ms` älter als `--days` (Standard 90), die noch nicht `expired` sind und ein Mux-Asset oder ein GIF haben, werden bei Mux gelöscht (`DELETE` pro Asset), ihr GIF wird entfernt und die DB-Zeile auf `expired` gesetzt (`playbackId`, `muxAssetId`, `videoFileUrl` raus, `expiredAt` rein, Lease leer). Die Zeile mit Events und Statistik bleibt erhalten; die Seite antwortet 410, Thumbnails 404.
+
+Im selben Mux-Konto liegen fremde Assets (Website, Lernplattform, Recorder `vk-clip:`, insgesamt ~1.750 Stück). Der Job löscht ausschließlich Assets, deren `muxAssetId` in der ac-video-DB steht — er listet nie bei Mux und fasst nichts an, das nicht in der DB steht.
+
+Der Mux-Zugang kommt aus `MUX_TOKEN_ID`/`MUX_TOKEN_SECRET` in `/opt/ac-video/.env` (per `EnvironmentFile` der Unit; fehlen sie, scheitert der Lauf mit Exit 1 und die Alarm-Unit meldet). Die Zugangsdaten erscheinen nie in Ausgabe oder Logs. Prüfung ohne Netz: `python3 deploy/ac-video-aufbewahrung.py --self-test`. Trockenlauf auf dem VPS (braucht keine Zugangsdaten, ändert nichts, nennt Fällige und Minuten aus `duration_sec`):
+
+```sh
+/usr/local/sbin/ops-ac-video-aufbewahrung --dry-run
+```
+
+Erst im später autorisierten Controllerlauf installieren:
+
+```sh
+install -m 755 deploy/ac-video-aufbewahrung.py /usr/local/sbin/ops-ac-video-aufbewahrung
+install -m 644 deploy/ac-video-aufbewahrung.service deploy/ac-video-aufbewahrung.timer deploy/ac-video-aufbewahrung-alarm.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now ac-video-aufbewahrung.timer
+```
+
+Der Timer läuft täglich 03:40 UTC (`Persistent=true`), höchstens `--limit` (Standard 500) Videos je Lauf, älteste zuerst. Jeder Lauf schreibt eine JSON-Zeile (`zeit`, `cutoff`, `geprueft`, `abgelaufen`, `mux_geloescht`, `mux_404`, `gif_geloescht`, `fehler`) nach stdout. Mux-Status außer 204/404 lassen die DB-Zeile unverändert und liefern am Ende Exit ungleich 0; dann meldet `ac-video-aufbewahrung-alarm.service` per `OnFailure` über `ops-alert --handlung`.
+
+Rückweg: Timer stoppen (`systemctl disable --now ac-video-aufbewahrung.timer`). Bereits gelöschte Mux-Assets sind endgültig weg; betroffene DB-Zeilen bleiben `expired` mit ihren Events.

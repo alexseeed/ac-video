@@ -75,7 +75,9 @@ Optional: `GEMINI_MODEL` (Standard `gemini-3.8-flash`),
 `CRM_ANWALTSFALL_NOTIZ` (`1` = ANWALTSFALL-Notiz je Lead, sonst keine —
 Feld `cf_legal_block_*` ist maßgeblich),
 `STATE_DIR` (Standard `/var/lib/abmahner-waechter`), `OPS_ALERT_BIN`,
-`TOTMANN_STUNDEN` (Standard `2.5`). Air-Job: `ABMAHNER_SSH`
+`TOTMANN_STUNDEN` (Standard `2.5`),
+`PARTEIEN_EXPORT_DIR` (optional, ohne Export kein Fehler; live
+`/var/lib/agency-anreicherung/private/abmahner`). Air-Job: `ABMAHNER_SSH`
 (ssh-Basisbefehl bis zum Skript), `ABMAHNER_CDP` (Standard
 `http://127.0.0.1:9222`). Fehlt eine Pflichtvariable: Exit 1 mit Namen,
 nie Werten.
@@ -93,10 +95,18 @@ nie Werten.
 4. Zustand: `STATE_DIR/state.sqlite` (Cursor, `processed_activities`,
    `pitchlane_queue`, `pending_blocks`, `pending_video_search`,
    `unklar_fragen`, `known_parties`, `domain_owner_cache` (7 Tage),
-  `zweitdomain_cache` (7 Tage),
+  `zweitdomain_cache` (7 Tage), `verdacht_geprueft`,
+   `meta.verdacht_offset`,
    Alarme, Stempel), `STATE_DIR/protokoll.csv` (jede
    Löschung, vor dem Löschen geschrieben), Backups unter
-   `<db-ordner>/backups/`.
+   `<db-ordner>/backups/`. Bei gesetztem `PARTEIEN_EXPORT_DIR`:
+   `parteien.json` (`{"stand", "parteien": [{partei, mails, domains,
+   quelle, since}]}`, sortiert, atomar tmp+fsync+replace, 0644, Ordner
+   0755, je `tick` auch bei `run`-Fehler, `--dry-run` schreibt nicht;
+   Fehler → Exit ≠ 0) und `abmahner-verdacht.jsonl` (Feeder hängt
+   `{"zeit", "email", "domain", "regel", "partei", "beleg"}` an; je
+   `tick` höchstens 50 neue Fälle ab Offset, Rotation ab 0, kaputte
+   Zeilen nur im Journal gezählt, nach 3 Netzfehlern `fehler`).
 
 ## Ablauf je Lauf (Echtbetrieb)
 

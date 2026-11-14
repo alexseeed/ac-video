@@ -187,6 +187,7 @@ def open_state(state_dir):
         con.execute("ALTER TABLE domain_owner_cache ADD COLUMN rolle TEXT NOT NULL DEFAULT ''")
     con.execute("CREATE TABLE IF NOT EXISTS known_parties(norm_partei TEXT PRIMARY KEY, mails_json TEXT NOT NULL, domains_json TEXT NOT NULL, quelle TEXT NOT NULL, since TEXT NOT NULL)")
     con.execute("CREATE TABLE IF NOT EXISTS zweitdomain_cache(d TEXT NOT NULL, z TEXT NOT NULL, is_zweit INTEGER NOT NULL, checked_at TEXT NOT NULL, PRIMARY KEY(d,z))")
+    con.execute("CREATE TABLE IF NOT EXISTS verdacht_geprueft(schluessel TEXT PRIMARY KEY, ergebnis TEXT NOT NULL, geprueft_at TEXT NOT NULL)")
     con.commit()
     return con
 
@@ -2563,6 +2564,202 @@ def totmann(cfg, clients):
         con.close()
 
 
+def _parteien_export(cfg, dry_run=False):
+    """Schreibt known_parties atomar nach PARTEIEN_EXPORT_DIR/parteien.json."""
+    if dry_run:
+        return 0
+    export_dir = (cfg.get("PARTEIEN_EXPORT_DIR") or "").strip()
+    if not export_dir:
+        return 0
+    try:
+        con = open_state(cfg["STATE_DIR"])
+        try:
+            rows = con.execute("SELECT norm_partei, mails_json, domains_json, quelle, since"
+                               " FROM known_parties ORDER BY norm_partei").fetchall()
+        finally:
+            con.close()
+        parteien = [{"partei": norm, "mails": json.loads(mails_j),
+                     "domains": json.loads(domains_j), "quelle": quelle, "since": since}
+                    for norm, mails_j, domains_j, quelle, since in rows]
+        payload = {"stand": _iso(_now()), "parteien": parteien}
+        if not os.path.exists(export_dir):
+            os.makedirs(export_dir, mode=0o755)
+            os.chmod(export_dir, 0o755)
+        path = os.path.join(export_dir, "parteien.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=1)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        return 0
+    except Exception as err:
+        print(f"abmahner-waechter: Parteien-Export scheiterte: {err}", file=sys.stderr)
+        try:
+            tmp_path = os.path.join(export_dir, "parteien.json.tmp")
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError as cleanup_err:
+            print(f"abmahner-waechter: Export-Tmp blieb liegen: {cleanup_err}",
+                  file=sys.stderr)
+        return 1
+
+
+VERDACHT_MAX = 50
+VERDACHT_REGELN = frozenset({"person", "firma", "anschrift"})
+
+
+def _verdacht_log_key(norm, email_n, domain_n):
+    digest = hashlib.sha256(email_n.encode()).hexdigest()[:12] if email_n else "-"
+    return f"{norm}|{digest}|{domain_n}"
+
+
+def _verdacht_belegt(cfg, clients, con, norm, bekannte_domains, domain):
+    _, fund = _impressum_seiten_urls(clients, domain)
+    if any(_impressum_match(page, norm, norm) for _, page in fund):
+        return True
+    for d in bekannte_domains or []:
+        d_norm = _norm_domain(d)
+        if not d_norm or d_norm == domain:
+            continue
+        _, d_finale = _zweit_quellseiten(clients, d_norm)
+        if _ist_zweitdomain(cfg, clients, d_norm, domain, norm, norm, d_finale, con):
+            return True
+    return False
+
+
+def _verdacht_pruefen(cfg, clients, con, norm, email_raw, domain_raw, regel, zeit):
+    row = con.execute("SELECT mails_json, domains_json FROM known_parties"
+                      " WHERE norm_partei=?", (norm,)).fetchone()
+    if not row:
+        return "unbekannte_partei", None
+    bekannte_d = json.loads(row[1])
+    d1 = _norm_domain(domain_raw)
+    if d1 in FREEMAIL:
+        d1 = ""
+    d2 = _norm_domain(email_raw)
+    if d2 in FREEMAIL:
+        d2 = ""
+    domain = d1 or d2 or ""
+    if not domain or _is_platform_host(domain) or _domain_verworfen(cfg, clients, domain, con):
+        return "verworfen", None
+    if not _verdacht_belegt(cfg, clients, con, norm, bekannte_d, domain):
+        return "kein_beleg", None
+    mails = []
+    if email_raw:
+        for mail in _clean_mails([email_raw], cfg, clients, con):
+            mail_dom = _norm_domain(mail.rsplit("@", 1)[1])
+            if mail_dom in FREEMAIL:
+                if regel == "person":
+                    mails = [mail]
+            elif mail_dom == domain or mail_dom in bekannte_d:
+                mails = [mail]
+    return "gesperrt", ([*mails], [domain], zeit)
+
+
+def _verdacht_tick(cfg, clients, dry_run=False):
+    if dry_run:
+        return 0
+    export_dir = (cfg.get("PARTEIEN_EXPORT_DIR") or "").strip()
+    if not export_dir:
+        return 0
+    path = os.path.join(export_dir, "abmahner-verdacht.jsonl")
+    if not os.path.exists(path):
+        return 0
+    con = open_state(cfg["STATE_DIR"])
+    try:
+        try:
+            offset = int(_meta_get(con, "verdacht_offset") or 0)
+        except ValueError:
+            offset = 0
+        if os.path.getsize(path) < offset:
+            offset = 0
+        neu, kaputt, geprüft = offset, 0, 0
+        sperre_da = False
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            while geprüft < VERDACHT_MAX:
+                start = fh.tell()
+                raw = fh.readline()
+                if not raw:
+                    neu = start
+                    break
+                end = fh.tell()
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    kaputt += 1
+                    neu = end
+                    continue
+                if not text.strip():
+                    neu = end
+                    continue
+                try:
+                    fall = json.loads(text)
+                except ValueError:
+                    kaputt += 1
+                    neu = end
+                    continue
+                if not isinstance(fall, dict) or fall.get("regel") not in VERDACHT_REGELN:
+                    kaputt += 1
+                    neu = end
+                    continue
+                partei_raw = str(fall.get("partei") or "")
+                email_raw = str(fall.get("email") or "")
+                domain_raw = str(fall.get("domain") or "")
+                norm = _norm_party({"firma": partei_raw})
+                email_n = email_raw.strip().lower()
+                domain_n = _norm_domain(domain_raw)
+                schluessel = f"{norm}|{email_n}|{domain_n}"
+                log_key = _verdacht_log_key(norm, email_n, domain_n)
+                if con.execute("SELECT 1 FROM verdacht_geprueft WHERE schluessel=?",
+                               (schluessel,)).fetchone():
+                    neu = end
+                    continue
+                zeit = str(fall.get("zeit") or _iso(_now()))
+                try:
+                    ergebnis, sperr = _verdacht_pruefen(cfg, clients, con, norm, email_raw,
+                                                       domain_raw, fall["regel"], zeit)
+                except Exception as err:
+                    key = f"verdacht:{schluessel}"
+                    count = _failure_count(con, key) + 1
+                    _failure_bump(con, key, count, _error_step(err))
+                    print(f"abmahner-waechter: Verdacht {log_key} Fehler ({count}): {err}",
+                          file=sys.stderr)
+                    if count >= 3:
+                        con.execute("INSERT INTO verdacht_geprueft(schluessel,ergebnis,geprueft_at)"
+                                    " VALUES(?,?,?)", (schluessel, "fehler", _iso(_now())))
+                        con.commit()
+                        print(f"abmahner-waechter: Verdacht {log_key} fehler", file=sys.stderr)
+                        neu = end
+                        geprüft += 1
+                        continue
+                    neu = start
+                    break
+                con.execute("INSERT INTO verdacht_geprueft(schluessel,ergebnis,geprueft_at)"
+                            " VALUES(?,?,?)", (schluessel, ergebnis, _iso(_now())))
+                con.commit()
+                print(f"abmahner-waechter: Verdacht {log_key} {ergebnis}", file=sys.stderr)
+                if ergebnis == "gesperrt":
+                    mails, domains, beleg = sperr
+                    _pending_put(con, "pending_blocks", norm, mails, domains, beleg,
+                                 f"verdacht:{schluessel}")
+                    sperre_da = True
+                neu = end
+                geprüft += 1
+        _meta_set(con, "verdacht_offset", str(neu))
+        if kaputt:
+            print(f"abmahner-waechter: {kaputt} kaputte Verdachtszeilen übersprungen",
+                  file=sys.stderr)
+        if sperre_da:
+            _drain_pending_blocks(cfg, clients, con)
+            _drain_pending_video(cfg, clients, con, {})
+        return 0
+    finally:
+        con.close()
+
+
 def tick(cfg, clients, dry_run=False, since=None):
     if not dry_run:
         con = open_state(cfg["STATE_DIR"])
@@ -2577,11 +2774,21 @@ def tick(cfg, clients, dry_run=False, since=None):
         print(f"Abmahner-Wächter: run abgebrochen: {err}", file=sys.stderr)
         rc1 = 1
     try:
+        rc_v = _verdacht_tick(cfg, clients, dry_run)
+    except Exception as err:
+        print(f"Abmahner-Wächter: verdacht abgebrochen: {err}", file=sys.stderr)
+        rc_v = 1
+    try:
+        rc_e = _parteien_export(cfg, dry_run)
+    except Exception as err:
+        print(f"Abmahner-Wächter: export abgebrochen: {err}", file=sys.stderr)
+        rc_e = 1
+    try:
         rc2 = verify(cfg, clients)
     except Exception as err:  # traceback nie still: ins Journal, Fehler zählt über rc2
         print(f"Abmahner-Wächter: verify abgebrochen: {err}", file=sys.stderr)
         rc2 = 1
-    return 0 if rc1 == 0 and rc2 == 0 else 1
+    return 0 if rc1 == 0 and rc_v == 0 and rc_e == 0 and rc2 == 0 else 1
 
 
 def _parse_run_flags(argv):

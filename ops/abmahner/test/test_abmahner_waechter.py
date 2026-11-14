@@ -5278,5 +5278,347 @@ class A1uZweitdomains(Base):
         self.assertFalse(any("z-cache.example" in u for u in read))
 
 
+class A1wParteienExport(Base):
+    """A1w.1: Export parteien.json (erst rot)."""
+
+    def _export_dir(self):
+        d = os.path.join(self.tmp.name, "export")
+        self.cfg["PARTEIEN_EXPORT_DIR"] = d
+        return d
+
+    def _seed_known(self):
+        con = w.open_state(self.state_dir)
+        try:
+            w._bekannt_speichern(con, "firma b", [], ["firma-b.example"], "import")
+            w._bekannt_speichern(con, "firma a", ["x@firma-a.example"],
+                                 ["firma-a.example"], "sperre")
+        finally:
+            con.close()
+
+    def test_inhalt_und_format_sortiert_ohne_extras(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed_known()
+        self.assertEqual(w.tick(self.cfg, self.clients), 0)
+        with open(os.path.join(d, "parteien.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.assertIn("stand", data)
+        self.assertIsNotNone(w._parse_time(data["stand"]))
+        self.assertEqual([p["partei"] for p in data["parteien"]], ["firma a", "firma b"])
+        self.assertEqual(data["parteien"][0],
+                         {"partei": "firma a", "mails": ["x@firma-a.example"],
+                          "domains": ["firma-a.example"], "quelle": "sperre",
+                          "since": data["parteien"][0]["since"]})
+        for p in data["parteien"]:
+            self.assertEqual(set(p), {"partei", "mails", "domains", "quelle", "since"})
+        self.assertEqual(set(data), {"stand", "parteien"})
+
+    def test_rechte_datei_0644_ordner_0755(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed_known()
+        self.assertEqual(w.tick(self.cfg, self.clients), 0)
+        self.assertEqual(os.stat(d).st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(os.path.join(d, "parteien.json")).st_mode & 0o777, 0o644)
+
+    def test_atomaritaet_alte_datei_bleibt_bei_schreibfehler(self):
+        import builtins
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        os.makedirs(d, exist_ok=True)
+        alt = {"stand": "2026-01-01T00:00:00+00:00", "parteien": []}
+        with open(os.path.join(d, "parteien.json"), "w", encoding="utf-8") as fh:
+            json.dump(alt, fh)
+        self._seed_known()
+        orig_open = builtins.open
+
+        def fail_open(path, *args, **kwargs):
+            if isinstance(path, str) and path.endswith("parteien.json.tmp"):
+                raise OSError("simulierter Schreibfehler")
+            return orig_open(path, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=fail_open):
+            import io
+            from contextlib import redirect_stderr
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                code = w.tick(self.cfg, self.clients)
+        self.assertNotEqual(code, 0)
+        with open(os.path.join(d, "parteien.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), alt)
+        self.assertFalse(os.path.exists(os.path.join(d, "parteien.json.tmp")))
+
+    def test_export_auch_wenn_run_scheitert(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed_known()
+
+        def boom(skip, limit=100, since=None):
+            raise RuntimeError("CRM down")
+
+        self.clients.crm_activities = boom
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = w.tick(self.cfg, self.clients)
+        self.assertNotEqual(code, 0)
+        with open(os.path.join(d, "parteien.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.assertEqual(len(data["parteien"]), 2)
+
+    def test_kein_export_ohne_env_kein_fehler(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.assertNotIn("PARTEIEN_EXPORT_DIR", self.cfg)
+        self.assertEqual(w.tick(self.cfg, self.clients), 0)
+
+    def test_dry_run_schreibt_nicht(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed_known()
+        self.assertEqual(w.tick(self.cfg, self.clients, dry_run=True), 0)
+        self.assertFalse(os.path.exists(os.path.join(d, "parteien.json")))
+
+
+class A1wVerdacht(Base):
+    """A1w.2: Verdachtsfälle abmahner-verdacht.jsonl (erst rot)."""
+
+    def _export_dir(self):
+        d = os.path.join(self.tmp.name, "export")
+        self.cfg["PARTEIEN_EXPORT_DIR"] = d
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _seed(self, norm="firma beleg", mails=(), domains=("bekannt-beleg.example",)):
+        con = w.open_state(self.state_dir)
+        try:
+            w._bekannt_speichern(con, norm, list(mails), list(domains), "sperre")
+        finally:
+            con.close()
+
+    def _schreib(self, d, zeilen):
+        path = os.path.join(d, "abmahner-verdacht.jsonl")
+        with open(path, "a", encoding="utf-8") as fh:
+            for z in zeilen:
+                fh.write(z + "\n" if isinstance(z, str) else json.dumps(z, ensure_ascii=False) + "\n")
+        return path
+
+    def _fall(self, partei="firma beleg", email="info@verdacht-beleg.example",
+              domain="verdacht-beleg.example", regel="firma"):
+        return {"zeit": "2026-11-14T10:00:00+00:00", "email": email, "domain": domain,
+                "regel": regel, "partei": partei, "beleg": "Anschrift passt"}
+
+    def _beleg_seiten(self, domain="verdacht-beleg.example",
+                      satz="Firma Beleg GmbH, Berlin"):
+        return {f"https://{domain}": "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+                f"https://{domain}/impressum": f"<html><body><h1>Impressum</h1><p>{satz}</p></body></html>"}
+
+    def _stderr_tick(self):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = w.tick(self.cfg, self.clients)
+        return code, buf.getvalue()
+
+    def _geprueft(self):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT schluessel, ergebnis FROM verdacht_geprueft").fetchall()
+        finally:
+            con.close()
+
+    def _bekannt(self, norm):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT mails_json, domains_json FROM known_parties"
+                               " WHERE norm_partei=?", (norm,)).fetchone()
+        finally:
+            con.close()
+
+    def test_belegter_fall_wird_gesperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed()
+        self._schreib(d, [self._fall()])
+        self.clients.pages = dict(self._beleg_seiten())
+        code, err = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(set(self.clients.blocked),
+                         {"verdacht-beleg.example", "info@verdacht-beleg.example"})
+        mails, domains = self._bekannt("firma beleg")
+        self.assertIn("verdacht-beleg.example", json.loads(domains))
+        self.assertIn("info@verdacht-beleg.example", json.loads(mails))
+        rows = self._geprueft()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][1], "gesperrt")
+        self.assertIn("gesperrt", err)
+        self.assertNotIn("info@verdacht-beleg.example", err)
+
+    def test_unbekannte_partei_keine_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._schreib(d, [self._fall(partei="unbekannte firma",
+                                     domain="unbekannt-firma.example",
+                                     email="")])
+        self.clients.pages = dict(self._beleg_seiten("unbekannt-firma.example",
+                                                      "Unbekannte Firma GmbH, Berlin"))
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual([r[1] for r in self._geprueft()], ["unbekannte_partei"])
+
+    def test_eigene_domain_verworfen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.cfg["OWN_DOMAINS"] = "eigene-firma.example"
+        d = self._export_dir()
+        self._seed("firma eigen", (), ("bekannt-eigen.example",))
+        self._schreib(d, [self._fall(partei="firma eigen", email="",
+                                     domain="eigene-firma.example")])
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual([r[1] for r in self._geprueft()], ["verworfen"])
+
+    def test_kein_beleg_keine_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed()
+        self._schreib(d, [self._fall(domain="kein-beleg.example",
+                                     email="info@kein-beleg.example")])
+        self.clients.pages = dict(self._beleg_seiten("kein-beleg.example",
+                                                      "Anderer Name, Berlin"))
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual([r[1] for r in self._geprueft()], ["kein_beleg"])
+
+    def test_freemail_mit_firma_keine_mail_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed()
+        self._schreib(d, [self._fall(email="a1w-freemail-firma@gmail.com",
+                                     domain="verdacht-beleg.example",
+                                     regel="firma")])
+        self.clients.pages = dict(self._beleg_seiten())
+        code, err = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertIn("verdacht-beleg.example", self.clients.blocked)
+        self.assertNotIn("a1w-freemail-firma@gmail.com", self.clients.blocked)
+        self.assertNotIn("a1w-freemail-firma@gmail.com", err)
+        mails, _ = self._bekannt("firma beleg")
+        self.assertNotIn("a1w-freemail-firma@gmail.com", json.loads(mails))
+
+    def test_rotation_liest_ab_null(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        path = self._schreib(d, [self._fall(partei="unbekannt eins", email="",
+                                            domain="unbekannt-eins.example"),
+                                  self._fall(partei="unbekannt zwei", email="",
+                                            domain="unbekannt-zwei.example")])
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self._geprueft()), 2)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(self._fall(partei="unbekannt drei", email="",
+                                           domain="u3.example")) + "\n")
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self._geprueft()), 3)
+
+    def test_kaputte_zeile_wird_gezaehlt_und_uebersprungen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._schreib(d, ["{kaputt", self._fall(partei="unbekannt kaputt", email="",
+                                                domain="unbekannt-kaputt.example")])
+        code, err = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertIn("kaputt", err.lower())
+        self.assertEqual([r[1] for r in self._geprueft()], ["unbekannte_partei"])
+
+    def test_dopplung_nur_einmal(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed()
+        fall = self._fall()
+        self._schreib(d, [fall, fall])
+        self.clients.pages = dict(self._beleg_seiten())
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self._geprueft()), 1)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["info@verdacht-beleg.example", "verdacht-beleg.example"])
+
+    def test_fehler_dann_erneuter_versuch(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        path = self._schreib(d, [self._fall()])
+        self._seed()
+        orig = self.clients.http_get
+
+        def boom(url):
+            raise RuntimeError("Netz down")
+
+        self.clients.http_get = boom
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(self._geprueft(), [])
+        self.assertEqual(self.meta("verdacht_offset"), "0")
+        self.clients.http_get = orig
+        self.clients.pages = dict(self._beleg_seiten())
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._geprueft()], ["gesperrt"])
+        self.assertEqual(int(self.meta("verdacht_offset")), os.path.getsize(path))
+
+    def test_drei_fehler_dann_fehler_und_skip(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed()
+        self._schreib(d, [self._fall()])
+
+        def boom(url):
+            raise RuntimeError("Netz down")
+
+        self.clients.http_get = boom
+        for _ in range(2):
+            code, _ = self._stderr_tick()
+            self.assertEqual(code, 0)
+            self.assertEqual(self._geprueft(), [])
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._geprueft()], ["fehler"])
+
+    def test_hoechstens_50_je_tick(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        faelle = [self._fall(partei=f"unbekannt fall {i}", email="",
+                             domain=f"unbekannt-{i}.example") for i in range(60)]
+        self._schreib(d, faelle)
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self._geprueft()), 50)
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self._geprueft()), 60)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -787,9 +787,8 @@ def _firma_kern_trifft(firma, text_words, core=None):
             neighbours.add(text_words[i + 1])
         if neighbours & erlaubt:
             return True
-        if (ek_folge or rueckfall) and (text_words[i + 1:i + 3] == ["e", "k"]
-                                        or (i >= 2 and text_words[i - 2:i] == ["e", "k"])):
-            return True  # „e“/„k“ zählen nur als Folge „e k“
+        if (ek_folge or rueckfall) and text_words[i + 1:i + 3] == ["e", "k"]:
+            return True  # „e“/„k“ zählen nur als Folge „e k“ nach dem Kernwort
     return False
 
 
@@ -810,6 +809,43 @@ def _impressum_match(page_text, name, firma):
     if _firma_kern_trifft(firma, text_words):
         return True
     wordset = set(text_words)
+    name_tokens = [t for t in _words(name) if t not in TITLE_TOKENS and len(t) > 1]
+    if len(name_tokens) >= 2 and name_tokens[0] in wordset and name_tokens[-1] in wordset:
+        return True
+    return False
+
+
+def _impressum_match_alt(page_text, name, firma):
+    """Impressum-Beleg des alten Wegs: Stand b9ec1fa, eingefroren (A1bb).
+
+    Nur für Parteien ohne belegte Domain. Hier nichts „verbessern“;
+    jede Abweichung bricht die b9ec1fa-Parität des alten Wegs.
+    """
+    text_words = _words(_strip_tags(page_text))
+    if not text_words:
+        return False
+    wordset = set(text_words)
+    core = _firma_core(firma)
+    core_words = core.split()
+    if core_words:
+        if len(core_words) >= 2:
+            if _contains_sequence(text_words, core_words):
+                return True
+        else:
+            firma_words = _words(firma)
+            legal_here = {w for w in firma_words if w in LEGAL_TOKENS}
+            erlaubt = legal_here or LEGAL_TOKENS  # Einwortkern: Rechtsform muss danebenstehen
+            sole = core_words[0]
+            for i, word in enumerate(text_words):
+                if word != sole:
+                    continue
+                neighbours = set()
+                if i > 0:
+                    neighbours.add(text_words[i - 1])
+                if i + 1 < len(text_words):
+                    neighbours.add(text_words[i + 1])
+                if neighbours & erlaubt:
+                    return True
     name_tokens = [t for t in _words(name) if t not in TITLE_TOKENS and len(t) > 1]
     if len(name_tokens) >= 2 and name_tokens[0] in wordset and name_tokens[-1] in wordset:
         return True
@@ -1123,24 +1159,129 @@ def _feeder_adressen(cfg, domains):
     return adressen
 
 
-def _personen(text, vor, nach):
-    """GF/RV-Feld in Personen teilen; „Nach, Vor“ (je 1–2 Wörter) bleibt eine."""
-    gruppen = re.split(r"(?i)\s*(?:[;/&+\n\r]+|(?<![a-zäöüß])und(?![a-zäöüß]))\s*",
-                       text or "")
-    personen = []
-    for gruppe in gruppen:
-        teile = [t.strip() for t in gruppe.split(",") if t.strip()]
-        if len(teile) == 2:
-            links, rechts = _words(teile[0]), _words(teile[1])
-            if (links and rechts and len(links) + len(rechts) <= 3
-                    and links[-1] == nach and rechts[0] == vor):
-                personen.append(gruppe)  # „Nachname, Vorname“: eine Person
-                continue
-        personen.extend(teile)
-    return personen
+_PERSON_TRENNER = re.compile(
+    r"(?i)\s*(?:[;/&+|·\n\r]+|(?<![a-zäöüß])und(?![a-zäöüß])|(?<=\s)[–-](?=\s))\s*")
+
+
+def _person_worte(text):
+    """Wörter für den Personenabgleich: klein, Bindestrich bleibt im Wort."""
+    worte = []
+    for stueck in re.split(r"[^a-zäöüß0-9–-]+", (text or "").lower()):
+        wort = stueck.replace("–", "-").strip("-")
+        if wort:
+            worte.append(wort)
+    return worte
+
+
+def _name_worte(name):
+    """Namenswörter der Partei ohne Titel; „Nach, Vor“ wird zu „Vor Nach“."""
+    text = name or ""
+    if text.count(",") == 1:
+        links, _, rechts = text.partition(",")
+        if links.strip() and rechts.strip():
+            text = rechts + " " + links
+    return [w for w in _person_worte(text) if w not in TITLE_TOKENS]
+
+
+def _person_trifft(feld, name):
+    """Strenger Personenabgleich der Zusatzsuche: Namensfolge lückenlos in einer Person.
+
+    Titel fallen weg, Bindestrich-Namen bleiben ein Wort. Der Name steht
+    lückenlos in derselben Reihenfolge oder als „Nachname, Vorname …“
+    (genau dieser Name). Im Zweifel kein Treffer.
+    """
+    n = _name_worte(name)
+    if len(n) < 2:
+        return False
+    nach, vor = n[-1], n[:-1]
+    for gruppe in _PERSON_TRENNER.split(feld or ""):
+        if "," in gruppe:
+            teile = gruppe.split(",")
+            if (len(teile) == 2
+                    and [w for w in _person_worte(teile[0]) if w not in TITLE_TOKENS] == [nach]
+                    and [w for w in _person_worte(teile[1]) if w not in TITLE_TOKENS] == vor):
+                return True  # „Nachname, Vorname …“: genau dieser Name
+            segmente = teile
+        else:
+            segmente = (gruppe,)
+        for segment in segmente:
+            worte = [w for w in _person_worte(segment) if w not in TITLE_TOKENS]
+            if _contains_sequence(worte, n):
+                return True
+    return False
+
+
+def _impressum_match_zusatz(page_text, name, firma):
+    """Impressum-Beleg der Zusatzsuche: Firmenkern oder strenger Personenname je Zeile."""
+    if _firma_kern_trifft(firma, _words(_strip_tags(page_text))):
+        return True
+    roh = re.sub(r"(?is)<(script|style).*?</\1>", " ", page_text or "")
+    return any(_person_trifft(_strip_tags(zeile), name)
+               for zeile in re.split(r"<[^>]*>|\n", roh))
+
+
+def _feeder_candidates_alt(cfg, name, firma):
+    """Feeder-Kandidaten des alten Wegs: Stand b9ec1fa, eingefroren (A1bb).
+
+    Nur für Parteien ohne belegte Domain. Hier nichts „verbessern“;
+    jede Abweichung bricht die b9ec1fa-Parität des alten Wegs.
+    """
+    dbs = cfg.get("FEEDER_STATE_DBS") or []
+    if not dbs:
+        return []
+    nadeln = []
+    for kandidat in [(name or "").strip().lower(), _firma_core(firma)]:
+        if kandidat and kandidat not in nadeln:
+            nadeln.append(kandidat)
+    for wort in _words(f"{name} {_firma_core(firma)}"):
+        if len(wort) >= 2 and wort not in nadeln:
+            nadeln.append(wort)
+    if not nadeln:
+        return []
+    found, gesehen = [], set()
+    for path in dbs:
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        except sqlite3.Error as err:
+            raise RuntimeError(f"Feeder-DB {path} nicht lesbar: {err}")
+        try:
+            for nadel in nadeln:
+                muster = "%" + nadel.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+                try:
+                    rows = con.execute("SELECT domain, company_json, lead_json FROM candidates"
+                                       " WHERE company_json LIKE ? ESCAPE '\\' OR lead_json LIKE ? ESCAPE '\\'"
+                                       " LIMIT 200", (muster, muster)).fetchall()
+                except sqlite3.Error as err:
+                    raise RuntimeError(f"Feeder-DB {path}: {err}")
+                for domain, company_json, lead_json in rows:
+                    blobs = f"{company_json or ''}\n{lead_json or ''}".lower()
+                    if not _nadel_trifft(nadel, blobs):
+                        continue
+                    fields = ""
+                    for blob in (company_json, lead_json):
+                        try:
+                            data = json.loads(blob or "{}")
+                        except ValueError:
+                            continue  # kaputte Feeder-Zeile: nur diese Kandidatenprüfung entfällt
+                        if isinstance(data, dict):
+                            fields += " ".join(str(data.get(k) or "") for k in
+                                               ("imprint_geschaeftsfuehrer", "company_name", "email_final")).lower() + " "
+                    if fields.strip() and not _nadel_trifft(nadel, fields):
+                        continue
+                    norm = _norm_domain(domain or "")
+                    if _domain_usable(norm, cfg) and norm not in gesehen:
+                        gesehen.add(norm)
+                        found.append((norm, "Feeder-DB"))
+                        if len(found) >= 10:
+                            return found
+        finally:
+            con.close()
+    return found
 
 
 def _feeder_candidates(cfg, name, firma, domains=None):
+    if not domains:
+        return _feeder_candidates_alt(cfg, name, firma)  # alter Weg: Stand b9ec1fa
     dbs = cfg.get("FEEDER_STATE_DBS") or []
     if not dbs:
         return []
@@ -1155,7 +1296,6 @@ def _feeder_candidates(cfg, name, firma, domains=None):
     if not nadeln:
         return []
     name_tokens = [t for t in _words(name) if t not in TITLE_TOKENS and len(t) > 1]
-    vor = name_tokens[0] if len(name_tokens) >= 2 else None
     nach = name_tokens[-1] if name_tokens else None
     kernworte = {w for w in fkern.split() if len(w) > 1 and w not in LEGAL_TOKENS}
     belegt_adressen = _feeder_adressen(cfg, domains) if domains else set()
@@ -1197,20 +1337,13 @@ def _feeder_candidates(cfg, name, firma, domains=None):
                     firma_c = str(company.get("company_name") or "")
                     firma_l = str(lead.get("company_name") or "")
                     treffer = False
-                    if vor and nach and not treffer:
-                        lead_worte = set(_words(f"{vorname} {nachname}"))
-                        if vor in lead_worte and nach in lead_worte:
-                            treffer = True  # a) Lead: Vor- und Nachname in beiden Feldern
-                        else:
-                            for text in (gf, rv):
-                                for person in _personen(text, vor, nach):
-                                    worte = _words(person)
-                                    if _contains_sequence(worte, [vor, nach]) or \
-                                            _contains_sequence(worte, [nach, vor]):
-                                        treffer = True  # a) Folge in einer Person
-                                        break
-                                if treffer:
-                                    break
+                    if _person_trifft(f"{vorname} {nachname}", name):
+                        treffer = True  # a) Lead-Name
+                    if not treffer:
+                        for text in (gf, rv):
+                            if _person_trifft(text, name):
+                                treffer = True  # a) Geschäftsführer/Verantwortlicher
+                                break
                     if not treffer and fkern:
                         for text in (firma_c, firma_l, rv):
                             if _firma_kern_trifft(firma, _words(text), fkern):
@@ -1400,6 +1533,7 @@ def prove_person(cfg, clients, person, con=None):
                         paare.append((norm, "Websuche"))
                 nimm(paare)
         candidates += gesammelt
+        alt_weg, zusatz_domains = True, set()
     else:
         gesehen_cap = {d for d, _ in candidates} | set(domains)
         extra = []
@@ -1414,6 +1548,7 @@ def prove_person(cfg, clients, person, con=None):
             gesehen_cap.add(dom)
             extra.append((dom, src))  # A1x: nur Feeder, kein CRM/Instantly/Web
         candidates += extra
+        alt_weg, zusatz_domains = False, {d for d, _ in extra}
     seen, checked = set(), []
     for domain, quelle in candidates:
         if domain in seen or domain in domains or _is_platform_host(domain):
@@ -1422,7 +1557,12 @@ def prove_person(cfg, clients, person, con=None):
         if _domain_verworfen(cfg, clients, domain, con):
             continue  # eigene oder Rechtsberufs-Domain: nie Beleg, nie Frage
         _, seiten = _impressum_seiten(clients, domain)
-        ok = any(_impressum_match(page, name, firma) for page in seiten)
+        if alt_weg:
+            ok = any(_impressum_match_alt(page, name, firma) for page in seiten)
+        elif domain in zusatz_domains:
+            ok = any(_impressum_match_zusatz(page, name, firma) for page in seiten)
+        else:
+            ok = any(_impressum_match(page, name, firma) for page in seiten)
         sinnvoll = ok or any(_impressum_sinnvoll(page, name, firma) for page in seiten)
         checked.append({"domain": domain, "quelle": quelle, "belegt": ok, "sinnvoll": sinnvoll})
         if ok:

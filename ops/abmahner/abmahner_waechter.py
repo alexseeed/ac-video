@@ -1175,7 +1175,10 @@ def _person_worte(text):
     return worte
 
 
-_STRICT_TITEL = {t for t in TITLE_TOKENS if len(t) > 1}
+_STRICT_TITEL = {t for t in TITLE_TOKENS if len(t) > 1} | {"herrn"}
+_TITEL_PUNKT = re.compile(r"(?i)(?<![a-zäöüß0-9])("
+                          + "|".join(sorted(_STRICT_TITEL, key=len, reverse=True))
+                          + r")\.")
 
 
 def _ohne_titel(worte):
@@ -1194,14 +1197,28 @@ def _ohne_titel(worte):
 
 
 _ROLLEN = {"geschäftsführer", "geschäftsführerin", "geschäftsführung",
+           "geschäftsführend", "geschäftsführende", "geschäftsführender",
+           "gesellschafter", "gesellschafterin", "vorständin", "inh",
            "inhaber", "inhaberin", "vertreten", "durch", "verantwortlich",
            "verantwortliche", "verantwortlicher", "gf", "ceo", "gründer",
            "gründerin", "vorstand", "visdp", "isdp"}
 
 
+_GENDER_SEP = re.compile(r"(?i)\b("
+                           + "|".join(sorted(_ROLLEN, key=len, reverse=True))
+                           + r")([:/])(?=in\b)")
+
+
+def _ohne_gender_sep(text):
+    """Gender-: oder / nach Rollenwort wird Leerzeichen, damit kein Split trennt."""
+    return _GENDER_SEP.sub(r"\1 ", text or "")
+
+
 def _ohne_rollen(worte):
     """Strenger Weg: Rollenwörter fallen weg, „V.i.S.d.P.“ als Buchstabenfolge auch."""
-    gefiltert = [wort for wort in worte if wort not in _ROLLEN]
+    gefiltert = [wort for i, wort in enumerate(worte)
+                 if wort not in _ROLLEN
+                 and not (wort == "in" and i > 0 and worte[i - 1] in _ROLLEN)]
     out, i = [], 0
     while i < len(gefiltert):
         rest = gefiltert[i:i + 5]
@@ -1239,13 +1256,14 @@ def _name_bereit(name):
 
 def _gruppe_trifft(gruppe, n):
     """Eine Personengruppe trifft nur bei genauer Übereinstimmung (Kommaform zählt)."""
-    nach, vor = n[-1], n[:-1]
     if "," in gruppe:
         teile = gruppe.split(",")
-        if (len(teile) == 2
-                and _ohne_titel_rollen(_person_worte(teile[0])) == [nach]
-                and _ohne_titel_rollen(_person_worte(teile[1])) == vor):
-            return True  # „Nachname, Vorname …“: genau dieser Name
+        if len(teile) == 2:
+            links = _ohne_titel_rollen(_person_worte(teile[0]))
+            rechts = _ohne_titel_rollen(_person_worte(teile[1]))
+            if len(links) == 1:
+                return rechts + links == n  # Kommaform ist eine Person
+            return links == n or rechts == n
         return any(_ohne_titel_rollen(_person_worte(teil)) == n for teil in teile)
     return _ohne_titel_rollen(_person_worte(gruppe)) == n
 
@@ -1259,7 +1277,8 @@ def _person_trifft(feld, name):
     n = _name_bereit(name)
     if n is None:
         return False
-    return any(_gruppe_trifft(gruppe, n) for gruppe in _PERSON_TRENNER.split(feld or ""))
+    return any(_gruppe_trifft(gruppe, n)
+               for gruppe in _PERSON_TRENNER.split(_ohne_gender_sep(feld)))
 
 
 def _impressum_match_zusatz(page_text, name, firma):
@@ -1272,7 +1291,9 @@ def _impressum_match_zusatz(page_text, name, firma):
     roh = re.sub(r"(?is)<(script|style).*?</\1>", " ", page_text or "")
     for zeile in re.split(r"<[^>]*>|\n", roh):
         satz = re.sub(r"(?<!\w)([A-Za-zÄÖÜäöüß])\.", r"\1", _strip_tags(zeile))
-        if any(_gruppe_trifft(stueck, n) for stueck in re.split(r"[.:;]", satz)):
+        satz = _TITEL_PUNKT.sub(r"\1", _ohne_gender_sep(satz))
+        if any(_gruppe_trifft(g, n) for stueck in re.split(r"[.:;]", satz)
+               for g in _PERSON_TRENNER.split(stueck)):
             return True
     return False
 

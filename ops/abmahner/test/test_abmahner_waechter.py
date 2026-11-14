@@ -3762,9 +3762,9 @@ class A1mEigeneDomains(Base):
         self.make_ac_db([])
         self.clients.activities = [
             act("e2", "2026-11-02T10:00:00+01:00",
-                "Abmahnung: Chrometrix", "Chrometrix GmbH mahnt ab.")]
+                "Abmahnung: Mustertrix", "Mustertrix GmbH mahnt ab.")]
         self.clients.gemini = {"e2": gemini_fall(
-            "abmahnung", person("abmahner", firma="Chrometrix GmbH",
+            "abmahnung", person("abmahner", firma="Mustertrix GmbH",
                                 domains=["kunden-auf-knopfdruck.de"]))}
         self.clients.pages = {
             "https://kunden-auf-knopfdruck.de/impressum": self.KAK_IMPRESSUM,
@@ -4810,8 +4810,8 @@ class A1qPersonenNachname(Base):
             self.assertEqual(w.known_import(self.cfg, path), 0)
 
     def test_firmen_schlusswort_fragt_trotz_heeg_consulting_im_betreff(self):
-        self._import([{"partei": "Chrometrix Consulting GmbH", "mails": ["info@chrometrix.example"],
-                        "domains": ["chrometrix.example"], "beleg": "Akt C"}])
+        self._import([{"partei": "Mustertrix Consulting GmbH", "mails": ["info@mustertrix.example"],
+                        "domains": ["mustertrix.example"], "beleg": "Akt C"}])
         self.set_cursor()
         self.make_ac_db([])
         self.clients.activities = [

@@ -926,11 +926,11 @@ class A1bImpressum(Base):
         self.set_cursor()
         self.make_ac_db([])
         self.clients.activities = [act("p3", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
-        self.clients.gemini = {"p3": gemini_fall("abmahnung", person("abmahner", firma="Futurisma UG"))}
-        self.clients.grounding = {"Futurisma": ["kandidat-a1b.example"]}
+        self.clients.gemini = {"p3": gemini_fall("abmahnung", person("abmahner", firma="Platzwortaa UG"))}
+        self.clients.grounding = {"Platzwortaa": ["kandidat-a1b.example"]}
         self.clients.pages = {
             "https://kandidat-a1b.example": "<html><body>Start</body></html>",
-            "https://kandidat-a1b.example/impressum": "<html><body><p>Futurisma UG (haftungsbeschränkt) Maximilian Gräf</p></body></html>",
+            "https://kandidat-a1b.example/impressum": "<html><body><p>Platzwortaa UG (haftungsbeschränkt) Platzwortcc Platzwortee</p></body></html>",
         }
         code = w.run(self.cfg, self.clients, dry_run=True)
         self.assertEqual(code, 0)
@@ -4434,8 +4434,8 @@ def a1o_bekannte():
         {"partei": "Milan Horvat",
          "mails": ["milan@horvat-beispiel.example"],
          "domains": ["horvat-beispiel.example"], "beleg": "Akt O5"},
-        {"partei": "Robert Halden (halden group)",
-         "mails": ["robert@halden-group.example"],
+        {"partei": "Platzwortdd Halden (halden group)",
+         "mails": ["platzwortdd@halden-group.example"],
          "domains": ["halden-group.example"], "beleg": "Akt O6"},
         {"partei": "Anna Berger (berger media)",
          "mails": ["anna@berger-media.example"],
@@ -4467,7 +4467,7 @@ class A1oBekanntePartei(Base):
             ("Timo Kruger", "krueger-beispiel.example"),
             ("Felix Brandt", "brandtec-beispiel.example"),
             ("Horvat", "horvat-beispiel.example"),
-            ("Dr. Robert Halden", "halden-group.example"),
+            ("Dr. Platzwortdd Halden", "halden-group.example"),
             ("J. Reber", "nordlicht-studio.example"),
             ("Berger", None),
             ("Peter Berger", None),
@@ -4492,7 +4492,7 @@ class A1oBekanntePartei(Base):
         self.make_ac_db([])
         betreffe = ["Jonas Reber", "Lindqvist", "Krüger, Timo",
                     "Name Zedent: Felix Brandt", "Horvat",
-                    "Dr. Robert Halden", "Berger", "Unbekannter Zedent Xyz"]
+                    "Dr. Platzwortdd Halden", "Berger", "Unbekannter Zedent Xyz"]
         self.clients.activities = [
             act(f"o5-{i}", f"2026-11-02T{10 + i}:00:00+01:00",
                 betreff, "Anbei die Abmahnung zur Prüfung.")
@@ -4600,7 +4600,7 @@ def a1p_bekannte():
         eintrag("N. Fischer", "fischer-beispiel"),
         eintrag("N. Wagner", "wagner-beispiel"),
         eintrag("N. Becker", "becker-beispiel"),
-        eintrag("Kay M. Hoffmann", "hoffmann-beispiel"),
+        eintrag("Kay M. Platzwortbb", "platzwortbb-beispiel"),
         eintrag("Anna Weber", "weber-a-beispiel"),
         eintrag("Tom Weber", "weber-b-beispiel"),
     ]
@@ -4629,7 +4629,7 @@ class A1pBekannterNachname(Base):
                     + [self.TEMPLATE.format("Neu", 20009),
                        self.TEMPLATE.format("Weber", 20010),
                        "XY-07174, Heeg Consulting GmbH ./. Schulz, Noah Unterlassung u.a.",
-                       "Unser Zeichen: XY-20012 | Name Zedent: Dr. Kay Hoffmann | Frist 20.11.2026"])
+                       "Unser Zeichen: XY-20012 | Name Zedent: Dr. Kay Platzwortbb | Frist 20.11.2026"])
         self.clients.activities = [
             act(f"p1-{i}", f"2026-11-02T{10 + i}:00:00+01:00", betreff,
                 "Anbei die Abmahnung zur Prüfung.")
@@ -4644,7 +4644,7 @@ class A1pBekannterNachname(Base):
         self.assertIn("Neu", text)
         self.assertIn("Weber", text)
         for name in ("Muster", "Schulz", "Meier", "Schmidt", "Schneider", "Fischer",
-                     "Wagner", "Becker", "Hoffmann"):
+                     "Wagner", "Becker", "Platzwortbb"):
             self.assertNotIn(name, text)
 
     def test_unklar_schweigt_fuer_bekannten_nachnamen_im_betreff(self):

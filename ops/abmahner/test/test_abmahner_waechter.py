@@ -6613,5 +6613,22 @@ class A1bbFuzzImpressum(Base):
         self.assertLess(dauer, 60, f"Fuzz dauerte {dauer:.1f}s")
 
 
+class A1ccEinzelbuchstaben(Base):
+    """A1cc: Einzelbuchstaben im strengen Weg nie Titel (erst rot)."""
+
+    def test_initial_trifft_nicht(self):
+        self.assertFalse(w._person_trifft("Max M. Muster", "Max Muster"))
+        self.assertFalse(w._person_trifft("Max Muster", "Max M. Muster"))
+        self.assertFalse(w._impressum_match_zusatz(
+            "<html><body><p>Max M. Muster, Berlin</p></body></html>",
+            "Max Muster", ""))
+
+    def test_titel_treffen_weiter(self):
+        self.assertTrue(w._person_trifft("Dr. Max Muster", "Max Muster"))
+        self.assertTrue(w._person_trifft("Max Muster", "Dr. Max Muster"))
+        self.assertTrue(w._person_trifft("Max Muster, LL.M.", "Max Muster"))
+        self.assertTrue(w._person_trifft("Max Muster", "Max Muster, LL.M."))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1173,6 +1173,24 @@ def _person_worte(text):
     return worte
 
 
+_STRICT_TITEL = {t for t in TITLE_TOKENS if len(t) > 1}
+
+
+def _ohne_titel(worte):
+    """Strenger Weg: nur mehrbuchstabige Titel fallen weg; „LL.M.“ bleibt Titel."""
+    out, i = [], 0
+    while i < len(worte):
+        if worte[i] == "ll" and worte[i + 1:i + 2] == ["m"]:
+            i += 2
+            continue
+        if len(worte[i]) > 1 and worte[i] in _STRICT_TITEL:
+            i += 1
+            continue
+        out.append(worte[i])
+        i += 1
+    return out
+
+
 def _name_worte(name):
     """Namenswörter der Partei ohne Titel; „Nach, Vor“ wird zu „Vor Nach“."""
     text = name or ""
@@ -1180,13 +1198,13 @@ def _name_worte(name):
         links, _, rechts = text.partition(",")
         if links.strip() and rechts.strip():
             text = rechts + " " + links
-    return [w for w in _person_worte(text) if w not in TITLE_TOKENS]
+    return _ohne_titel(_person_worte(text))
 
 
 def _person_trifft(feld, name):
     """Strenger Personenabgleich der Zusatzsuche: Namensfolge lückenlos in einer Person.
 
-    Titel fallen weg, Bindestrich-Namen bleiben ein Wort. Der Name steht
+    Mehrbuchstabige Titel fallen weg, Bindestrich-Namen bleiben ein Wort. Der Name steht
     lückenlos in derselben Reihenfolge oder als „Nachname, Vorname …“
     (genau dieser Name). Im Zweifel kein Treffer.
     """
@@ -1198,14 +1216,14 @@ def _person_trifft(feld, name):
         if "," in gruppe:
             teile = gruppe.split(",")
             if (len(teile) == 2
-                    and [w for w in _person_worte(teile[0]) if w not in TITLE_TOKENS] == [nach]
-                    and [w for w in _person_worte(teile[1]) if w not in TITLE_TOKENS] == vor):
+                    and _ohne_titel(_person_worte(teile[0])) == [nach]
+                    and _ohne_titel(_person_worte(teile[1])) == vor):
                 return True  # „Nachname, Vorname …“: genau dieser Name
             segmente = teile
         else:
             segmente = (gruppe,)
         for segment in segmente:
-            worte = [w for w in _person_worte(segment) if w not in TITLE_TOKENS]
+            worte = _ohne_titel(_person_worte(segment))
             if _contains_sequence(worte, n):
                 return True
     return False

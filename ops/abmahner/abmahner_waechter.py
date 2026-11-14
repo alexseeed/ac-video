@@ -772,9 +772,11 @@ def _firma_kern_trifft(firma, text_words, core=None):
         return False  # Einzelbuchstaben sind nie Kernwörter
     firma_words = _words(firma)
     erlaubt = {w for w in firma_words if w in LEGAL_TOKENS and len(w) > 1}
-    if not erlaubt:
-        erlaubt = {w for w in LEGAL_TOKENS if len(w) > 1}
     ek_folge = _contains_sequence(firma_words, ["e", "k"])
+    rueckfall = False
+    if not erlaubt and not ek_folge:
+        erlaubt = {w for w in LEGAL_TOKENS if len(w) > 1}
+        rueckfall = True  # Firma ohne Rechtsform: alle Formen, dazu „e k“ im Text
     for i, word in enumerate(text_words):
         if word != sole:
             continue
@@ -785,8 +787,8 @@ def _firma_kern_trifft(firma, text_words, core=None):
             neighbours.add(text_words[i + 1])
         if neighbours & erlaubt:
             return True
-        if ek_folge and (text_words[i + 1:i + 3] == ["e", "k"]
-                         or (i >= 2 and text_words[i - 2:i] == ["e", "k"])):
+        if (ek_folge or rueckfall) and (text_words[i + 1:i + 3] == ["e", "k"]
+                                        or (i >= 2 and text_words[i - 2:i] == ["e", "k"])):
             return True  # „e“/„k“ zählen nur als Folge „e k“
     return False
 
@@ -1121,6 +1123,23 @@ def _feeder_adressen(cfg, domains):
     return adressen
 
 
+def _personen(text, vor, nach):
+    """GF/RV-Feld in Personen teilen; „Nach, Vor“ (je 1–2 Wörter) bleibt eine."""
+    gruppen = re.split(r"(?i)\s*(?:[;/&+\n\r]+|(?<![a-zäöüß])und(?![a-zäöüß]))\s*",
+                       text or "")
+    personen = []
+    for gruppe in gruppen:
+        teile = [t.strip() for t in gruppe.split(",") if t.strip()]
+        if len(teile) == 2:
+            links, rechts = _words(teile[0]), _words(teile[1])
+            if (links and rechts and len(links) + len(rechts) <= 3
+                    and links[-1] == nach and rechts[0] == vor):
+                personen.append(gruppe)  # „Nachname, Vorname“: eine Person
+                continue
+        personen.extend(teile)
+    return personen
+
+
 def _feeder_candidates(cfg, name, firma, domains=None):
     dbs = cfg.get("FEEDER_STATE_DBS") or []
     if not dbs:
@@ -1184,10 +1203,13 @@ def _feeder_candidates(cfg, name, firma, domains=None):
                             treffer = True  # a) Lead: Vor- und Nachname in beiden Feldern
                         else:
                             for text in (gf, rv):
-                                worte = _words(text)
-                                if _contains_sequence(worte, [vor, nach]) or \
-                                        _contains_sequence(worte, [nach, vor]):
-                                    treffer = True  # a) Vor- und Nachname als Wortfolge
+                                for person in _personen(text, vor, nach):
+                                    worte = _words(person)
+                                    if _contains_sequence(worte, [vor, nach]) or \
+                                            _contains_sequence(worte, [nach, vor]):
+                                        treffer = True  # a) Folge in einer Person
+                                        break
+                                if treffer:
                                     break
                     if not treffer and fkern:
                         for text in (firma_c, firma_l, rv):

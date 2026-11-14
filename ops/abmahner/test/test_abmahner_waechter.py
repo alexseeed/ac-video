@@ -6110,5 +6110,83 @@ class A1zReviewBefunde(Base):
         self.assertLessEqual(len(aufrufe), 50)
 
 
+class A1aaReviewBefunde(Base):
+    """A1aa: Review-Befunde zu A1z (erst rot)."""
+
+    def _feeder(self, zeilen):
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for domain, company, lead in zeilen:
+            con.execute("INSERT INTO candidates VALUES(?,?,?)",
+                        (domain, json.dumps(company), json.dumps(lead)))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+        return feeder
+
+    def test_regel_a_trennt_personen_kein_treffer(self):
+        neutral_l = {"first_name": "Erika", "last_name": "Beispiel"}
+        self._feeder([
+            ("komma-vertauscht.example",
+             {"company_name": "Beispiel GmbH",
+              "imprint_geschaeftsfuehrer": "Erika Muster, Max Beispiel"}, dict(neutral_l)),
+            ("doppelt-nach-vor.example",
+             {"company_name": "Beispiel GmbH",
+              "imprint_geschaeftsfuehrer": "Beispiel, Max; Muster, Erika"}, dict(neutral_l)),
+            ("und-getrennt.example",
+             {"company_name": "Beispiel GmbH",
+              "imprint_geschaeftsfuehrer": "Max Beispiel und Erika Muster"}, dict(neutral_l)),
+        ])
+        treffer = dict(w._feeder_candidates(self.cfg, "Max Muster", ""))
+        self.assertNotIn("komma-vertauscht.example", treffer)
+        self.assertNotIn("doppelt-nach-vor.example", treffer)
+        self.assertNotIn("und-getrennt.example", treffer)
+
+    def test_regel_a_trifft_innerhalb_person(self):
+        neutral_l = {"first_name": "Erika", "last_name": "Beispiel"}
+        self._feeder([
+            ("vor-nach-aa.example",
+             {"company_name": "Beispiel GmbH",
+              "imprint_geschaeftsfuehrer": "Max Muster"}, dict(neutral_l)),
+            ("nach-komma-vor-aa.example",
+             {"company_name": "Beispiel GmbH",
+              "imprint_geschaeftsfuehrer": "Muster, Max"}, dict(neutral_l)),
+            ("zwei-personen-aa.example",
+             {"company_name": "Beispiel GmbH",
+              "imprint_geschaeftsfuehrer": "Max Muster; Erika Beispiel"}, dict(neutral_l)),
+            ("titel-aa.example",
+             {"company_name": "Beispiel GmbH",
+              "imprint_geschaeftsfuehrer": "Dr. Max Muster"}, dict(neutral_l)),
+        ])
+        treffer = dict(w._feeder_candidates(self.cfg, "Max Muster", ""))
+        self.assertIn("vor-nach-aa.example", treffer)
+        self.assertIn("nach-komma-vor-aa.example", treffer)
+        self.assertIn("zwei-personen-aa.example", treffer)
+        self.assertIn("titel-aa.example", treffer)
+
+    def test_feeder_ek_trifft_nur_ek(self):
+        self._feeder([
+            ("muster-gmbh.example", {"company_name": "Muster GmbH"}, {}),
+            ("muster-ag.example", {"company_name": "Muster AG"}, {}),
+            ("muster-ug.example", {"company_name": "Muster UG"}, {}),
+            ("muster-ek-aa.example", {"company_name": "Muster e. K."}, {}),
+        ])
+        treffer = dict(w._feeder_candidates(self.cfg, "", "Muster e.K."))
+        self.assertNotIn("muster-gmbh.example", treffer)
+        self.assertNotIn("muster-ag.example", treffer)
+        self.assertNotIn("muster-ug.example", treffer)
+        self.assertIn("muster-ek-aa.example", treffer)
+
+    def test_impressum_ek_folge_zaehlt_im_rueckfall(self):
+        page = "<html><body><p>Muster e.K., Inhaber: Klaus Beispiel</p></body></html>"
+        self.assertTrue(w._impressum_match(page, "", "Muster"))
+        self.assertTrue(w._impressum_match(page, "muster", "muster"))
+
+    def test_impressum_einzelbuchstabe_bleibt_ohne_beleg(self):
+        self.assertFalse(w._impressum_match("<p>Muster E-Mail-Service, Berlin</p>", "", "Muster"))
+        self.assertFalse(w._impressum_match("<p>K. Muster, Berlin</p>", "", "Muster"))
+
+
 if __name__ == "__main__":
     unittest.main()

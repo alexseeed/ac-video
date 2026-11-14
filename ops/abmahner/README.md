@@ -106,7 +106,11 @@ nie Werten.
    Fehler → Exit ≠ 0) und `abmahner-verdacht.jsonl` (Feeder hängt
    `{"zeit", "email", "domain", "regel", "partei", "beleg"}` an; je
    `tick` höchstens 50 neue Fälle ab Offset, Rotation ab 0, kaputte
-   Zeilen nur im Journal gezählt, nach 3 Netzfehlern `fehler`).
+   Zeilen nur im Journal gezählt, nach 3 Netzfehlern `fehler`;
+   danach fällige Altfälle erneut (`kein_beleg`/`unbekannte_partei`:
+   ab 7 Tagen oder Partei inzwischen bekannt/neue Domains,
+   höchstens eine Wiedervorlage je Tag und Fall, höchstens 50
+   Fälle je `tick` zusammen, Altzeilen ohne Rohdaten übersprungen).
 
 ## Ablauf je Lauf (Echtbetrieb)
 

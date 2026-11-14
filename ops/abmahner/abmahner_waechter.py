@@ -187,7 +187,9 @@ def open_state(state_dir):
         con.execute("ALTER TABLE domain_owner_cache ADD COLUMN rolle TEXT NOT NULL DEFAULT ''")
     con.execute("CREATE TABLE IF NOT EXISTS known_parties(norm_partei TEXT PRIMARY KEY, mails_json TEXT NOT NULL, domains_json TEXT NOT NULL, quelle TEXT NOT NULL, since TEXT NOT NULL)")
     con.execute("CREATE TABLE IF NOT EXISTS zweitdomain_cache(d TEXT NOT NULL, z TEXT NOT NULL, is_zweit INTEGER NOT NULL, checked_at TEXT NOT NULL, PRIMARY KEY(d,z))")
-    con.execute("CREATE TABLE IF NOT EXISTS verdacht_geprueft(schluessel TEXT PRIMARY KEY, ergebnis TEXT NOT NULL, geprueft_at TEXT NOT NULL)")
+    con.execute("CREATE TABLE IF NOT EXISTS verdacht_geprueft(schluessel TEXT PRIMARY KEY, ergebnis TEXT NOT NULL, geprueft_at TEXT NOT NULL, fall_json TEXT)")
+    if "fall_json" not in {row[1] for row in con.execute("PRAGMA table_info(verdacht_geprueft)").fetchall()}:
+        con.execute("ALTER TABLE verdacht_geprueft ADD COLUMN fall_json TEXT")
     con.commit()
     return con
 
@@ -2697,11 +2699,54 @@ def _parteien_export(cfg, dry_run=False):
 
 VERDACHT_MAX = 50
 VERDACHT_REGELN = frozenset({"person", "firma", "anschrift"})
+VERDACHT_WIEDER_TAGE = 7
 
 
 def _verdacht_log_key(norm, email_n, domain_n):
     digest = hashlib.sha256(email_n.encode()).hexdigest()[:12] if email_n else "-"
     return f"{norm}|{digest}|{domain_n}"
+
+
+def _verdacht_snapshot(con, norm):
+    row = con.execute("SELECT domains_json FROM known_parties WHERE norm_partei=?", (norm,)).fetchone()
+    return json.loads(row[0]) if row else []
+
+
+def _verdacht_fall_json(partei, email, domain, regel, zeit, domains, wieder=None):
+    """Rohdaten plus Prüfsignale (domains: bekannte Domains beim Check für b, wieder: letzte Wiedervorlage)."""
+    return json.dumps({"partei": partei, "email": email, "domain": domain, "regel": regel,
+                       "zeit": zeit, "domains": list(domains or []), "wieder": wieder},
+                      ensure_ascii=False)
+
+
+def _verdacht_faellig(con, ergebnis, geprueft_at, fall):
+    """Wiedervorlage: nur kein_beleg/unbekannte_partei mit Rohdaten, höchstens eine je Tag;
+    fällig bei Alter ab 7 Tagen (a) oder bekannter Partei/neuen Domains (b)."""
+    if ergebnis not in ("kein_beleg", "unbekannte_partei") or not isinstance(fall, dict):
+        return False
+    wieder = _parse_time(fall.get("wieder"))
+    if wieder is not None and wieder.date() == _now().date():
+        return False
+    stamp = _parse_time(geprueft_at)
+    if stamp is None or _now() - stamp >= timedelta(days=VERDACHT_WIEDER_TAGE):
+        return True
+    norm = _norm_party({"firma": fall.get("partei") or ""})
+    row = con.execute("SELECT domains_json FROM known_parties WHERE norm_partei=?", (norm,)).fetchone()
+    if ergebnis == "unbekannte_partei":
+        return row is not None
+    if row is None:
+        return False
+    alt = set(fall.get("domains") or [])
+    return any(d not in alt for d in json.loads(row[0]))
+
+
+def _verdacht_fehler(con, schluessel, log_key, err):
+    """Zählt einen Verdachts-Fehlversuch; True, sobald er als `fehler` gilt (3. Versuch)."""
+    key = f"verdacht:{schluessel}"
+    count = _failure_count(con, key) + 1
+    _failure_bump(con, key, count, _error_step(err))
+    print(f"abmahner-waechter: Verdacht {log_key} Fehler ({count}): {err}", file=sys.stderr)
+    return count >= 3
 
 
 def _verdacht_belegt(cfg, clients, con, norm, bekannte_domains, domain):
@@ -2766,6 +2811,7 @@ def _verdacht_tick(cfg, clients, dry_run=False):
             offset = 0
         neu, kaputt, geprüft = offset, 0, 0
         sperre_da = False
+        fehler_stop = False
         with open(path, "rb") as fh:
             fh.seek(offset)
             while geprüft < VERDACHT_MAX:
@@ -2807,27 +2853,25 @@ def _verdacht_tick(cfg, clients, dry_run=False):
                     neu = end
                     continue
                 zeit = str(fall.get("zeit") or _iso(_now()))
+                roh = _verdacht_fall_json(partei_raw, email_raw, domain_raw, fall["regel"],
+                                          zeit, _verdacht_snapshot(con, norm))
                 try:
                     ergebnis, sperr = _verdacht_pruefen(cfg, clients, con, norm, email_raw,
                                                        domain_raw, fall["regel"], zeit)
                 except Exception as err:
-                    key = f"verdacht:{schluessel}"
-                    count = _failure_count(con, key) + 1
-                    _failure_bump(con, key, count, _error_step(err))
-                    print(f"abmahner-waechter: Verdacht {log_key} Fehler ({count}): {err}",
-                          file=sys.stderr)
-                    if count >= 3:
-                        con.execute("INSERT INTO verdacht_geprueft(schluessel,ergebnis,geprueft_at)"
-                                    " VALUES(?,?,?)", (schluessel, "fehler", _iso(_now())))
+                    if _verdacht_fehler(con, schluessel, log_key, err):
+                        con.execute("INSERT INTO verdacht_geprueft(schluessel,ergebnis,geprueft_at,fall_json)"
+                                    " VALUES(?,?,?,?)", (schluessel, "fehler", _iso(_now()), roh))
                         con.commit()
                         print(f"abmahner-waechter: Verdacht {log_key} fehler", file=sys.stderr)
                         neu = end
                         geprüft += 1
                         continue
                     neu = start
+                    fehler_stop = True
                     break
-                con.execute("INSERT INTO verdacht_geprueft(schluessel,ergebnis,geprueft_at)"
-                            " VALUES(?,?,?)", (schluessel, ergebnis, _iso(_now())))
+                con.execute("INSERT INTO verdacht_geprueft(schluessel,ergebnis,geprueft_at,fall_json)"
+                            " VALUES(?,?,?,?)", (schluessel, ergebnis, _iso(_now()), roh))
                 con.commit()
                 print(f"abmahner-waechter: Verdacht {log_key} {ergebnis}", file=sys.stderr)
                 if ergebnis == "gesperrt":
@@ -2838,6 +2882,48 @@ def _verdacht_tick(cfg, clients, dry_run=False):
                 neu = end
                 geprüft += 1
         _meta_set(con, "verdacht_offset", str(neu))
+        if not fehler_stop:
+            alte = con.execute("SELECT schluessel, ergebnis, geprueft_at, fall_json FROM verdacht_geprueft"
+                               " WHERE ergebnis IN ('kein_beleg','unbekannte_partei')"
+                               " ORDER BY geprueft_at, schluessel").fetchall()
+            for schluessel, alt_ergebnis, geprueft_at, fall_json in alte:
+                if geprüft >= VERDACHT_MAX:
+                    break
+                try:
+                    fall = json.loads(fall_json) if fall_json else None
+                except ValueError:
+                    fall = None  # kaputte Rohdaten: wie Altzeilen ohne Rohdaten überspringen
+                if not _verdacht_faellig(con, alt_ergebnis, geprueft_at, fall):
+                    continue
+                norm = _norm_party({"firma": fall.get("partei") or ""})
+                email_raw = str(fall.get("email") or "")
+                domain_raw = str(fall.get("domain") or "")
+                log_key = _verdacht_log_key(norm, email_raw.strip().lower(), _norm_domain(domain_raw))
+                zeit = str(fall.get("zeit") or _iso(_now()))
+                try:
+                    ergebnis, sperr = _verdacht_pruefen(cfg, clients, con, norm, email_raw,
+                                                       domain_raw, fall.get("regel"), zeit)
+                except Exception as err:
+                    if _verdacht_fehler(con, schluessel, log_key, err):
+                        con.execute("UPDATE verdacht_geprueft SET ergebnis='fehler', geprueft_at=?"
+                                    " WHERE schluessel=?", (_iso(_now()), schluessel))
+                        con.commit()
+                        print(f"abmahner-waechter: Verdacht {log_key} fehler", file=sys.stderr)
+                        geprüft += 1
+                    continue
+                roh = _verdacht_fall_json(str(fall.get("partei") or ""), email_raw, domain_raw,
+                                          fall.get("regel"), zeit, _verdacht_snapshot(con, norm),
+                                          _iso(_now()))
+                con.execute("UPDATE verdacht_geprueft SET ergebnis=?, geprueft_at=?, fall_json=?"
+                            " WHERE schluessel=?", (ergebnis, _iso(_now()), roh, schluessel))
+                con.commit()
+                print(f"abmahner-waechter: Verdacht {log_key} {ergebnis}", file=sys.stderr)
+                if ergebnis == "gesperrt":
+                    mails, domains, beleg = sperr
+                    _pending_put(con, "pending_blocks", norm, mails, domains, beleg,
+                                 f"verdacht:{schluessel}")
+                    sperre_da = True
+                geprüft += 1
         if kaputt:
             print(f"abmahner-waechter: {kaputt} kaputte Verdachtszeilen übersprungen",
                   file=sys.stderr)

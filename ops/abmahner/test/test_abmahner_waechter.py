@@ -5739,5 +5739,235 @@ class A1xWeitereDomains(Base):
         self.assertIn("anschrift-wort.example", treffer)
 
 
+class A1yVerdachtWiedervorlage(Base):
+    """A1y: Verdachtsfälle ohne Beleg erneut prüfen (erst rot)."""
+
+    def _export_dir(self):
+        d = os.path.join(self.tmp.name, "export")
+        self.cfg["PARTEIEN_EXPORT_DIR"] = d
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _seed(self, norm="firma beleg", mails=(), domains=("bekannt-beleg.example",)):
+        con = w.open_state(self.state_dir)
+        try:
+            w._bekannt_speichern(con, norm, list(mails), list(domains), "sperre")
+        finally:
+            con.close()
+
+    def _schreib(self, d, zeilen):
+        path = os.path.join(d, "abmahner-verdacht.jsonl")
+        with open(path, "a", encoding="utf-8") as fh:
+            for z in zeilen:
+                fh.write(z + "\n" if isinstance(z, str) else json.dumps(z, ensure_ascii=False) + "\n")
+        return path
+
+    def _fall(self, partei="firma beleg", email="info@verdacht-beleg.example",
+              domain="verdacht-beleg.example", regel="firma"):
+        return {"zeit": "2026-11-14T10:00:00+00:00", "email": email, "domain": domain,
+                "regel": regel, "partei": partei, "beleg": "Anschrift passt"}
+
+    def _beleg_seiten(self, domain="verdacht-beleg.example",
+                      satz="Firma Beleg GmbH, Berlin"):
+        return {f"https://{domain}": "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+                f"https://{domain}/impressum": f"<html><body><h1>Impressum</h1><p>{satz}</p></body></html>"}
+
+    def _stderr_tick(self):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = w.tick(self.cfg, self.clients)
+        return code, buf.getvalue()
+
+    def _zeilen(self):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT schluessel, ergebnis, geprueft_at FROM verdacht_geprueft").fetchall()
+        finally:
+            con.close()
+
+    def _stempel_setzen(self, schluessel, iso):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            con.execute("UPDATE verdacht_geprueft SET geprueft_at=? WHERE schluessel=?", (iso, schluessel))
+            con.commit()
+        finally:
+            con.close()
+
+    def test_unbekannte_partei_wird_nach_eintrag_gesperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._schreib(d, [self._fall(partei="firma spaet", email="info@spaet-beleg.example",
+                                     domain="spaet-beleg.example")])
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["unbekannte_partei"])
+        self.assertEqual(self.clients.blocked, [])
+        self._seed("firma spaet", (), ("bekannt-spaet.example",))
+        self.clients.pages = dict(self._beleg_seiten("spaet-beleg.example", "Firma Spaet GmbH, Berlin"))
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        rows = self._zeilen()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][1], "gesperrt")
+        self.assertEqual(set(self.clients.blocked),
+                         {"spaet-beleg.example", "info@spaet-beleg.example"})
+
+    def test_kein_beleg_erst_ab_sieben_tagen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed()
+        self._schreib(d, [self._fall(domain="kein7.example", email="info@kein7.example")])
+        self.clients.pages = dict(self._beleg_seiten("kein7.example", "Anderer Name, Berlin"))
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["kein_beleg"])
+        schluessel = self._zeilen()[0][0]
+        self.clients.pages = dict(self._beleg_seiten("kein7.example", "Firma Beleg GmbH, Berlin"))
+        frisch = (datetime.now(timezone.utc) - timedelta(days=6, hours=23)).isoformat()
+        self._stempel_setzen(schluessel, frisch)
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["kein_beleg"])
+        self.assertEqual(self._zeilen()[0][2], frisch)
+        self.assertEqual(self.clients.blocked, [])
+        alt = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        self._stempel_setzen(schluessel, alt)
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["gesperrt"])
+        self.assertEqual(set(self.clients.blocked), {"kein7.example", "info@kein7.example"})
+
+    def test_neue_domain_loest_genau_eine_wiedervorlage_je_tag_aus(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed()
+        self._schreib(d, [self._fall(domain="wiedervorlage.example",
+                                     email="info@wiedervorlage.example")])
+        self.clients.pages = dict(self._beleg_seiten("wiedervorlage.example", "Anderer Name, Berlin"))
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(self._zeilen()[0][1], "kein_beleg")
+        vor = self._zeilen()[0][2]
+        self._seed("firma beleg", (), ("bekannt-beleg.example", "neu-wiedervorlage.example"))
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        rows = self._zeilen()
+        self.assertEqual(rows[0][1], "kein_beleg")
+        self.assertNotEqual(rows[0][2], vor)
+        frisch = rows[0][2]
+        self._seed("firma beleg", (), ("bekannt-beleg.example", "neu-wiedervorlage.example",
+                                       "neu2-wiedervorlage.example"))
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(self._zeilen()[0][1], "kein_beleg")
+        self.assertEqual(self._zeilen()[0][2], frisch)
+
+    def test_gesperrt_wird_nie_erneut_geprueft(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed()
+        self._schreib(d, [self._fall()])
+        self.clients.pages = dict(self._beleg_seiten())
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["gesperrt"])
+        schluessel = self._zeilen()[0][0]
+        alt = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+        self._stempel_setzen(schluessel, alt)
+        self.clients.pages = {}
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        rows = self._zeilen()
+        self.assertEqual([r[1] for r in rows], ["gesperrt"])
+        self.assertEqual(rows[0][2], alt)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["info@verdacht-beleg.example", "verdacht-beleg.example"])
+
+    def test_grenze_50_gilt_fuer_neue_und_alte_zusammen_neue_zuerst(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        alt_faelle = [self._fall(partei=f"alt fall {i}", email="", domain=f"alt-{i}.example")
+                      for i in range(10)]
+        path = self._schreib(d, alt_faelle)
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self._zeilen()), 10)
+        alt = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            con.execute("UPDATE verdacht_geprueft SET geprueft_at=?", (alt,))
+            con.commit()
+        finally:
+            con.close()
+        neu_faelle = [self._fall(partei=f"neu fall {i}", email="", domain=f"neu-{i}.example")
+                      for i in range(45)]
+        self._schreib(d, neu_faelle)
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        rows = self._zeilen()
+        self.assertEqual(len(rows), 55)
+        self.assertEqual(int(self.meta("verdacht_offset")), os.path.getsize(path))
+        self.assertEqual(len([r for r in rows if r[2] != alt]), 50)
+
+    def test_altzeilen_ohne_rohdaten_werden_uebersprungen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        open(os.path.join(d, "abmahner-verdacht.jsonl"), "w").close()
+        alt = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("INSERT INTO verdacht_geprueft(schluessel,ergebnis,geprueft_at) VALUES(?,?,?)",
+                        ("alt ohne roh|info@alt-ohne-roh.example|alt-ohne-roh.example",
+                         "kein_beleg", alt))
+            con.execute("INSERT INTO verdacht_geprueft(schluessel,ergebnis,geprueft_at) VALUES(?,?,?)",
+                        ("alt unbekannt||alt-unbekannt.example", "unbekannte_partei", alt))
+            con.commit()
+        finally:
+            con.close()
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        stand = {r[0]: (r[1], r[2]) for r in self._zeilen()}
+        self.assertEqual(stand, {"alt ohne roh|info@alt-ohne-roh.example|alt-ohne-roh.example":
+                                 ("kein_beleg", alt),
+                                 "alt unbekannt||alt-unbekannt.example":
+                                 ("unbekannte_partei", alt)})
+
+    def test_fehler_bei_wiedervorlage_zaehlen_bis_fehler(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed()
+        self._schreib(d, [self._fall(domain="fehler-wieder.example",
+                                     email="info@fehler-wieder.example")])
+        self.clients.pages = dict(self._beleg_seiten("fehler-wieder.example", "Anderer Name, Berlin"))
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        schluessel = self._zeilen()[0][0]
+        self.assertEqual(self._zeilen()[0][1], "kein_beleg")
+        alt = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+        self._stempel_setzen(schluessel, alt)
+
+        def boom(url):
+            raise RuntimeError("Netz down")
+
+        self.clients.http_get = boom
+        for _ in range(2):
+            code, _ = self._stderr_tick()
+            self.assertEqual(code, 0)
+            self.assertEqual(self._zeilen()[0][1], "kein_beleg")
+            self.assertEqual(self._zeilen()[0][2], alt)
+        code, _ = self._stderr_tick()
+        self.assertEqual(code, 0)
+        self.assertEqual(self._zeilen()[0][1], "fehler")
+
+
 if __name__ == "__main__":
     unittest.main()

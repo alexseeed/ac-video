@@ -5709,7 +5709,7 @@ class A1xWeitereDomains(Base):
         self.assertIn("muster-e.example", treffer)
 
     def test_firma_kern_ohne_rechtsform(self):
-        self.assertEqual(w._firma_core("Muster Werbemittel e. K."), "muster werbemittel")
+        self.assertEqual(w._firma_core_feeder("Muster Werbemittel e. K."), "muster werbemittel")
         self._feeder([
             ("werbemittel-a.example", {"company_name": "muster werbemittel"}, {}),
             ("solo-ohne.example", {"company_name": "Muster"}, {}),
@@ -5967,6 +5967,147 @@ class A1yVerdachtWiedervorlage(Base):
         code, _ = self._stderr_tick()
         self.assertEqual(code, 0)
         self.assertEqual(self._zeilen()[0][1], "fehler")
+
+
+class A1zReviewBefunde(Base):
+    """A1z: Review-Befunde zu A1x/A1y (erst rot)."""
+
+    def _feeder(self, zeilen):
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for domain, company, lead in zeilen:
+            con.execute("INSERT INTO candidates VALUES(?,?,?)",
+                        (domain, json.dumps(company), json.dumps(lead)))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+        return feeder
+
+    def test_impressum_einzelbuchstabe_kein_beleg(self):
+        page = "<p>Inhaber: Peter Schulz</p><p>E-Mail: x@example.org</p>"
+        self.assertFalse(w._impressum_match(page, "", "Schulz e.K."))
+
+    def test_impressum_ecommerce_kein_beleg(self):
+        page = "<html><body><p>Schulz E-Commerce GmbH, Berlin</p></body></html>"
+        self.assertFalse(w._impressum_match(page, "", "Schulz e.K."))
+
+    def test_feeder_firma_ohne_rechtsform_trifft_weiterhin(self):
+        self._feeder([
+            ("werbemittel-a.example", {"company_name": "muster werbemittel"}, {}),
+        ])
+        treffer = dict(w._feeder_candidates(self.cfg, "", "Muster Werbemittel e. K."))
+        self.assertIn("werbemittel-a.example", treffer)
+
+    def test_komplettlauf_baeckerei_sperrt_nur_abmahner(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self._feeder([
+            ("muster-ek.example",
+             {"company_name": "Muster e.K.", "imprint_adresse": "Musterweg 1, 12345 Berlin"}, {}),
+            ("baeckerei-k.example",
+             {"company_name": "Bäckerei K. Muster", "imprint_adresse": "Backweg 9, 67890 Hamburg"}, {}),
+        ])
+        self.clients.activities = [
+            act("z1", "2026-11-02T10:00:00+01:00", "Abmahnung: Muster", "Muster mahnt ab"),
+        ]
+        self.clients.gemini = {"z1": gemini_fall(
+            "abmahnung", person("abmahner", firma="Muster e.K.", mails=["x@muster-ek.example"]))}
+        self.clients.pages = {
+            "https://baeckerei-k.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                "<p>Bäckerei K. Muster, Inhaber: Klaus Muster</p></body></html>",
+        }
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["muster-ek.example", "x@muster-ek.example"])
+
+    def test_feeder_fehler_sperrt_belegte_werte_trotzdem(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.cfg["FEEDER_STATE_DBS"] = [os.path.join(self.tmp.name, "fehlt.sqlite")]
+        self.clients.activities = [
+            act("z2", "2026-11-02T10:00:00+01:00", "Abmahnung: Max Muster", "Max Muster mahnt ab"),
+        ]
+        self.clients.gemini = {"z2": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster", mails=["x@muster-a.example"]))}
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.clients.blocked), ["muster-a.example", "x@muster-a.example"])
+        self.assertIn("Feeder-Zusatzsuche", buf.getvalue())
+
+    def test_regel_a_verlangt_wortfolge(self):
+        neutral_l = {"first_name": "Erika", "last_name": "Beispiel"}
+        self._feeder([
+            ("zwei-gf.example",
+             {"company_name": "Beispiel GmbH",
+              "imprint_geschaeftsfuehrer": "Max Beispiel, Erika Muster"}, dict(neutral_l)),
+            ("vor-nach.example",
+             {"company_name": "Beispiel GmbH",
+              "imprint_geschaeftsfuehrer": "Max Muster"}, dict(neutral_l)),
+            ("nach-vor.example",
+             {"company_name": "Beispiel GmbH",
+              "imprint_geschaeftsfuehrer": "Muster, Max"}, dict(neutral_l)),
+        ])
+        treffer = dict(w._feeder_candidates(self.cfg, "Max Muster", ""))
+        self.assertIn("vor-nach.example", treffer)
+        self.assertIn("nach-vor.example", treffer)
+        self.assertNotIn("zwei-gf.example", treffer)
+
+    def test_regel_c_braucht_plz(self):
+        self._feeder([
+            ("muster-a.example", {"imprint_adresse": "Hauptstraße 1"}, {}),
+            ("muster-b.example", {"imprint_adresse": "Berlin"}, {}),
+            ("andere-stadt.example", {"imprint_adresse": "Hauptstraße 1"},
+             {"first_name": "Erika", "last_name": "Muster"}),
+            ("nur-ort.example", {"imprint_adresse": "Berlin"},
+             {"first_name": "Erika", "last_name": "Muster"}),
+        ])
+        treffer = dict(w._feeder_candidates(
+            self.cfg, "Max Muster", "", {"muster-a.example", "muster-b.example"}))
+        self.assertNotIn("andere-stadt.example", treffer)
+        self.assertNotIn("nur-ort.example", treffer)
+
+    def test_wiedervorlage_deckel_zaehlt_fehlversuche(self):
+        import io
+        from contextlib import redirect_stderr
+        d = os.path.join(self.tmp.name, "export")
+        self.cfg["PARTEIEN_EXPORT_DIR"] = d
+        os.makedirs(d, exist_ok=True)
+        open(os.path.join(d, "abmahner-verdacht.jsonl"), "w").close()
+        con = w.open_state(self.state_dir)
+        try:
+            w._bekannt_speichern(con, "firma beleg", [], ["bekannt-beleg.example"], "sperre")
+            alt = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+            for i in range(60):
+                email = f"info-{i}@wiedervorlage-{i}.example"
+                domain = f"wiedervorlage-{i}.example"
+                fall = {"partei": "Firma Beleg", "email": email, "domain": domain,
+                        "regel": "firma", "zeit": "2026-11-06T10:00:00+00:00",
+                        "domains": ["bekannt-beleg.example"], "wieder": None}
+                con.execute("INSERT INTO verdacht_geprueft(schluessel,ergebnis,geprueft_at,fall_json)"
+                            " VALUES(?,?,?,?)",
+                            (f"firma beleg|{email}|{domain}", "kein_beleg", alt, json.dumps(fall)))
+            con.commit()
+        finally:
+            con.close()
+        aufrufe = []
+
+        def boom(url):
+            aufrufe.append(url)
+            raise RuntimeError("Netz down")
+
+        self.clients.http_get = boom
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = w._verdacht_tick(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertLessEqual(len(aufrufe), 50)
 
 
 if __name__ == "__main__":

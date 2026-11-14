@@ -79,6 +79,7 @@ FIRMENWORTE = frozenset({"consulting", "marketing", "media", "digital", "agentur
 LEGAL_FORMS = re.compile(r"\b(gmbh|ug|e\.k\.|ek|haftungsbeschr.nkt|gbr|ohg|kg|ag|gmbh\s*&\s*co\.?\s*kg)\b", re.I)
 RELEVANT_ARTEN = {"abmahnung", "unterlassung_werbung", "schadensersatz_spam"}
 MAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+PLZ_RE = re.compile(r"(?<![0-9])[0-9]{5}(?![0-9])")
 CLAIM_TIMEOUT = timedelta(hours=2)
 PITCHLANE_STALE_AFTER = timedelta(hours=6)
 ALERT_THROTTLE = timedelta(hours=1)
@@ -738,8 +739,12 @@ def _strip_tags(html_text):
 
 def _firma_core(firma):
     core = LEGAL_FORMS.sub(" ", firma or "").lower()
-    sauber = re.sub(r"\s+", " ", re.sub(r"[^a-zäöüß0-9 ]", " ", core)).strip()
-    tokens = sauber.split()
+    return re.sub(r"\s+", " ", re.sub(r"[^a-zäöüß0-9 ]", " ", core)).strip()
+
+
+def _firma_core_feeder(firma):
+    """Feeder-Kern: _firma_core ohne Rest-Rechtsform am Ende (nur Kandidatenabgleich)."""
+    tokens = _firma_core(firma).split()
     while tokens and tokens[-1] in LEGAL_TOKENS:
         tokens.pop()  # Rest-Rechtsform (z.B. „e. K.“ → „e k“) hängt am Ende
     return " ".join(tokens)
@@ -755,16 +760,21 @@ def _contains_sequence(haystack, needle):
     return any(haystack[i:i + len(needle)] == needle for i in range(len(haystack) - len(needle) + 1))
 
 
-def _firma_kern_trifft(firma, text_words):
+def _firma_kern_trifft(firma, text_words, core=None):
     """Firmenkern in Wortliste: Folge ab 2 Wörtern, Einwortkern nur mit Rechtsform daneben."""
-    core_words = _firma_core(firma).split()
+    core_words = (core if core is not None else _firma_core(firma)).split()
     if not core_words:
         return False
     if len(core_words) >= 2:
         return _contains_sequence(text_words, core_words)
-    firma_words = _words(firma)
-    erlaubt = {w for w in firma_words if w in LEGAL_TOKENS} or LEGAL_TOKENS
     sole = core_words[0]
+    if len(sole) <= 1:
+        return False  # Einzelbuchstaben sind nie Kernwörter
+    firma_words = _words(firma)
+    erlaubt = {w for w in firma_words if w in LEGAL_TOKENS and len(w) > 1}
+    if not erlaubt:
+        erlaubt = {w for w in LEGAL_TOKENS if len(w) > 1}
+    ek_folge = _contains_sequence(firma_words, ["e", "k"])
     for i, word in enumerate(text_words):
         if word != sole:
             continue
@@ -775,6 +785,9 @@ def _firma_kern_trifft(firma, text_words):
             neighbours.add(text_words[i + 1])
         if neighbours & erlaubt:
             return True
+        if ek_folge and (text_words[i + 1:i + 3] == ["e", "k"]
+                         or (i >= 2 and text_words[i - 2:i] == ["e", "k"])):
+            return True  # „e“/„k“ zählen nur als Folge „e k“
     return False
 
 
@@ -1074,7 +1087,7 @@ def _nadel_trifft(nadel, text):
 
 
 def _feeder_adressen(cfg, domains):
-    """Normalisierte Anschriften belegter Domains aus deren Feeder-Zeilen."""
+    """Normalisierte Anschriften mit PLZ belegter Domains aus deren Feeder-Zeilen."""
     dbs = cfg.get("FEEDER_STATE_DBS") or []
     if not dbs or not domains:
         return set()
@@ -1101,7 +1114,7 @@ def _feeder_adressen(cfg, domains):
                         continue
                     for key in ("imprint_adresse", "address"):
                         norm = _anschrift_norm(data.get(key))
-                        if norm:
+                        if norm and PLZ_RE.search(norm):
                             adressen.add(norm)
         finally:
             con.close()
@@ -1112,11 +1125,12 @@ def _feeder_candidates(cfg, name, firma, domains=None):
     dbs = cfg.get("FEEDER_STATE_DBS") or []
     if not dbs:
         return []
+    fkern = _firma_core_feeder(firma)
     nadeln = []
-    for kandidat in [(name or "").strip().lower(), _firma_core(firma)]:
+    for kandidat in [(name or "").strip().lower(), fkern]:
         if kandidat and kandidat not in nadeln:
             nadeln.append(kandidat)
-    for wort in _words(f"{name} {_firma_core(firma)}"):
+    for wort in _words(f"{name} {fkern}"):
         if len(wort) >= 2 and wort not in nadeln:
             nadeln.append(wort)
     if not nadeln:
@@ -1124,7 +1138,7 @@ def _feeder_candidates(cfg, name, firma, domains=None):
     name_tokens = [t for t in _words(name) if t not in TITLE_TOKENS and len(t) > 1]
     vor = name_tokens[0] if len(name_tokens) >= 2 else None
     nach = name_tokens[-1] if name_tokens else None
-    kernworte = {w for w in _firma_core(firma).split() if len(w) > 1 and w not in LEGAL_TOKENS}
+    kernworte = {w for w in fkern.split() if len(w) > 1 and w not in LEGAL_TOKENS}
     belegt_adressen = _feeder_adressen(cfg, domains) if domains else set()
     found, gesehen = [], set()
     for path in dbs:
@@ -1165,19 +1179,24 @@ def _feeder_candidates(cfg, name, firma, domains=None):
                     firma_l = str(lead.get("company_name") or "")
                     treffer = False
                     if vor and nach and not treffer:
-                        for text in (f"{vorname} {nachname}", gf, rv):
-                            worte = set(_words(text))
-                            if vor in worte and nach in worte:
-                                treffer = True  # a) Vor- und Nachname als ganze Wörter
-                                break
-                    if not treffer and _firma_core(firma):
+                        lead_worte = set(_words(f"{vorname} {nachname}"))
+                        if vor in lead_worte and nach in lead_worte:
+                            treffer = True  # a) Lead: Vor- und Nachname in beiden Feldern
+                        else:
+                            for text in (gf, rv):
+                                worte = _words(text)
+                                if _contains_sequence(worte, [vor, nach]) or \
+                                        _contains_sequence(worte, [nach, vor]):
+                                    treffer = True  # a) Vor- und Nachname als Wortfolge
+                                    break
+                    if not treffer and fkern:
                         for text in (firma_c, firma_l, rv):
-                            if _firma_kern_trifft(firma, _words(text)):
+                            if _firma_kern_trifft(firma, _words(text), fkern):
                                 treffer = True  # b) Firmenkern
                                 break
                     if not treffer and belegt_adressen:
                         eigen = {_anschrift_norm(company.get(k)) for k in ("imprint_adresse", "address")}
-                        eigen.discard("")
+                        eigen = {a for a in eigen if a and PLZ_RE.search(a)}
                         if eigen & belegt_adressen:
                             alle = set(_words(" ".join(
                                 [vorname, nachname, gf, rv, firma_c, firma_l])))
@@ -1362,7 +1381,12 @@ def prove_person(cfg, clients, person, con=None):
     else:
         gesehen_cap = {d for d, _ in candidates} | set(domains)
         extra = []
-        for dom, src in _feeder_candidates(cfg, name, firma, domains):
+        try:
+            zusatz = _feeder_candidates(cfg, name, firma, domains)
+        except Exception as err:
+            print(f"abmahner-waechter: Feeder-Zusatzsuche übersprungen: {err}", file=sys.stderr)
+            zusatz = []
+        for dom, src in zusatz:
             if len(extra) >= 10 or dom in gesehen_cap or _is_platform_host(dom):
                 continue
             gesehen_cap.add(dom)
@@ -2909,7 +2933,7 @@ def _verdacht_tick(cfg, clients, dry_run=False):
                                     " WHERE schluessel=?", (_iso(_now()), schluessel))
                         con.commit()
                         print(f"abmahner-waechter: Verdacht {log_key} fehler", file=sys.stderr)
-                        geprüft += 1
+                    geprüft += 1  # auch Fehlversuche zählen in den Deckel
                     continue
                 roh = _verdacht_fall_json(str(fall.get("partei") or ""), email_raw, domain_raw,
                                           fall.get("regel"), zeit, _verdacht_snapshot(con, norm),

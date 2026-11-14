@@ -2868,7 +2868,8 @@ class A1jAusschlussKandidaten(Base):
         self.clients.activities = [
             act("k1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Lin mahnt ab")]
         self.clients.gemini = {"k1": gemini_fall(
-            "abmahnung", person("abmahner", name="Lin"))}
+            # A1x: Einwort-Name allein trifft nie, die Firma trägt den Deckel-Test.
+            "abmahnung", person("abmahner", name="Lin", firma="Lin Wei GmbH"))}
         code = w.run(self.cfg, self.clients, dry_run=True)
         self.assertEqual(code, 0)
         finding = self.dryrun_report()["activities"][0]
@@ -5618,6 +5619,124 @@ class A1wVerdacht(Base):
         code, _ = self._stderr_tick()
         self.assertEqual(code, 0)
         self.assertEqual(len(self._geprueft()), 60)
+
+
+class A1xWeitereDomains(Base):
+    """A1x: weitere Domains eines neu erkannten Abmahners im Feeder-Bestand."""
+
+    ADRESSE = "Musterweg 1, 12345 Berlin"
+
+    def _feeder(self, zeilen):
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for domain, company, lead in zeilen:
+            con.execute("INSERT INTO candidates VALUES(?,?,?)", (
+                domain, json.dumps(company), json.dumps(lead)))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+        return feeder
+
+    def _neutral(self):
+        return ({"company_name": "Beispiel GmbH", "email_final": "info@beispiel.example"},
+                {"first_name": "Erika", "last_name": "Beispiel", "email": "e@beispiel.example",
+                 "company_name": "Beispiel GmbH"})
+
+    def test_belegte_domain_findet_weitere_per_leadnamen(self):
+        company_n, lead_n = self._neutral()
+        self._feeder([
+            ("muster-a.example",
+             {"company_name": "Beispiel GmbH", "imprint_adresse": self.ADRESSE},
+             {"first_name": "Max", "last_name": "Muster"}),
+            ("muster-b.example", dict(company_n),
+             {"first_name": "Max", "last_name": "Muster", "email": "e@beispiel.example",
+              "company_name": "Beispiel GmbH"}),
+            ("muster-c.example", dict(company_n),
+             {"first_name": "Max", "last_name": "Muster", "email": "e@beispiel.example",
+              "company_name": "Beispiel GmbH"}),
+            ("mustermann.example", dict(company_n),
+             {"first_name": "Max", "last_name": "Mustermann", "email": "e@beispiel.example",
+              "company_name": "Beispiel GmbH"}),
+            ("andere.example", dict(company_n),
+             {"first_name": "Erika", "last_name": "Muster", "email": "e@beispiel.example",
+              "company_name": "Beispiel GmbH"}),
+        ])
+        self.clients.pages = {
+            "https://muster-b.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Max Muster, Berlin</p></body></html>",
+            "https://muster-c.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Anderer Name, Berlin</p></body></html>",
+        }
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "Max Muster", "firma": "",
+             "mails": ["info@muster-a.example"], "domains": []})
+        self.assertEqual(record["domains"], ["muster-a.example", "muster-b.example"])
+        kandidaten = {c["domain"]: c for c in record["candidates"]}
+        self.assertTrue(kandidaten["muster-b.example"]["belegt"])
+        self.assertIn("muster-c.example", kandidaten)
+        self.assertFalse(kandidaten["muster-c.example"]["belegt"])
+        self.assertNotIn("mustermann.example", kandidaten)
+        self.assertNotIn("andere.example", kandidaten)
+
+    def test_franke_trifft_frank_nicht(self):
+        company_n, _ = self._neutral()
+        self._feeder([
+            ("frank-a.example", dict(company_n),
+             {"first_name": "Max", "last_name": "Frank"}),
+            ("franke.example", dict(company_n),
+             {"first_name": "Max", "last_name": "Franke"}),
+        ])
+        treffer = dict(w._feeder_candidates(self.cfg, "Max Frank", "", {"frank-a.example"}))
+        self.assertNotIn("franke.example", treffer)
+
+    def test_anschrift_nur_mit_namenwort(self):
+        self._feeder([
+            ("muster-a.example",
+             {"company_name": "Beispiel GmbH", "imprint_adresse": self.ADRESSE}, {}),
+            ("muster-d.example",
+             {"company_name": "Beispiel GmbH", "imprint_adresse": self.ADRESSE,
+              "imprint_rechtlicher_verantwortlicher": ""}, dict(self._neutral()[1])),
+            ("muster-e.example",
+             {"company_name": "Beispiel GmbH", "imprint_adresse": self.ADRESSE,
+              "imprint_rechtlicher_verantwortlicher": "Erika Muster"},
+             dict(self._neutral()[1])),
+        ])
+        treffer = dict(w._feeder_candidates(
+            self.cfg, "Max Muster", "", {"muster-a.example"}))
+        self.assertNotIn("muster-d.example", treffer)
+        self.assertIn("muster-e.example", treffer)
+
+    def test_firma_kern_ohne_rechtsform(self):
+        self.assertEqual(w._firma_core("Muster Werbemittel e. K."), "muster werbemittel")
+        self._feeder([
+            ("werbemittel-a.example", {"company_name": "muster werbemittel"}, {}),
+            ("solo-ohne.example", {"company_name": "Muster"}, {}),
+            ("solo-mit.example", {"company_name": "Muster e.K."}, {}),
+        ])
+        treffer = dict(w._feeder_candidates(self.cfg, "", "Muster Werbemittel e. K."))
+        self.assertIn("werbemittel-a.example", treffer)
+        treffer_kurz = dict(w._feeder_candidates(self.cfg, "", "Muster e.K."))
+        self.assertNotIn("solo-ohne.example", treffer_kurz)
+        self.assertIn("solo-mit.example", treffer_kurz)
+
+    def test_einwort_name_nur_firma_oder_anschrift(self):
+        self._feeder([
+            ("muster-a.example",
+             {"company_name": "Beispiel GmbH", "imprint_adresse": self.ADRESSE}, {}),
+            ("nur-wort.example", {}, {"first_name": "Erika", "last_name": "Muster"}),
+            ("firma-wort.example", {"company_name": "muster werbemittel"}, {}),
+            ("anschrift-wort.example",
+             {"company_name": "Beispiel GmbH", "imprint_adresse": self.ADRESSE,
+              "imprint_rechtlicher_verantwortlicher": "Erika Muster"}, {}),
+        ])
+        treffer = dict(w._feeder_candidates(self.cfg, "Muster", "", {"muster-a.example"}))
+        self.assertNotIn("nur-wort.example", treffer)
+        treffer_firma = dict(w._feeder_candidates(
+            self.cfg, "Muster", "Muster Werbemittel e. K.", {"muster-a.example"}))
+        self.assertIn("firma-wort.example", treffer_firma)
+        self.assertIn("anschrift-wort.example", treffer)
 
 
 if __name__ == "__main__":

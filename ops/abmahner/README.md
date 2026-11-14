@@ -189,6 +189,9 @@ Notfall-Unit ohne Python. Gleicher Text geht max. 1× je 24 h raus
   `www.` wird überall entfernt.
 - Höchstens 10 Kandidaten-Domains je Person über CRM, Feeder-DB,
   Instantly-Suche und Websuche zusammen, in dieser Reihenfolge.
+  Hat eine neue Partei schon eine belegte Domain, sucht nur noch die
+  Feeder-DB (höchstens 10, Treffer nur bei Vor- und Nachname,
+  Firmenkern oder Anschrift plus Namenwort).
   Abmahntext-Domains sind nur Kandidaten und brauchen denselben
   Impressums-Beleg. Die Frage nennt höchstens 3 Kandidaten, nur
   solche mit Nachnamen/Firmenwort im Impressum.

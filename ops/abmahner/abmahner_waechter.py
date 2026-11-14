@@ -736,7 +736,11 @@ def _strip_tags(html_text):
 
 def _firma_core(firma):
     core = LEGAL_FORMS.sub(" ", firma or "").lower()
-    return re.sub(r"\s+", " ", re.sub(r"[^a-zäöüß0-9 ]", " ", core)).strip()
+    sauber = re.sub(r"\s+", " ", re.sub(r"[^a-zäöüß0-9 ]", " ", core)).strip()
+    tokens = sauber.split()
+    while tokens and tokens[-1] in LEGAL_TOKENS:
+        tokens.pop()  # Rest-Rechtsform (z.B. „e. K.“ → „e k“) hängt am Ende
+    return " ".join(tokens)
 
 
 def _words(text):
@@ -749,6 +753,34 @@ def _contains_sequence(haystack, needle):
     return any(haystack[i:i + len(needle)] == needle for i in range(len(haystack) - len(needle) + 1))
 
 
+def _firma_kern_trifft(firma, text_words):
+    """Firmenkern in Wortliste: Folge ab 2 Wörtern, Einwortkern nur mit Rechtsform daneben."""
+    core_words = _firma_core(firma).split()
+    if not core_words:
+        return False
+    if len(core_words) >= 2:
+        return _contains_sequence(text_words, core_words)
+    firma_words = _words(firma)
+    erlaubt = {w for w in firma_words if w in LEGAL_TOKENS} or LEGAL_TOKENS
+    sole = core_words[0]
+    for i, word in enumerate(text_words):
+        if word != sole:
+            continue
+        neighbours = set()
+        if i > 0:
+            neighbours.add(text_words[i - 1])
+        if i + 1 < len(text_words):
+            neighbours.add(text_words[i + 1])
+        if neighbours & erlaubt:
+            return True
+    return False
+
+
+def _anschrift_norm(text):
+    """Anschriftvergleich: klein, ohne Satzzeichen, ein Leerzeichen."""
+    return re.sub(r"\s+", " ", re.sub(r"[^a-zäöüß0-9 ]", " ", (text or "").lower())).strip()
+
+
 def _is_platform_host(host):
     host = (host or "").lower()
     return host in PLATFORM_HOSTS or bool(host and PLATFORM_RE.search(host))
@@ -758,28 +790,9 @@ def _impressum_match(page_text, name, firma):
     text_words = _words(_strip_tags(page_text))
     if not text_words:
         return False
+    if _firma_kern_trifft(firma, text_words):
+        return True
     wordset = set(text_words)
-    core = _firma_core(firma)
-    core_words = core.split()
-    if core_words:
-        if len(core_words) >= 2:
-            if _contains_sequence(text_words, core_words):
-                return True
-        else:
-            firma_words = _words(firma)
-            legal_here = {w for w in firma_words if w in LEGAL_TOKENS}
-            erlaubt = legal_here or LEGAL_TOKENS  # Einwortkern: Rechtsform muss danebenstehen
-            sole = core_words[0]
-            for i, word in enumerate(text_words):
-                if word != sole:
-                    continue
-                neighbours = set()
-                if i > 0:
-                    neighbours.add(text_words[i - 1])
-                if i + 1 < len(text_words):
-                    neighbours.add(text_words[i + 1])
-                if neighbours & erlaubt:
-                    return True
     name_tokens = [t for t in _words(name) if t not in TITLE_TOKENS and len(t) > 1]
     if len(name_tokens) >= 2 and name_tokens[0] in wordset and name_tokens[-1] in wordset:
         return True
@@ -1058,7 +1071,42 @@ def _nadel_trifft(nadel, text):
     return nadel in text
 
 
-def _feeder_candidates(cfg, name, firma):
+def _feeder_adressen(cfg, domains):
+    """Normalisierte Anschriften belegter Domains aus deren Feeder-Zeilen."""
+    dbs = cfg.get("FEEDER_STATE_DBS") or []
+    if not dbs or not domains:
+        return set()
+    adressen = set()
+    for path in dbs:
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        except sqlite3.Error as err:
+            raise RuntimeError(f"Feeder-DB {path} nicht lesbar: {err}")
+        try:
+            for domain in domains:
+                try:
+                    rows = con.execute("SELECT company_json FROM candidates"
+                                       " WHERE lower(domain) IN (?,?)",
+                                       (domain, "www." + domain)).fetchall()
+                except sqlite3.Error as err:
+                    raise RuntimeError(f"Feeder-DB {path}: {err}")
+                for (blob,) in rows:
+                    try:
+                        data = json.loads(blob or "{}")
+                    except ValueError:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    for key in ("imprint_adresse", "address"):
+                        norm = _anschrift_norm(data.get(key))
+                        if norm:
+                            adressen.add(norm)
+        finally:
+            con.close()
+    return adressen
+
+
+def _feeder_candidates(cfg, name, firma, domains=None):
     dbs = cfg.get("FEEDER_STATE_DBS") or []
     if not dbs:
         return []
@@ -1071,6 +1119,11 @@ def _feeder_candidates(cfg, name, firma):
             nadeln.append(wort)
     if not nadeln:
         return []
+    name_tokens = [t for t in _words(name) if t not in TITLE_TOKENS and len(t) > 1]
+    vor = name_tokens[0] if len(name_tokens) >= 2 else None
+    nach = name_tokens[-1] if name_tokens else None
+    kernworte = {w for w in _firma_core(firma).split() if len(w) > 1 and w not in LEGAL_TOKENS}
+    belegt_adressen = _feeder_adressen(cfg, domains) if domains else set()
     found, gesehen = [], set()
     for path in dbs:
         try:
@@ -1087,26 +1140,53 @@ def _feeder_candidates(cfg, name, firma):
                 except sqlite3.Error as err:
                     raise RuntimeError(f"Feeder-DB {path}: {err}")
                 for domain, company_json, lead_json in rows:
-                    blobs = f"{company_json or ''}\n{lead_json or ''}".lower()
-                    if not _nadel_trifft(nadel, blobs):
-                        continue
-                    fields = ""
-                    for blob in (company_json, lead_json):
-                        try:
-                            data = json.loads(blob or "{}")
-                        except ValueError:
-                            continue  # kaputte Feeder-Zeile: nur diese Kandidatenprüfung entfällt
-                        if isinstance(data, dict):
-                            fields += " ".join(str(data.get(k) or "") for k in
-                                               ("imprint_geschaeftsfuehrer", "company_name", "email_final")).lower() + " "
-                    if fields.strip() and not _nadel_trifft(nadel, fields):
-                        continue
                     norm = _norm_domain(domain or "")
-                    if _domain_usable(norm, cfg) and norm not in gesehen:
-                        gesehen.add(norm)
-                        found.append((norm, "Feeder-DB"))
-                        if len(found) >= 10:
-                            return found
+                    if not _domain_usable(norm, cfg) or norm in gesehen:
+                        continue
+                    try:
+                        company = json.loads(company_json or "{}")
+                    except ValueError:
+                        company = {}
+                    try:
+                        lead = json.loads(lead_json or "{}")
+                    except ValueError:
+                        lead = {}
+                    if not isinstance(company, dict):
+                        company = {}
+                    if not isinstance(lead, dict):
+                        lead = {}
+                    vorname = str(lead.get("first_name") or "")
+                    nachname = str(lead.get("last_name") or "")
+                    gf = str(company.get("imprint_geschaeftsfuehrer") or "")
+                    rv = str(company.get("imprint_rechtlicher_verantwortlicher") or "")
+                    firma_c = str(company.get("company_name") or "")
+                    firma_l = str(lead.get("company_name") or "")
+                    treffer = False
+                    if vor and nach and not treffer:
+                        for text in (f"{vorname} {nachname}", gf, rv):
+                            worte = set(_words(text))
+                            if vor in worte and nach in worte:
+                                treffer = True  # a) Vor- und Nachname als ganze Wörter
+                                break
+                    if not treffer and _firma_core(firma):
+                        for text in (firma_c, firma_l, rv):
+                            if _firma_kern_trifft(firma, _words(text)):
+                                treffer = True  # b) Firmenkern
+                                break
+                    if not treffer and belegt_adressen:
+                        eigen = {_anschrift_norm(company.get(k)) for k in ("imprint_adresse", "address")}
+                        eigen.discard("")
+                        if eigen & belegt_adressen:
+                            alle = set(_words(" ".join(
+                                [vorname, nachname, gf, rv, firma_c, firma_l])))
+                            if (nach and nach in alle) or (kernworte & alle):
+                                treffer = True  # c) Anschrift plus Nachname/Firmenwort
+                    if not treffer:
+                        continue
+                    gesehen.add(norm)
+                    found.append((norm, "Feeder-DB"))
+                    if len(found) >= 10:
+                        return found
         finally:
             con.close()
     return found
@@ -1277,6 +1357,15 @@ def prove_person(cfg, clients, person, con=None):
                         paare.append((norm, "Websuche"))
                 nimm(paare)
         candidates += gesammelt
+    else:
+        gesehen_cap = {d for d, _ in candidates} | set(domains)
+        extra = []
+        for dom, src in _feeder_candidates(cfg, name, firma, domains):
+            if len(extra) >= 10 or dom in gesehen_cap or _is_platform_host(dom):
+                continue
+            gesehen_cap.add(dom)
+            extra.append((dom, src))  # A1x: nur Feeder, kein CRM/Instantly/Web
+        candidates += extra
     seen, checked = set(), []
     for domain, quelle in candidates:
         if domain in seen or domain in domains or _is_platform_host(domain):

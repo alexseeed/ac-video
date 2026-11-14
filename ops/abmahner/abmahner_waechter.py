@@ -1160,13 +1160,15 @@ def _feeder_adressen(cfg, domains):
 
 
 _PERSON_TRENNER = re.compile(
-    r"(?i)\s*(?:[;/&+|·\n\r]+|(?<![a-zäöüß])und(?![a-zäöüß])|(?<=\s)[–-](?=\s))\s*")
+    r"(?i)\s*(?:[;/&+|·—•\n\r]+|(?<![a-zäöüß])und(?![a-zäöüß])|(?<=\s)[–-](?=\s))\s*")
 
 
 def _person_worte(text):
     """Wörter für den Personenabgleich: klein, Bindestrich bleibt im Wort."""
+    normiert = ((text or "").lower().replace("\xad", "")
+                .replace("\u2010", "-").replace("\u2011", "-"))
     worte = []
-    for stueck in re.split(r"[^a-zäöüß0-9–-]+", (text or "").lower()):
+    for stueck in re.split(r"[^a-zäöüß0-9–-]+", normiert):
         wort = stueck.replace("–", "-").strip("-")
         if wort:
             worte.append(wort)
@@ -1191,51 +1193,88 @@ def _ohne_titel(worte):
     return out
 
 
+_ROLLEN = {"geschäftsführer", "geschäftsführerin", "geschäftsführung",
+           "inhaber", "inhaberin", "vertreten", "durch", "verantwortlich",
+           "verantwortliche", "verantwortlicher", "gf", "ceo", "gründer",
+           "gründerin", "vorstand", "visdp", "isdp"}
+
+
+def _ohne_rollen(worte):
+    """Strenger Weg: Rollenwörter fallen weg, „V.i.S.d.P.“ als Buchstabenfolge auch."""
+    gefiltert = [wort for wort in worte if wort not in _ROLLEN]
+    out, i = [], 0
+    while i < len(gefiltert):
+        rest = gefiltert[i:i + 5]
+        if rest == ["v", "i", "s", "d", "p"]:
+            i += 5
+        elif rest[:4] == ["i", "s", "d", "p"]:
+            i += 4
+        else:
+            out.append(gefiltert[i])
+            i += 1
+    return out
+
+
+def _ohne_titel_rollen(worte):
+    return _ohne_rollen(_ohne_titel(worte))
+
+
 def _name_worte(name):
-    """Namenswörter der Partei ohne Titel; „Nach, Vor“ wird zu „Vor Nach“."""
+    """Namenswörter der Partei ohne Titel und Rollen; „Nach, Vor“ wird zu „Vor Nach“."""
     text = name or ""
     if text.count(",") == 1:
         links, _, rechts = text.partition(",")
         if links.strip() and rechts.strip():
             text = rechts + " " + links
-    return _ohne_titel(_person_worte(text))
+    return _ohne_titel_rollen(_person_worte(text))
+
+
+def _name_bereit(name):
+    """Namenswörter der Partei oder None, wenn zu kurz für den strengen Weg."""
+    n = _name_worte(name)
+    if sum(1 for wort in n if len(wort) > 1) < 2:
+        return None  # Nachname allein reicht nie
+    return n
+
+
+def _gruppe_trifft(gruppe, n):
+    """Eine Personengruppe trifft nur bei genauer Übereinstimmung (Kommaform zählt)."""
+    nach, vor = n[-1], n[:-1]
+    if "," in gruppe:
+        teile = gruppe.split(",")
+        if (len(teile) == 2
+                and _ohne_titel_rollen(_person_worte(teile[0])) == [nach]
+                and _ohne_titel_rollen(_person_worte(teile[1])) == vor):
+            return True  # „Nachname, Vorname …“: genau dieser Name
+        return any(_ohne_titel_rollen(_person_worte(teil)) == n for teil in teile)
+    return _ohne_titel_rollen(_person_worte(gruppe)) == n
 
 
 def _person_trifft(feld, name):
-    """Strenger Personenabgleich der Zusatzsuche: Namensfolge lückenlos in einer Person.
+    """Strenger Personenabgleich der Zusatzsuche: ein Segment entspricht genau dem Namen.
 
-    Mehrbuchstabige Titel fallen weg, Bindestrich-Namen bleiben ein Wort. Der Name steht
-    lückenlos in derselben Reihenfolge oder als „Nachname, Vorname …“
-    (genau dieser Name). Im Zweifel kein Treffer.
+    Titel und Rollenwörter fallen weg, Bindestrich-Namen bleiben ein Wort. Auch die
+    Kommaform „Nachname, Vorname …“ trifft nur genau diesen Namen. Im Zweifel kein Treffer.
     """
-    n = _name_worte(name)
-    if len(n) < 2:
+    n = _name_bereit(name)
+    if n is None:
         return False
-    nach, vor = n[-1], n[:-1]
-    for gruppe in _PERSON_TRENNER.split(feld or ""):
-        if "," in gruppe:
-            teile = gruppe.split(",")
-            if (len(teile) == 2
-                    and _ohne_titel(_person_worte(teile[0])) == [nach]
-                    and _ohne_titel(_person_worte(teile[1])) == vor):
-                return True  # „Nachname, Vorname …“: genau dieser Name
-            segmente = teile
-        else:
-            segmente = (gruppe,)
-        for segment in segmente:
-            worte = _ohne_titel(_person_worte(segment))
-            if _contains_sequence(worte, n):
-                return True
-    return False
+    return any(_gruppe_trifft(gruppe, n) for gruppe in _PERSON_TRENNER.split(feld or ""))
 
 
 def _impressum_match_zusatz(page_text, name, firma):
-    """Impressum-Beleg der Zusatzsuche: Firmenkern oder strenger Personenname je Zeile."""
+    """Impressum-Beleg der Zusatzsuche: Firmenkern oder Name je Satzteil exakt."""
     if _firma_kern_trifft(firma, _words(_strip_tags(page_text))):
         return True
+    n = _name_bereit(name)
+    if n is None:
+        return False
     roh = re.sub(r"(?is)<(script|style).*?</\1>", " ", page_text or "")
-    return any(_person_trifft(_strip_tags(zeile), name)
-               for zeile in re.split(r"<[^>]*>|\n", roh))
+    for zeile in re.split(r"<[^>]*>|\n", roh):
+        satz = re.sub(r"(?<!\w)([A-Za-zÄÖÜäöüß])\.", r"\1", _strip_tags(zeile))
+        if any(_gruppe_trifft(stueck, n) for stueck in re.split(r"[.:;]", satz)):
+            return True
+    return False
 
 
 def _feeder_candidates_alt(cfg, name, firma):

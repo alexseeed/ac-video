@@ -3154,7 +3154,7 @@ class A1kTrockenlauf(Base):
         self.make_ac_db([])
         self.clients.activities = [
             act("k5a", "2026-11-02T10:00:00+01:00",
-                "26/03744, Heeg Consulting GmbH ./. Muster Werbemittel e.K. Schadensersatz",
+                "12/34567, Heeg Consulting GmbH ./. Muster Werbemittel e.K. Schadensersatz",
                 "Schadensersatzforderung liegt bei."),
             act("k5b", "2026-11-02T11:00:00+01:00",
                 "Rückfrage Muster Werbemittel", "Bitte um Stellungnahme."),
@@ -4759,7 +4759,7 @@ class A1pHomburg(Base):
         self.assertEqual(w._firma_im_betreff(
             "Rechtsanwaltliche Vertretung: Budow ./. Heeg Consulting GmbH – Az: CY-20001"), "")
         self.assertEqual(w._firma_im_betreff(
-            "26/03744, Heeg Consulting GmbH ./. Muster Werbemittel e.K. Schadensersatz"),
+            "12/34567, Heeg Consulting GmbH ./. Muster Werbemittel e.K. Schadensersatz"),
             "Muster Werbemittel e.K.")
         self.assertEqual(w._firma_im_betreff("Abmahnung wegen Spam"), "")
         self.assertEqual(w._firma_im_betreff("Unterlassung: Müller AG"), "Müller AG")
@@ -5680,16 +5680,16 @@ class A1xWeitereDomains(Base):
         self.assertNotIn("mustermann.example", kandidaten)
         self.assertNotIn("andere.example", kandidaten)
 
-    def test_franke_trifft_frank_nicht(self):
+    def test_beispiele_trifft_beispiel_nicht(self):
         company_n, _ = self._neutral()
         self._feeder([
-            ("frank-a.example", dict(company_n),
-             {"first_name": "Max", "last_name": "Frank"}),
-            ("franke.example", dict(company_n),
-             {"first_name": "Max", "last_name": "Franke"}),
+            ("beispiel-a.example", dict(company_n),
+             {"first_name": "Max", "last_name": "Beispiel"}),
+            ("beispiele.example", dict(company_n),
+             {"first_name": "Max", "last_name": "Beispiele"}),
         ])
-        treffer = dict(w._feeder_candidates(self.cfg, "Max Frank", "", {"frank-a.example"}))
-        self.assertNotIn("franke.example", treffer)
+        treffer = dict(w._feeder_candidates(self.cfg, "Max Beispiel", "", {"beispiel-a.example"}))
+        self.assertNotIn("beispiele.example", treffer)
 
     def test_anschrift_nur_mit_namenwort(self):
         self._feeder([
@@ -6415,8 +6415,7 @@ class A1bbZusatzsuche(Base):
         for satz in ("Geschäftsführer: Max Muster",
                      "Max Muster, Berlin",
                      "Muster, Max",
-                     "Dr. Max Muster",
-                     "Erika Beispiel und Max Muster"):
+                     "Dr. Max Muster"):
             with self.subTest(satz=satz):
                 self.assertTrue(w._impressum_match_zusatz(
                     f"<html><body><p>{satz}</p></body></html>", "Max Muster", ""))
@@ -6424,7 +6423,9 @@ class A1bbZusatzsuche(Base):
                      "Erika Muster, Max Beispiel",
                      "Max Peter Muster",
                      "Max Muster-Beispiel",
-                     "Erika Muster – Max Beispiel"):
+                     "Erika Muster – Max Beispiel",
+                     "Erika Beispiel und Max Muster",
+                     "Max Muster und Erika Beispiel GbR"):
             with self.subTest(satz=satz):
                 self.assertFalse(w._impressum_match_zusatz(
                     f"<html><body><p>{satz}</p></body></html>", "Max Muster", ""))
@@ -6574,7 +6575,7 @@ class A1bbFuzzImpressum(Base):
                   "Musterweg 1, 12345 Berlin", "Geschäftsführer", "Inhaber",
                   "Inhaberin", "Berlin", "GmbH & Co. KG"]
         anzahl, verletzt, alt_ja, neu_ja = 120000, 0, 0, 0
-        erstes = None
+        erstes, alt_abweich, erstes_alt = None, 0, None
         start = time.monotonic()
         for _ in range(anzahl):
             name = f"{rnd.choice(vornamen)} {rnd.choice(nachnamen)}"
@@ -6606,8 +6607,13 @@ class A1bbFuzzImpressum(Base):
                 verletzt += 1
                 if erstes is None:
                     erstes = (page, name, firma)
+            if w._impressum_match_alt(page, name, firma) != a:
+                alt_abweich += 1
+                if erstes_alt is None:
+                    erstes_alt = (page, name, firma)
         dauer = time.monotonic() - start
         self.assertEqual(verletzt, 0, f"erster neuer Treffer: {erstes}")
+        self.assertEqual(alt_abweich, 0, f"erste Alt-Abweichung: {erstes_alt}")
         self.assertGreater(alt_ja, 0)
         self.assertGreater(neu_ja, 0)
         self.assertLess(dauer, 60, f"Fuzz dauerte {dauer:.1f}s")
@@ -6628,6 +6634,186 @@ class A1ccEinzelbuchstaben(Base):
         self.assertTrue(w._person_trifft("Max Muster", "Dr. Max Muster"))
         self.assertTrue(w._person_trifft("Max Muster, LL.M.", "Max Muster"))
         self.assertTrue(w._person_trifft("Max Muster", "Max Muster, LL.M."))
+
+
+class A1ddStrengerAbgleich(Base):
+    """A1dd: genaue Übereinstimmung je Personensegment (erst rot)."""
+
+    def _feeder(self, zeilen):
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        if os.path.exists(feeder):
+            os.remove(feeder)
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for domain, company, lead in zeilen:
+            con.execute("INSERT INTO candidates VALUES(?,?,?)",
+                        (domain, json.dumps(company), json.dumps(lead)))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+
+    def _domains(self, name, mail, zeilen, seiten):
+        self._feeder(zeilen)
+        self.clients.pages = seiten
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": name, "firma": "", "mails": [mail], "domains": []})
+        return record["domains"]
+
+    def _belegt_zeile(self):
+        return ("muster-a.example",
+                {"company_name": "Beispiel GmbH",
+                 "imprint_adresse": "Musterweg 1, 12345 Berlin"}, {})
+
+    def test_rollenwoerter_zaehlen_nicht(self):
+        faelle = [("Geschäftsführerin: Erika Beispiel", "Erika Beispiel"),
+                  ("Inhaber Max Muster", "Max Muster"),
+                  ("vertreten durch Max Muster", "Max Muster"),
+                  ("Verantwortlich: Max Muster", "Max Muster"),
+                  ("V.i.S.d.P. Max Muster", "Max Muster"),
+                  ("GF Max Muster", "Max Muster"),
+                  ("CEO Max Muster", "Max Muster"),
+                  ("Gründer Max Muster", "Max Muster"),
+                  ("Gründerin Erika Beispiel", "Erika Beispiel"),
+                  ("Vorstand Max Muster", "Max Muster"),
+                  ("Geschäftsführung Max Muster", "Max Muster"),
+                  ("Muster, Max (Geschäftsführer)", "Max Muster")]
+        for feld, name in faelle:
+            with self.subTest(feld=feld):
+                self.assertTrue(w._person_trifft(feld, name))
+
+    def test_zusatzwort_im_feld_trifft_nicht(self):
+        faelle = [("Hans Peter Muster", "Peter Muster"),
+                  ("Max Muster Beispiel", "Max Muster"),
+                  ("Hans Max Muster", "Max Muster"),
+                  ("Max Muster von Beispiel", "Max Muster")]
+        for feld, name in faelle:
+            with self.subTest(feld=feld):
+                self.assertFalse(w._person_trifft(feld, name))
+                self.assertFalse(w._impressum_match_zusatz(
+                    f"<html><body><p>{feld}</p></body></html>", name, ""))
+
+    def test_impressum_saetze_und_bloecke(self):
+        for satz in ("Geschäftsführer: Max Muster",
+                     "Postfach 10 12345 Berlin. Max Muster",
+                     "Geschäftsführer<br>Max Muster"):
+            with self.subTest(satz=satz):
+                self.assertTrue(w._impressum_match_zusatz(
+                    f"<html><body><p>{satz}</p></body></html>", "Max Muster", ""))
+        for satz in ("Max Muster und Erika Beispiel GbR",
+                     "Erika Beispiel und Max Muster"):
+            with self.subTest(satz=satz):
+                self.assertFalse(w._impressum_match_zusatz(
+                    f"<html><body><p>{satz}</p></body></html>", "Max Muster", ""))
+
+    def test_zu_kurze_namen_treffen_nie(self):
+        for feld, name in (("Erika O'Neil", "O'Neil"),
+                           ("Erika O'Neil", "Herr O'Neil"),
+                           ("Erika M. Muster", "M. Muster"),
+                           ("Dr. h.c. Muster, Erika", "Dr. h.c. Muster")):
+            with self.subTest(feld=feld, name=name):
+                self.assertFalse(w._person_trifft(feld, name))
+                self.assertFalse(w._impressum_match_zusatz(
+                    f"<html><body><p>{feld}</p></body></html>", name, ""))
+        self.assertTrue(w._person_trifft("Max M. Muster", "Max M. Muster"))
+        self.assertTrue(w._impressum_match_zusatz(
+            "<html><body><p>Max M. Muster, Berlin</p></body></html>",
+            "Max M. Muster", ""))
+
+    def test_neue_trenner(self):
+        for trenner in ("—", "•"):
+            with self.subTest(trenner=trenner):
+                self.assertFalse(w._person_trifft(
+                    f"Beispiel, Max {trenner} Muster, Erika", "Max Muster"))
+                self.assertTrue(w._person_trifft(
+                    f"Max Muster {trenner} Erika Beispiel", "Max Muster"))
+
+    def test_normalisierung(self):
+        for zeichen in ("\u2011", "\u2010", "\xad"):
+            with self.subTest(zeichen=ascii(zeichen)):
+                feld = f"Max Muster{zeichen}Beispiel"
+                self.assertFalse(w._person_trifft(feld, "Max Muster"))
+                self.assertFalse(w._impressum_match_zusatz(
+                    f"<html><body><p>{feld}</p></body></html>", "Max Muster", ""))
+
+    def test_szenario_namensvetter_wird_nicht_gesperrt(self):
+        neutral = {"first_name": "Erika", "last_name": "Beispiel"}
+        domains = self._domains(
+            "Peter Muster", "x@muster-a.example",
+            [self._belegt_zeile(),
+             ("kand-vetter.example",
+              {"company_name": "Beispiel GmbH",
+               "imprint_geschaeftsfuehrer": "Hans Peter Muster"},
+              dict(neutral))],
+            {"https://kand-vetter.example/impressum":
+                 "<html><body><h1>Impressum</h1>"
+                 "<p>Geschäftsführer: Hans Peter Muster</p></body></html>"})
+        self.assertEqual(domains, ["muster-a.example"])
+
+    def test_szenario_zusatzwort_wird_nicht_gesperrt(self):
+        neutral = {"first_name": "Erika", "last_name": "Beispiel"}
+        paare = [("Max Muster Beispiel", "zusatz-nach.example"),
+                 ("Max Muster von Beispiel", "zusatz-von.example"),
+                 ("Hans Max Muster", "zusatz-vor.example")]
+        zeilen, seiten = [self._belegt_zeile()], {}
+        for gf, domain in paare:
+            zeilen.append((domain, {"company_name": "Beispiel GmbH",
+                                    "imprint_geschaeftsfuehrer": gf},
+                           dict(neutral)))
+            seiten[f"https://{domain}/impressum"] = (
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Geschäftsführer: {gf}</p></body></html>")
+        domains = self._domains("Max Muster", "x@muster-a.example",
+                                zeilen, seiten)
+        self.assertEqual(domains, ["muster-a.example"])
+
+    def test_szenario_kurzname_wird_nicht_gesperrt(self):
+        for name, inhaberin in (("O'Neil", "Erika O'Neil"),
+                                ("M. Muster", "Erika M. Muster")):
+            with self.subTest(name=name):
+                domains = self._domains(
+                    name, "x@muster-a.example",
+                    [self._belegt_zeile(),
+                     ("kand-kurz.example",
+                      {"company_name": "Beispiel GmbH",
+                       "imprint_geschaeftsfuehrer": inhaberin},
+                      {"first_name": "Erika", "last_name": "Beispiel"})],
+                    {"https://kand-kurz.example/impressum":
+                         "<html><body><h1>Impressum</h1>"
+                         f"<p>Inhaberin: {inhaberin}</p></body></html>"})
+                self.assertEqual(domains, ["muster-a.example"])
+
+    def test_szenario_sondertrenner_wird_nicht_gesperrt(self):
+        neutral = {"first_name": "Erika", "last_name": "Beispiel"}
+        for trenner, domain in (("—", "sonder-strich.example"),
+                                ("•", "sonder-punkt.example")):
+            with self.subTest(trenner=trenner):
+                gf = f"Beispiel, Max {trenner} Muster, Erika"
+                domains = self._domains(
+                    "Max Muster", "x@muster-a.example",
+                    [self._belegt_zeile(),
+                     (domain, {"company_name": "Beispiel GmbH",
+                               "imprint_geschaeftsfuehrer": gf},
+                      dict(neutral))],
+                    {f"https://{domain}/impressum":
+                         "<html><body><h1>Impressum</h1>"
+                         f"<p>Geschäftsführer: {gf}</p></body></html>"})
+                self.assertEqual(domains, ["muster-a.example"])
+
+    def test_szenario_sonderbindestrich_wird_nicht_gesperrt(self):
+        neutral = {"first_name": "Erika", "last_name": "Beispiel"}
+        gf = "Max Muster\u2011Beispiel"
+        domains = self._domains(
+            "Max Muster", "x@muster-a.example",
+            [self._belegt_zeile(),
+             ("sonder-bindestrich.example",
+              {"company_name": "Beispiel GmbH",
+               "imprint_geschaeftsfuehrer": gf},
+              dict(neutral))],
+            {"https://sonder-bindestrich.example/impressum":
+                 "<html><body><h1>Impressum</h1>"
+                 f"<p>Geschäftsführer: {gf}</p></body></html>"})
+        self.assertEqual(domains, ["muster-a.example"])
 
 
 if __name__ == "__main__":

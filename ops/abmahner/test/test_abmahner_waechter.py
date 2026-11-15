@@ -5668,8 +5668,10 @@ class A1xWeitereDomains(Base):
               "company_name": "Beispiel GmbH"}),
         ])
         self.clients.pages = {
+            # A1gg: zweites Merkmal (Anschrift aus der Feeder-Zeile von muster-a)
             "https://muster-b.example/impressum":
-                "<html><body><h1>Impressum</h1><p>Max Muster, Berlin</p></body></html>",
+                "<html><body><h1>Impressum</h1><p>Max Muster, "
+                f"{self.ADRESSE}</p></body></html>",
             "https://muster-c.example/impressum":
                 "<html><body><h1>Impressum</h1><p>Anderer Name, Berlin</p></body></html>",
         }
@@ -6486,9 +6488,10 @@ class A1bbZusatzsuche(Base):
              {"first_name": "Erika", "last_name": "Beispiel"}),
         ])
         self.clients.pages = {
+            # A1gg: zweites Merkmal (Anschrift aus der Feeder-Zeile von muster-a)
             "https://zweit-gleich.example/impressum":
                 "<html><body><h1>Impressum</h1>"
-                "<p>Geschäftsführer: Max Muster</p></body></html>",
+                "<p>Geschäftsführer: Max Muster, Musterweg 1, 12345 Berlin</p></body></html>",
         }
         record = w.prove_person(
             self.cfg, self.clients,
@@ -6503,9 +6506,10 @@ class A1bbZusatzsuche(Base):
         zeilen.append(("muster-ek-zwei.example", {"company_name": "Muster e.K."}, {}))
         self._feeder(zeilen)
         self.clients.pages = {
+            # A1gg: zweites Merkmal (Mail auf der belegten Domain muster-ek.example)
             "https://muster-ek-zwei.example/impressum":
                 "<html><body><h1>Impressum</h1>"
-                "<p>Muster e.K., Inhaber: Klaus Beispiel</p></body></html>",
+                "<p>Muster e.K., Inhaber: Klaus Beispiel, info@muster-ek.example</p></body></html>",
         }
         record = w.prove_person(
             self.cfg, self.clients,
@@ -6881,7 +6885,8 @@ class A1eeReviewA1dd(Base):
                       {"first_name": "Erika", "last_name": "Beispiel"})],
                     {"https://zweit.example/impressum":
                          "<html><body><h1>Impressum</h1>"
-                         f"<p>Geschäftsführer: {gf}</p></body></html>"})
+                         # A1gg: zweites Merkmal (Anschrift aus der Feeder-Zeile von muster-a)
+                         f"<p>Geschäftsführer: {gf}, Musterweg 1, 12345 Berlin</p></body></html>"})
                 self.assertEqual(domains, ["muster-a.example", "zweit.example"])
 
     def test_szenario_kommaliste_wird_nicht_gesperrt(self):
@@ -7052,6 +7057,315 @@ class A1ffGrundwahrheitFuzz(Base):
               f"übersehen {dict(ueber)}, {dauer:.1f}s")
         self.assertEqual(fehl, 0, f"erste Fehlsperre: {erstes}")
         self.assertLess(dauer, 30, f"Fuzz dauerte {dauer:.1f}s")
+
+
+class A1ggZweitesMerkmal(Base):
+    """A1gg: Zusatzsuche sperrt nur mit zweitem Merkmal a–e (erst rot)."""
+
+    ADRESSE_A = "Musterweg 1, 12345 Berlin"
+    ADRESSE_B = "Anderer Weg 9, 67890 Hamburg"
+
+    def _feeder(self, zeilen):
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        if os.path.exists(feeder):
+            os.remove(feeder)
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for domain, company, lead in zeilen:
+            con.execute("INSERT INTO candidates VALUES(?,?,?)",
+                        (domain, json.dumps(company), json.dumps(lead)))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+
+    def _belegt_zeile(self, domain="muster-a.example"):
+        return (domain,
+                {"company_name": "Beispiel GmbH",
+                 "imprint_adresse": self.ADRESSE_A}, {})
+
+    def _prove(self, name, firma, mail, domains=()):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            record = w.prove_person(
+                self.cfg, self.clients,
+                {"name": name, "firma": firma, "mails": [mail], "domains": list(domains)})
+        return record, buf.getvalue()
+
+    def test_namensvetter_ohne_zweites_merkmal_keine_sperre_mit_journalzeile(self):
+        neutral = {"first_name": "Erika", "last_name": "Beispiel"}
+        self._feeder([self._belegt_zeile(),
+                      ("vetter-ag.example",
+                       {"company_name": "Vetter AG",
+                        "imprint_geschaeftsfuehrer": "Max Muster",
+                        "imprint_adresse": self.ADRESSE_B},
+                       dict(neutral))])
+        self.clients.pages = {
+            "https://muster-a.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Max Muster, Webdesign, "
+                f"{self.ADRESSE_A}, Tel. 030 1111111, info@muster-a.example</p></body></html>",
+            "https://vetter-ag.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Vetter AG, Vorstand: Max Muster, "
+                f"{self.ADRESSE_B}, Tel. 040 2222222, info@vetter-ag.example, "
+                '<a href="https://vetter-ag.example">Start</a></p></body></html>',
+        }
+        record, err = self._prove("Max Muster", "", "info@muster-a.example")
+        self.assertEqual(record["domains"], ["muster-a.example"])
+        kandidaten = {c["domain"]: c for c in record["candidates"]}
+        self.assertIn("vetter-ag.example", kandidaten)
+        self.assertFalse(kandidaten["vetter-ag.example"]["belegt"])
+        zeilen = [z for z in err.splitlines() if "Zusatz-Verdacht ohne zweites Merkmal" in z]
+        self.assertEqual(len(zeilen), 1)
+        self.assertIn("max muster vetter-ag.example", zeilen[0])
+
+    def test_zweitmerkmal_anschrift_sperrt(self):
+        neutral = {"first_name": "Erika", "last_name": "Beispiel"}
+        self._feeder([self._belegt_zeile(),
+                      ("zweit-anschrift.example",
+                       {"company_name": "Beispiel GmbH",
+                        "imprint_geschaeftsfuehrer": "Max Muster"},
+                       dict(neutral))])
+        self.clients.pages = {
+            "https://muster-a.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Max Muster, {self.ADRESSE_A}</p></body></html>",
+            "https://zweit-anschrift.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Geschäftsführer: Max Muster, {self.ADRESSE_A}</p></body></html>",
+        }
+        record, err = self._prove("Max Muster", "", "info@muster-a.example")
+        self.assertEqual(record["domains"], ["muster-a.example", "zweit-anschrift.example"])
+        self.assertNotIn("Zusatz-Verdacht", err)
+
+    def test_zweitmerkmal_telefon_sperrt(self):
+        neutral = {"first_name": "Erika", "last_name": "Beispiel"}
+        self._feeder([self._belegt_zeile(),
+                      ("zweit-telefon.example",
+                       {"company_name": "Beispiel GmbH",
+                        "imprint_geschaeftsfuehrer": "Max Muster"},
+                       dict(neutral))])
+        self.clients.pages = {
+            "https://muster-a.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Max Muster, {self.ADRESSE_A}, Tel. 030 12345678</p></body></html>",
+            "https://zweit-telefon.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Geschäftsführer: Max Muster, {self.ADRESSE_B}, "
+                "Tel. +49 30 12345678</p></body></html>",
+        }
+        record, err = self._prove("Max Muster", "", "info@muster-a.example")
+        self.assertEqual(record["domains"], ["muster-a.example", "zweit-telefon.example"])
+        self.assertNotIn("Zusatz-Verdacht", err)
+
+    def test_zweitmerkmal_maildomain_sperrt_ohne_belegtes_impressum(self):
+        neutral = {"first_name": "Erika", "last_name": "Beispiel"}
+        self._feeder([self._belegt_zeile(),
+                      ("zweit-mail.example",
+                       {"company_name": "Beispiel GmbH",
+                        "imprint_geschaeftsfuehrer": "Max Muster"},
+                       dict(neutral))])
+        self.clients.pages = {
+            "https://zweit-mail.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Geschäftsführer: Max Muster, {self.ADRESSE_B}, "
+                "E-Mail: info@muster-a.example</p></body></html>",
+        }
+        record, err = self._prove("Max Muster", "", "info@muster-a.example")
+        self.assertEqual(record["domains"], ["muster-a.example", "zweit-mail.example"])
+        self.assertNotIn("Zusatz-Verdacht", err)
+
+    def test_zweitmerkmal_link_sperrt_ohne_belegtes_impressum(self):
+        neutral = {"first_name": "Erika", "last_name": "Beispiel"}
+        self._feeder([self._belegt_zeile(),
+                      ("zweit-link.example",
+                       {"company_name": "Beispiel GmbH",
+                        "imprint_geschaeftsfuehrer": "Max Muster"},
+                       dict(neutral))])
+        self.clients.pages = {
+            "https://zweit-link.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Geschäftsführer: Max Muster, {self.ADRESSE_B}, "
+                '<a href="https://muster-a.example/ueber-uns">Hauptseite</a></p></body></html>',
+        }
+        record, err = self._prove("Max Muster", "", "info@muster-a.example")
+        self.assertEqual(record["domains"], ["muster-a.example", "zweit-link.example"])
+        self.assertNotIn("Zusatz-Verdacht", err)
+
+    def test_zweitmerkmal_firmenkern_sperrt(self):
+        self._feeder([("werbemittel-a.example",
+                       {"company_name": "Muster Werbemittel e.K.",
+                        "imprint_adresse": self.ADRESSE_A}, {}),
+                      ("werbemittel-b.example",
+                       {"company_name": "muster werbemittel",
+                        "imprint_adresse": self.ADRESSE_B}, {})])
+        self.clients.pages = {
+            "https://werbemittel-a.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Muster Werbemittel e.K., {self.ADRESSE_A}</p></body></html>",
+            "https://werbemittel-b.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Muster Werbemittel e.K., {self.ADRESSE_B}</p></body></html>",
+        }
+        record, err = self._prove("", "Muster Werbemittel e.K.", "info@werbemittel-a.example")
+        self.assertEqual(record["domains"], ["werbemittel-a.example", "werbemittel-b.example"])
+        self.assertNotIn("Zusatz-Verdacht", err)
+
+    def test_belegtes_impressum_wird_einmal_abgerufen(self):
+        neutral = {"first_name": "Erika", "last_name": "Beispiel"}
+        self._feeder([self._belegt_zeile(),
+                      ("zweit-eins.example",
+                       {"company_name": "Beispiel GmbH",
+                        "imprint_geschaeftsfuehrer": "Max Muster"},
+                       dict(neutral)),
+                      ("zweit-zwei.example",
+                       {"company_name": "Beispiel GmbH",
+                        "imprint_geschaeftsfuehrer": "Max Muster"},
+                       dict(neutral))])
+        self.clients.pages = {
+            "https://zweit-eins.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Geschäftsführer: Max Muster, {self.ADRESSE_A}</p></body></html>",
+            "https://zweit-zwei.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Geschäftsführer: Max Muster, {self.ADRESSE_A}</p></body></html>",
+        }
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("INSERT INTO domain_owner_cache(domain,is_own,rolle,checked_at) VALUES(?,?,?,?)",
+                        ("muster-a.example", 0, "",
+                         datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        finally:
+            con.close()
+        record, _ = self._prove("Max Muster", "", "info@muster-a.example")
+        self.assertEqual(record["domains"],
+                         ["muster-a.example", "zweit-eins.example", "zweit-zwei.example"])
+        gelesen = getattr(self.clients, "pages_read", [])
+        self.assertEqual(gelesen.count("https://muster-a.example/impressum"), 1)
+
+    def test_werbemittel_mehrere_domains_werden_gesperrt(self):
+        import io
+        from contextlib import redirect_stderr
+        adresse = self.ADRESSE_A
+        self._feeder([("werbemittel-a.example",
+                       {"company_name": "Muster Werbemittel e.K.",
+                        "imprint_adresse": adresse}, {}),
+                      ("werbemittel-b.example",
+                       {"company_name": "muster werbemittel",
+                        "imprint_adresse": adresse}, {}),
+                      ("werbemittel-c.example",
+                       {"company_name": "Beispiel GmbH",
+                        "imprint_geschaeftsfuehrer": "Max Muster",
+                        "imprint_adresse": adresse}, {})])
+        self.clients.pages = {
+            "https://werbemittel-a.example":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+            "https://werbemittel-a.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Muster Werbemittel e.K., "
+                f"Inhaber Max Muster, {adresse}, info@werbemittel-a.example, "
+                "service@werbemittel-z.example</p></body></html>",
+            "https://werbemittel-b.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Muster Werbemittel e.K., "
+                f"{adresse}</p></body></html>",
+            "https://werbemittel-c.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Inhaber: Max Muster, "
+                f"{adresse}</p></body></html>",
+            "https://werbemittel-z.example/impressum":
+                "<html><body><p>Domainverwaltung Werbemittel-Z, Berlin</p></body></html>",
+        }
+        self.clients.final_urls = {"https://werbemittel-z.example/impressum":
+                                   "https://werbemittel-a.example/impressum"}
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("gg1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Muster Werbemittel", "Muster Werbemittel mahnt ab"),
+        ]
+        self.clients.gemini = {"gg1": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster",
+                                firma="Muster Werbemittel e.K.",
+                                mails=["info@werbemittel-a.example"]))}
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(set(self.clients.blocked),
+                         {"info@werbemittel-a.example", "service@werbemittel-z.example",
+                          "werbemittel-a.example", "werbemittel-b.example",
+                          "werbemittel-c.example", "werbemittel-z.example"})
+        self.assertEqual(self.clients.alerts, [])
+        self.assertNotIn("Zusatz-Verdacht", buf.getvalue())
+
+
+class A1ggAgenturNennung(Base):
+    """A1gg: Agentur-Nennungen zählen nicht als Beleg (erst rot)."""
+
+    def _feeder(self, zeilen):
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        if os.path.exists(feeder):
+            os.remove(feeder)
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for domain, company, lead in zeilen:
+            con.execute("INSERT INTO candidates VALUES(?,?,?)",
+                        (domain, json.dumps(company), json.dumps(lead)))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+
+    def test_agentur_nennung_keine_sperre(self):
+        import io
+        from contextlib import redirect_stderr
+        self._feeder([("muster-a.example",
+                       {"company_name": "Muster GmbH",
+                        "imprint_adresse": "Musterweg 1, 12345 Berlin"}, {}),
+                      ("fremd-agentur.example",
+                       {"company_name": "Fremd GmbH",
+                        "imprint_geschaeftsfuehrer": "Max Muster"},
+                       {"first_name": "Erika", "last_name": "Beispiel"})])
+        self.clients.pages = {
+            "https://fremd-agentur.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                "<p>Fremd GmbH, Anderer Weg 9, 67890 Hamburg, "
+                "Geschäftsführerin Erika Fremd</p>"
+                "<p>Webdesign, Programmierung & Umsetzung: Muster GmbH, "
+                "Geschäftsführer: Max Muster</p></body></html>",
+        }
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            record = w.prove_person(
+                self.cfg, self.clients,
+                {"name": "Max Muster", "firma": "Muster GmbH",
+                 "mails": ["info@muster-a.example"], "domains": []})
+        self.assertEqual(record["domains"], ["muster-a.example"])
+        kandidaten = {c["domain"]: c for c in record["candidates"]}
+        self.assertIn("fremd-agentur.example", kandidaten)
+        self.assertFalse(kandidaten["fremd-agentur.example"]["belegt"])
+        self.assertNotIn("Zusatz-Verdacht", buf.getvalue())
+
+    def test_agentur_marken_werden_ausgeklammert(self):
+        marken = ["Webdesign", "Umsetzung", "Realisation", "Realisierung",
+                  "Gestaltung", "Design & Entwicklung", "Design und Entwicklung",
+                  "Programmierung", "Website erstellt von", "Website erstellt durch",
+                  "Webseite erstellt von", "Webseite erstellt durch",
+                  "Konzept & Design", "made by", "Website by"]
+        for marke in marken:
+            with self.subTest(marke=marke):
+                page = ("<html><body><p>Fremd GmbH, Hamburg</p>"
+                        f"<p>{marke}: Muster GmbH, Geschäftsführer Max Muster</p></body></html>")
+                self.assertFalse(w._impressum_match_zusatz(page, "Max Muster", "Muster GmbH"))
+        kontrolle = ("<html><body><p>Fremd GmbH, Hamburg</p>"
+                     "<p>Inhaber: Max Muster</p></body></html>")
+        self.assertTrue(w._impressum_match_zusatz(kontrolle, "Max Muster", "Muster GmbH"))
+
+    def test_agentur_ueberschrift_gilt_bis_zur_naechsten(self):
+        page = ("<html><body><h3>Webdesign</h3><p>Muster GmbH, Max Muster</p>"
+                "<h3>Kontakt</h3><p>info@fremd.example</p></body></html>")
+        self.assertFalse(w._impressum_match_zusatz(page, "Max Muster", "Muster GmbH"))
+        page2 = ("<html><body><h3>Webdesign</h3><p>Muster GmbH, Max Muster</p>"
+                 "<h3>Geschäftsführung</h3><p>Geschäftsführer: Max Muster</p></body></html>")
+        self.assertTrue(w._impressum_match_zusatz(page2, "Max Muster", "Muster GmbH"))
 
 
 if __name__ == "__main__":

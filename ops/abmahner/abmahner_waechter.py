@@ -1319,7 +1319,24 @@ _AZ_RE = re.compile(r"(?i)\b(az|aktenzeichen)\.?[\d\s/\-.]*\d")
 _HAUSNR_PLZ_RE = re.compile(r"(\d+)\s?([a-z]?)[\s,;:|·\-–—/]*(\d{5})(?![0-9])")
 _SATZZEICHEN_RE = re.compile(r"[.,;:!?()\[\]{}<>\"'“”„‚‘»«–—/\n]+")
 _PLZ_ORT_RE = re.compile(r"(\d{5})\s+([a-zäöüß][a-zäöüß\-]*)")
-_BETREIBER_TRENN_RE = re.compile(r"(?i)<br[^>]*>|</?(?:p|div|li|h1|h2|h3|h4|h5|h6|tr|td|section|address)[^>]*>")
+_BETREIBER_TRENN_RE = re.compile(r"(?i)(<br[^>]*>|</?(?:p|div|li|h1|h2|h3|h4|h5|h6|tr|td|section|address|nav)[^>]*>)")
+_H_CLOSE_RE = re.compile(r"(?i)</h[1-6]\s*>")
+_LI_OPEN_RE = re.compile(r"(?i)<li(\s[^>]*)?>")
+_LI_CLOSE_RE = re.compile(r"(?i)</li\s*>")
+_NAV_OPEN_RE = re.compile(r"(?i)<nav(\s[^>]*)?>")
+_NAV_CLOSE_RE = re.compile(r"(?i)</nav\s*>")
+_MENUE_A_RE = re.compile(r"(?is)^\s*<a(?:\s[^>]*)?>.*?</a\s*>\s*$")
+_MENUE_A_TAG_RE = re.compile(r"(?i)<a(?:\s|>)")
+_FETT_TAG_RE = re.compile(r"(?i)<(?:strong|b)(?:\s[^>]*)?>")
+_FETT_WEG_RE = re.compile(r"(?is)</?(?:strong|b)(?:\s[^>]*)?>")
+_ROLLEN_RE = re.compile(r"(?i)vertretungsberechtigt|vertreten\s+durch|inhaberin|inhaber|"
+                        r"geschäftsführerin|geschäftsführer|geschaeftsfuehrerin|geschaeftsfuehrer|"
+                        r"vorständin|vorstaendin|vorstand")
+_STOPP_STANDARD_RE = re.compile(r"(?i)umsatzsteuer|\bust[.\s/-]*id|registereintrag|handelsregister|"
+                               r"registergericht|streitschlicht|streitbeileg|schlichtung|"
+                               r"os\s?[-–—]?\s?plattform|haftung(?!sbeschr)|datenschutz|"
+                               r"bildnachweis|bildquell")
+_REINE_START_WORTE = frozenset({"angaben", "gem", "gemaess", "gemäß", "tmg", "ddg", "mstv", "ecg"})
 _SCRIPT_STYLE_RE = re.compile(r"(?is)<(script|style).*?</\1>")
 _MAIN_RE = re.compile(r"(?is)<main[^>]*>(.*?)</main>")
 _BODY_RE = re.compile(r"(?is)<body[^>]*>(.*?)</body>")
@@ -1407,7 +1424,10 @@ def _ohne_agentur_abschnitte(html_text):
 
 
 def _betreiber_zeilen(page_html):
-    """[(Text, HTML)] des Hauptinhalts: <main>, sonst <body> ohne nav/header/footer."""
+    """[(Text, HTML, Marken)] des Hauptinhalts: <main>, sonst <body> ohne nav/header/footer.
+
+    Marken: „h“ = in h1–h6, „li“ = in <li>, „nav“ = in <nav>.
+    """
     import html as _html
     roh = _SCRIPT_STYLE_RE.sub(" ", page_html or "")
     treffer = _MAIN_RE.search(roh)
@@ -1418,12 +1438,35 @@ def _betreiber_zeilen(page_html):
         inhalt = body.group(1) if body else roh
         inhalt = _NAV_HF_RE.sub(" ", inhalt)
     out = []
-    for stueck in _BETREIBER_TRENN_RE.split(inhalt):
+    h_offen = li_offen = nav_offen = False
+    for pos, stueck in enumerate(_BETREIBER_TRENN_RE.split(inhalt)):
+        if pos % 2 == 1:  # Trenn-Tag: nur Marken pflegen
+            tag = stueck or ""
+            if _HEAD_OPEN_RE.match(tag):
+                h_offen = True
+            elif _H_CLOSE_RE.match(tag):
+                h_offen = False
+            elif _LI_OPEN_RE.match(tag):
+                li_offen = True
+            elif _LI_CLOSE_RE.match(tag):
+                li_offen = False
+            elif _NAV_OPEN_RE.match(tag):
+                nav_offen = True
+            elif _NAV_CLOSE_RE.match(tag):
+                nav_offen = False
+            continue
         for zeile_html in re.split(r"\r?\n", stueck or ""):
             text = re.sub(r"\s+", " ", _html.unescape(
                 re.sub(r"<[^>]+>", " ", zeile_html or ""))).strip()
             if text:
-                out.append((text, zeile_html or ""))
+                marken = set()
+                if h_offen:
+                    marken.add("h")
+                if li_offen:
+                    marken.add("li")
+                if nav_offen:
+                    marken.add("nav")
+                out.append((text, zeile_html or "", marken))
     return out
 
 
@@ -1449,31 +1492,99 @@ def _ist_plz_zeile(text):
     return len(ort.strip(" -–—.,;:!?")) > 1
 
 
+def _ist_reine_startzeile(text):
+    """Start-Marker als alleiniger Zeilentext („Impressum:“, „Angaben gemäß § 5 TMG“)."""
+    reiter = re.sub(r"^[^a-zäöüß0-9§]+|[^a-zäöüß0-9§]+$", "", (text or "").strip().lower())
+    if reiter in ("impressum", "anbieterkennzeichnung"):
+        return True
+    if not reiter.startswith("angaben") or not _ist_block_start(reiter):
+        return False
+    return set(re.findall(r"[a-zäöüß]+", reiter)) <= _REINE_START_WORTE
+
+
+def _ist_menue_link(html, marken):
+    """Menü-Link: Zeile ist ein <a> oder steht in <li>/<nav>."""
+    if "li" in marken or "nav" in marken:
+        return True
+    h = html or ""
+    return len(_MENUE_A_TAG_RE.findall(h)) == 1 and _MENUE_A_RE.match(h) is not None
+
+
+def _ist_fett_label(html):
+    """Zeile besteht nur aus fettem Label-Text (<strong>/<b>, sonst kein Text)."""
+    h = html or ""
+    if not _FETT_TAG_RE.search(h):
+        return False
+    rest = re.sub(r"<[^>]+>", " ", _FETT_WEG_RE.sub("", h))
+    return not rest.strip()
+
+
+def _ist_standard_abschnitt(text):
+    """Standard-Abschnitt nach dem Betreiber (USt, Register, Haftung …)."""
+    low = (text or "").lower()
+    if _STOPP_STANDARD_RE.search(low):
+        return True
+    return ("verantwortlich" in low
+            and any(k in low for k in ("inhalt", "mstv", "rstv", "§ 18", "§18", "§ 55", "§55")))
+
+
+def _ist_stoppzeile(text, html, marken):
+    """Stoppzeile beendet den Block; Rollenzeilen stoppen nie."""
+    if _ROLLEN_RE.search(text or ""):
+        return False
+    if "h" in marken or _ist_fett_label(html):
+        return True
+    if _ist_standard_abschnitt(text):
+        return True
+    return _ist_agentur_label(_zeilen_text(html))
+
+
 def _betreiber_span(page_html):
-    """(Zeilen, Start, PLZ-Index) oder None ohne PLZ-Zeile."""
+    """(Zeilen, Start, PLZ-Index, Ende-exklusiv) oder None ohne PLZ-Zeile."""
     zeilen = _betreiber_zeilen(page_html)
     if not zeilen:
         return None
-    texte = [t for t, _ in zeilen]
-    start = next((i for i, t in enumerate(texte) if _ist_block_start(t)), 0)
-    plz = next((i for i in range(start, len(texte)) if _ist_plz_zeile(texte[i])), None)
-    if plz is None:
+    texte = [t for t, _, _ in zeilen]
+    plz0 = next((i for i, t in enumerate(texte) if _ist_plz_zeile(t)), None)
+    if plz0 is None:
         return None
-    return zeilen, start, plz
+    echte = [i for i in range(plz0)
+             if _ist_block_start(texte[i])
+             and ("h" in zeilen[i][2] or _ist_reine_startzeile(texte[i]))
+             and not _ist_menue_link(zeilen[i][1], zeilen[i][2])]
+    if echte:
+        start, plz = echte[-1], plz0
+    else:
+        erste = next((i for i, t in enumerate(texte)
+                      if _ist_block_start(t)
+                      and not _ist_menue_link(zeilen[i][1], zeilen[i][2])), None)
+        if erste is None:
+            start, plz = 0, plz0
+        else:
+            start = erste
+            plz = next((j for j in range(start, len(texte)) if _ist_plz_zeile(texte[j])), None)
+            if plz is None:
+                return None
+    ende = min(plz + 11, len(texte))
+    for i in range(plz + 1, ende):
+        if _ist_stoppzeile(texte[i], zeilen[i][1], zeilen[i][2]):
+            ende = i
+            break
+    return zeilen, start, plz, ende
 
 
 def _betreiber_block(page_html):
-    """Betreiber-Block als Textzeilen oder None (A1kk).
+    """Betreiber-Block als Textzeilen oder None (A1ll).
 
-    Start ab „Impressum“/„Angaben gemäß § 5“/„Anbieterkennzeichnung“, sonst ab
-    Hauptinhalt. Ende: PLZ-Zeile plus bis zu 4 Folgezeilen. Ohne PLZ-Zeile
-    kein Block, also kein Beleg.
+    Start an der letzten echten Start-Überschrift vor der PLZ-Zeile, sonst wie
+    bisher. Ende: erste Stoppzeile nach der PLZ, höchstens PLZ + 10. Ohne
+    PLZ-Zeile kein Block, also kein Beleg.
     """
     span = _betreiber_span(page_html)
     if span is None:
         return None
-    zeilen, start, plz = span
-    return [t for t, _ in zeilen[start:plz + 5]]
+    zeilen, start, _plz, ende = span
+    return [t for t, _, _ in zeilen[start:ende]]
 
 
 def _betreiber_block_html(page_html):
@@ -1481,8 +1592,8 @@ def _betreiber_block_html(page_html):
     span = _betreiber_span(page_html)
     if span is None:
         return None
-    zeilen, start, plz = span
-    return "\n".join(h for _, h in zeilen[start:plz + 5])
+    zeilen, start, _plz, ende = span
+    return "\n".join(h for _, h, _ in zeilen[start:ende])
 
 
 def _anschrift_schluessel(text):

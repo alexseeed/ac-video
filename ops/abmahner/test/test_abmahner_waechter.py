@@ -7185,8 +7185,19 @@ class A1ffGrundwahrheitFuzz(Base):
                 person() for _ in range(rnd.randint(1, 3)))
             name = rnd.choice(namen)
             # A1kk: Betreiber-Block braucht PLZ-Zeile.
-            page = (f"<html><body><p>{feld}</p>"
-                    "<p>Musterweg 9, 12345 Musterstadt</p></body></html>")
+            # A1ll: Menü vor der Überschrift, Rollenzeile bei PLZ + 5 bis + 10.
+            menue = ("<ul><li><a href=\"/start\">Start</a></li>"
+                     "<li><a href=\"/impressum\">Impressum</a></li></ul>")
+            fueller = ["Tel. 030 1111111", "Fax 030 1111112",
+                       "info@muster.example", "Mo–Fr 9–17 Uhr",
+                       "Kundendienst", "Bestellhotline",
+                       "Servicezeiten", "Anfahrt", "Parkplätze"]
+            abstand = rnd.randint(5, 10)
+            zeilen = "".join(f"<p>{x}</p>" for x in fueller[:abstand - 1])
+            page = (f"<html><body>{menue}<h1>Impressum</h1><p>{feld}</p>"
+                    "<p>Musterweg 9, 12345 Musterstadt</p>"
+                    f"{zeilen}<p>Vertretungsberechtigt: Max Muster (Inhaber)</p>"
+                    "</body></html>")
             for art, code, ref in (
                     ("feld", w._person_trifft(feld, name), ref_feld(feld, name)),
                     ("imp", w._impressum_match_zusatz(page, name, ""),
@@ -9085,6 +9096,270 @@ class A1kkBetreiberBlock(Base):
         record, _ = self._prove({"name": "Max Muster", "firma": "",
                                   "mails": [], "domains": []}, beleg=beleg)
         self.assertEqual(record["domains"], [])
+
+
+class A1llBetreiberGrenzen(Base):
+    """A1ll: Start an letzter echter Überschrift, Ende an Stoppzeile (erst rot)."""
+
+    ADRESSE_A = "Musterstraße 12, 12345 Musterstadt"
+    BETREIBER = "Ferienhof Sonnenschein, Inhaber Hans Hof, Hofweg 3, 11111 Bergen"
+    ROLLE = "Vertretungsberechtigt: Max Muster (Inhaber)"
+    MENUE = ("<div class=\"menu\"><ul>"
+             "<li><a href=\"/start\">Start</a></li>"
+             "<li><a href=\"/impressum\">Impressum</a></li>"
+             "<li><a href=\"/kontakt\">Kontakt</a></li>"
+             "</ul></div>")
+
+    def _feeder(self, zeilen):
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        if os.path.exists(feeder):
+            os.remove(feeder)
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for domain, company, lead in zeilen:
+            con.execute("INSERT INTO candidates VALUES(?,?,?)",
+                        (domain, json.dumps(company), json.dumps(lead)))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+
+    def _prove(self, person, beleg=""):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            record = w.prove_person(self.cfg, self.clients, person, beleg_text=beleg)
+        return record, buf.getvalue()
+
+    def _frank_html(self, fueller):
+        return ("<html><body><h1>Impressum</h1>"
+                "<p>Muster Waren GmbH</p>"
+                "<p>Musterstraße 12</p>"
+                "<p>12345 Musterstadt</p>"
+                "<p>Tel. 030 1111111</p>"
+                "<p>Fax 030 1111112</p>"
+                "<p></p>"
+                + "".join(f"<p>{x}</p>" for x in fueller) +
+                f"<p>{self.ROLLE}</p></body></html>")
+
+    def _basis_seite(self, domain, *bloecke):
+        innere = "".join(f"<p>{b}</p>" for b in bloecke)
+        return {f"https://{domain}":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+                f"https://{domain}/impressum":
+                f"<html><body><h1>Impressum</h1>{innere}</body></html>"}
+
+    def _menue_seite(self, domain, betreiber, nach_block):
+        return {
+            f"https://{domain}":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+            f"https://{domain}/impressum":
+                "<html><body>" + self.MENUE +
+                "<h1>Impressum</h1>"
+                f"<p>{betreiber}</p>"
+                "<p>Tel. 030 1111111</p><p>info@ferienhof.example</p>"
+                "<p>Geschäftsführer: Hans Hof</p><p>Registergericht Bergen</p>"
+                f"{nach_block}</body></html>",
+        }
+
+    def test_frank_rolle_plz_plus_fuenf_im_block(self):
+        page = self._frank_html(["info@muster-a.example", "www.muster-a.example"])
+        block = w._betreiber_block(page)
+        self.assertIsNotNone(block)
+        text = "\n".join(block)
+        for erwartet in ["Muster Waren GmbH", "Musterstraße 12", "12345 Musterstadt",
+                         "Tel. 030 1111111", "Fax 030 1111112", self.ROLLE]:
+            self.assertIn(erwartet, text)
+
+    def test_frank_partei_wird_ueber_zusatz_gesperrt(self):
+        neutral = {"first_name": "Erika", "last_name": "Beispiel"}
+        self._feeder([("muster-a.example",
+                       {"company_name": "Beispiel GmbH",
+                        "imprint_adresse": self.ADRESSE_A}, {}),
+                      ("frank-versand.example",
+                       {"company_name": "Muster Waren GmbH",
+                        "imprint_geschaeftsfuehrer": "Max Muster",
+                        "imprint_adresse": self.ADRESSE_A},
+                       dict(neutral))])
+        self.clients.pages = {
+            **self._basis_seite("muster-a.example", f"Max Muster, {self.ADRESSE_A}"),
+            "https://frank-versand.example":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+            "https://frank-versand.example/impressum":
+                self._frank_html(["info@muster-a.example", "www.muster-a.example"]),
+        }
+        record, _ = self._prove({"name": "Max Muster", "firma": "",
+                                  "mails": ["info@muster-a.example"], "domains": []})
+        self.assertEqual(record["domains"], ["frank-versand.example", "muster-a.example"])
+
+    def test_frank_stoppzeile_schliesst_rolle_aus(self):
+        for name, stopp in [("umsatzsteuer", "<p>Umsatzsteuer-ID: DE123456789</p>"),
+                            ("h2", "<h2>Hinweise</h2>")]:
+            with self.subTest(stopp=name):
+                page = ("<html><body><h1>Impressum</h1>"
+                        "<p>Muster Waren GmbH</p>"
+                        "<p>Musterstraße 12, 12345 Musterstadt</p>"
+                        "<p>Tel. 030 1111111</p>"
+                        f"{stopp}"
+                        f"<p>{self.ROLLE}</p></body></html>")
+                block = w._betreiber_block(page)
+                self.assertIsNotNone(block)
+                self.assertNotIn(self.ROLLE, "\n".join(block))
+                self.assertFalse(w._impressum_match_zusatz(page, "Max Muster", ""))
+
+    def test_zehn_zeilen_grenze(self):
+        fueller = ["Tel. 030 1111111", "Fax 030 1111112", "info@muster-a.example",
+                   "www.muster-a.example", "Mo–Fr 9–17 Uhr", "Kundendienst",
+                   "Bestellhotline", "Servicezeiten", "Anfahrt", "Parkplätze"]
+
+        def seite(n):
+            zeilen = "".join(f"<p>{x}</p>" for x in fueller[:n])
+            return ("<html><body><h1>Impressum</h1>"
+                    "<p>Muster Waren GmbH</p>"
+                    "<p>Musterstraße 12, 12345 Musterstadt</p>"
+                    f"{zeilen}<p>{self.ROLLE}</p></body></html>")
+
+        drin = w._betreiber_block(seite(9))  # Rolle bei PLZ + 10
+        self.assertIsNotNone(drin)
+        self.assertIn(self.ROLLE, "\n".join(drin))
+        draussen = w._betreiber_block(seite(10))  # Rolle bei PLZ + 11
+        self.assertIsNotNone(draussen)
+        self.assertNotIn(self.ROLLE, "\n".join(draussen))
+
+    def test_ferienhof_block_beginnt_am_h1(self):
+        seiten = self._menue_seite("ferienhof-menue.example", self.BETREIBER,
+                                   "<p>Webdesign: Beispiel Web GmbH</p>")
+        block = w._betreiber_block(seiten["https://ferienhof-menue.example/impressum"])
+        self.assertIsNotNone(block)
+        text = "\n".join(block)
+        self.assertNotIn("Start", text)
+        self.assertNotIn("Kontakt", text)
+        self.assertIn("Ferienhof Sonnenschein", text)
+
+    def test_ferienhof_menue_keine_sperre_sechs_wege(self):
+        adresse_a = "Musterweg 9, 12345 Musterstadt"
+        nach_block = ("<p>Webdesign und Fotografie: Beispiel Web GmbH, "
+                      "Geschäftsführerin: Erika Beispiel, " + adresse_a + "</p>")
+        with self.subTest(weg="alt"):
+            domain = "ferienhof-menue-alt.example"
+            self.clients.grounding = {"Beispiel": [domain]}
+            self.clients.pages = self._menue_seite(domain, self.BETREIBER, nach_block)
+            self.cfg["FEEDER_STATE_DBS"] = []
+            record, _ = self._prove({"name": "Erika Beispiel", "firma": "",
+                                      "mails": [], "domains": []},
+                                     beleg=f"Abmahnung Erika Beispiel, {adresse_a}.")
+            self.assertEqual(record["domains"], [])
+        with self.subTest(weg="zusatz"):
+            domain = "ferienhof-menue-zusatz.example"
+            self._feeder([("beispiel-web.example",
+                           {"company_name": "Beispiel Web GmbH",
+                            "imprint_adresse": adresse_a}, {}),
+                          (domain,
+                           {"company_name": "Ferienhof GmbH",
+                            "imprint_geschaeftsfuehrer": "Erika Beispiel"},
+                           {"first_name": "Hans", "last_name": "Hof"})])
+            self.clients.grounding = {}
+            self.clients.pages = {
+                **self._basis_seite("beispiel-web.example",
+                                    f"Beispiel Web GmbH, {adresse_a}"),
+                **self._menue_seite(domain, self.BETREIBER, nach_block),
+            }
+            record, _ = self._prove({"name": "Erika Beispiel",
+                                      "firma": "Beispiel Web GmbH",
+                                      "mails": ["info@beispiel-web.example"],
+                                      "domains": []})
+            self.assertEqual(record["domains"], ["beispiel-web.example"])
+        with self.subTest(weg="abmahntext"):
+            domain = "ferienhof-menue-abmahntext.example"
+            self.cfg["FEEDER_STATE_DBS"] = []
+            self.clients.grounding = {}
+            self.clients.pages = {
+                **self._basis_seite("beispiel-web.example",
+                                    f"Beispiel Web GmbH, {adresse_a}"),
+                **self._menue_seite(domain, self.BETREIBER, nach_block),
+            }
+            record, _ = self._prove({"name": "Erika Beispiel",
+                                      "firma": "Beispiel Web GmbH",
+                                      "mails": ["info@beispiel-web.example"],
+                                      "domains": [domain]})
+            self.assertEqual(record["domains"], ["beispiel-web.example"])
+        with self.subTest(weg="zweitdomain"):
+            self.set_cursor()
+            self.make_ac_db([])
+            d = "beispiel-web-menue.example"
+            self.clients.activities = [
+                act("ll1", "2026-11-02T10:00:00+01:00", "Abmahnung: Beispiel Web", "Text")]
+            self.clients.gemini = {"ll1": gemini_fall(
+                "abmahnung", person("abmahner", name="Erika Beispiel",
+                                    firma="Beispiel Web GmbH",
+                                    mails=[f"info@{d}"], domains=[d]))}
+            self.clients.pages = {
+                f"https://{d}": ("<html><body>Start "
+                                 "<a href='/impressum'>Impressum</a> "
+                                 "<a href='/kontakt'>Kontakt</a></body></html>"),
+                f"https://{d}/impressum":
+                    "<html><body><h1>Impressum</h1>"
+                    f"<p>Beispiel Web GmbH, {adresse_a}</p></body></html>",
+                f"https://{d}/kontakt":
+                    "<html><body><p>Referenz: buchung@ferienhof-menue-z.example</p></body></html>",
+                **self._menue_seite("ferienhof-menue-z.example", self.BETREIBER,
+                                    "<p>Webdesign: Beispiel Web GmbH, " + adresse_a + "</p>"),
+            }
+            self.assertEqual(w.run(self.cfg, self.clients), 0)
+            self.assertNotIn("ferienhof-menue-z.example", self.clients.blocked)
+        for weg in ("verdacht", "wiedervorlage"):
+            with self.subTest(weg=weg):
+                self.set_cursor()
+                d = os.path.join(self.tmp.name, f"export-menue-{weg}")
+                self.cfg["PARTEIEN_EXPORT_DIR"] = d
+                os.makedirs(d, exist_ok=True)
+                con = w.open_state(self.state_dir)
+                try:
+                    con.execute("DELETE FROM known_parties")
+                    con.execute("DELETE FROM verdacht_geprueft")
+                    con.execute("DELETE FROM pending_blocks")
+                    con.execute("DELETE FROM pending_video_search")
+                    con.execute("INSERT INTO meta(key,value) VALUES('verdacht_offset','0')"
+                                " ON CONFLICT(key) DO UPDATE SET value='0'")
+                    con.commit()
+                    w._bekannt_speichern(con, "erika beispiel", [],
+                                         ["beispiel-web-menue-fer.example"], "sperre")
+                finally:
+                    con.close()
+                with open(os.path.join(d, "abmahner-verdacht.jsonl"), "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"zeit": "2026-11-14T10:00:00+00:00",
+                                         "email": "info@ferienhof-menue-fer.example",
+                                         "domain": "ferienhof-menue-fer.example",
+                                         "regel": "person",
+                                         "partei": "Erika Beispiel"}) + "\n")
+                self.clients.pages = {
+                    **self._basis_seite("beispiel-web-menue-fer.example",
+                                        f"Erika Beispiel, Inhaberin, {adresse_a}"),
+                    **self._menue_seite("ferienhof-menue-fer.example",
+                                        self.BETREIBER, nach_block),
+                }
+                self.clients.blocked = []
+                self.assertEqual(w.tick(self.cfg, self.clients), 0)
+                self.assertEqual(self.clients.blocked, [])
+                if weg == "wiedervorlage":
+                    alt = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+                    con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+                    try:
+                        con.execute("UPDATE verdacht_geprueft SET geprueft_at=?", (alt,))
+                        con.commit()
+                    finally:
+                        con.close()
+                    self.assertEqual(w.tick(self.cfg, self.clients), 0)
+                    self.assertEqual(self.clients.blocked, [])
+
+    def test_start_an_letzter_ueberschrift(self):
+        page = ("<html><body><h1>Impressum</h1>"
+                "<h2>Angaben gemäß § 5 TMG</h2>"
+                "<p>Muster Waren GmbH</p>"
+                "<p>Musterstraße 12, 12345 Musterstadt</p></body></html>")
+        block = w._betreiber_block(page)
+        self.assertIsNotNone(block)
+        self.assertEqual(block[0], "Angaben gemäß § 5 TMG")
 
 
 if __name__ == "__main__":

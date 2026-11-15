@@ -5426,7 +5426,11 @@ class A1wParteienExport(Base):
 
 
 class A1wVerdacht(Base):
-    """A1w.2: Verdachtsfälle abmahner-verdacht.jsonl (erst rot)."""
+    """A1w.2: Verdachtsfälle abmahner-verdacht.jsonl (erst rot).
+
+    A1ii: belegte Fälle brauchen zusätzlich ein zweites Merkmal zur
+    belegten Domain, daher teilen sich beide Seiten die Anschrift.
+    """
 
     def _export_dir(self):
         d = os.path.join(self.tmp.name, "export")
@@ -5454,9 +5458,13 @@ class A1wVerdacht(Base):
                 "regel": regel, "partei": partei, "beleg": "Anschrift passt"}
 
     def _beleg_seiten(self, domain="verdacht-beleg.example",
-                      satz="Firma Beleg GmbH, Berlin"):
+                      satz="Firma Beleg GmbH, Musterweg 1, 12345 Berlin"):
         return {f"https://{domain}": "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
                 f"https://{domain}/impressum": f"<html><body><h1>Impressum</h1><p>{satz}</p></body></html>"}
+
+    def _bekannt_seiten(self, domain="bekannt-beleg.example",
+                        satz="Firma Beleg GmbH, Musterweg 1, 12345 Berlin"):
+        return self._beleg_seiten(domain, satz)
 
     def _stderr_tick(self):
         import io
@@ -5487,7 +5495,7 @@ class A1wVerdacht(Base):
         d = self._export_dir()
         self._seed()
         self._schreib(d, [self._fall()])
-        self.clients.pages = dict(self._beleg_seiten())
+        self.clients.pages = {**self._beleg_seiten(), **self._bekannt_seiten()}
         code, err = self._stderr_tick()
         self.assertEqual(code, 0)
         self.assertEqual(set(self.clients.blocked),
@@ -5550,7 +5558,7 @@ class A1wVerdacht(Base):
         self._schreib(d, [self._fall(email="a1w-freemail-firma@gmail.com",
                                      domain="verdacht-beleg.example",
                                      regel="firma")])
-        self.clients.pages = dict(self._beleg_seiten())
+        self.clients.pages = {**self._beleg_seiten(), **self._bekannt_seiten()}
         code, err = self._stderr_tick()
         self.assertEqual(code, 0)
         self.assertIn("verdacht-beleg.example", self.clients.blocked)
@@ -5595,7 +5603,7 @@ class A1wVerdacht(Base):
         self._seed()
         fall = self._fall()
         self._schreib(d, [fall, fall])
-        self.clients.pages = dict(self._beleg_seiten())
+        self.clients.pages = {**self._beleg_seiten(), **self._bekannt_seiten()}
         code, _ = self._stderr_tick()
         self.assertEqual(code, 0)
         self.assertEqual(len(self._geprueft()), 1)
@@ -5619,7 +5627,7 @@ class A1wVerdacht(Base):
         self.assertEqual(self._geprueft(), [])
         self.assertEqual(self.meta("verdacht_offset"), "0")
         self.clients.http_get = orig
-        self.clients.pages = dict(self._beleg_seiten())
+        self.clients.pages = {**self._beleg_seiten(), **self._bekannt_seiten()}
         code, _ = self._stderr_tick()
         self.assertEqual(code, 0)
         self.assertEqual([r[1] for r in self._geprueft()], ["gesperrt"])
@@ -5782,7 +5790,11 @@ class A1xWeitereDomains(Base):
 
 
 class A1yVerdachtWiedervorlage(Base):
-    """A1y: Verdachtsfälle ohne Beleg erneut prüfen (erst rot)."""
+    """A1y: Verdachtsfälle ohne Beleg erneut prüfen (erst rot).
+
+    A1ii: belegte Fälle brauchen zusätzlich ein zweites Merkmal zur
+    belegten Domain, daher teilen sich beide Seiten die Anschrift.
+    """
 
     def _export_dir(self):
         d = os.path.join(self.tmp.name, "export")
@@ -5810,9 +5822,13 @@ class A1yVerdachtWiedervorlage(Base):
                 "regel": regel, "partei": partei, "beleg": "Anschrift passt"}
 
     def _beleg_seiten(self, domain="verdacht-beleg.example",
-                      satz="Firma Beleg GmbH, Berlin"):
+                      satz="Firma Beleg GmbH, Musterweg 1, 12345 Berlin"):
         return {f"https://{domain}": "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
                 f"https://{domain}/impressum": f"<html><body><h1>Impressum</h1><p>{satz}</p></body></html>"}
+
+    def _bekannt_seiten(self, domain="bekannt-beleg.example",
+                        satz="Firma Beleg GmbH, Musterweg 1, 12345 Berlin"):
+        return self._beleg_seiten(domain, satz)
 
     def _stderr_tick(self):
         import io
@@ -5848,7 +5864,10 @@ class A1yVerdachtWiedervorlage(Base):
         self.assertEqual([r[1] for r in self._zeilen()], ["unbekannte_partei"])
         self.assertEqual(self.clients.blocked, [])
         self._seed("firma spaet", (), ("bekannt-spaet.example",))
-        self.clients.pages = dict(self._beleg_seiten("spaet-beleg.example", "Firma Spaet GmbH, Berlin"))
+        self.clients.pages = {**self._beleg_seiten("spaet-beleg.example",
+                                                          "Firma Spaet GmbH, Musterweg 1, 12345 Berlin"),
+                                      **self._bekannt_seiten("bekannt-spaet.example",
+                                                             "Firma Spaet GmbH, Musterweg 1, 12345 Berlin")}
         code, _ = self._stderr_tick()
         self.assertEqual(code, 0)
         rows = self._zeilen()
@@ -5868,7 +5887,9 @@ class A1yVerdachtWiedervorlage(Base):
         self.assertEqual(code, 0)
         self.assertEqual([r[1] for r in self._zeilen()], ["kein_beleg"])
         schluessel = self._zeilen()[0][0]
-        self.clients.pages = dict(self._beleg_seiten("kein7.example", "Firma Beleg GmbH, Berlin"))
+        self.clients.pages = {**self._beleg_seiten("kein7.example",
+                                                          "Firma Beleg GmbH, Musterweg 1, 12345 Berlin"),
+                                      **self._bekannt_seiten()}
         frisch = (datetime.now(timezone.utc) - timedelta(days=6, hours=23)).isoformat()
         self._stempel_setzen(schluessel, frisch)
         code, _ = self._stderr_tick()
@@ -5915,7 +5936,7 @@ class A1yVerdachtWiedervorlage(Base):
         d = self._export_dir()
         self._seed()
         self._schreib(d, [self._fall()])
-        self.clients.pages = dict(self._beleg_seiten())
+        self.clients.pages = {**self._beleg_seiten(), **self._bekannt_seiten()}
         code, _ = self._stderr_tick()
         self.assertEqual(code, 0)
         self.assertEqual([r[1] for r in self._zeilen()], ["gesperrt"])
@@ -7857,6 +7878,141 @@ class A1hhAusgeschlosseneDomains(Base):
             {"name": "Max Muster", "firma": "", "mails": [], "domains": ["a.example"]})
         self.assertEqual(zweit, [])
         self.assertEqual(fragen, [])
+
+
+class A1iiVerdachtStreng(Base):
+    """A1ii: Verdacht nur mit Name+Rolle/Firmenkern plus zweitem Merkmal (erst rot)."""
+
+    ADRESSE_A = "Musterweg 1, 12345 Berlin"
+    ADRESSE_B = "Anderer Weg 9, 67890 Hamburg"
+
+    def _export_dir(self):
+        d = os.path.join(self.tmp.name, "export")
+        self.cfg["PARTEIEN_EXPORT_DIR"] = d
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _seed(self, norm, domains):
+        con = w.open_state(self.state_dir)
+        try:
+            w._bekannt_speichern(con, norm, [], list(domains), "sperre")
+        finally:
+            con.close()
+
+    def _seiten(self, domain, satz):
+        return {f"https://{domain}": "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+                f"https://{domain}/impressum": f"<html><body><h1>Impressum</h1><p>{satz}</p></body></html>"}
+
+    def _schreib(self, d, partei, email, domain, regel):
+        with open(os.path.join(d, "abmahner-verdacht.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"zeit": "2026-11-14T10:00:00+00:00", "email": email,
+                                 "domain": domain, "regel": regel, "partei": partei}) + "\n")
+
+    def _tick(self):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = w.tick(self.cfg, self.clients)
+        return code, buf.getvalue()
+
+    def _zeilen(self):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT schluessel, ergebnis FROM verdacht_geprueft").fetchall()
+        finally:
+            con.close()
+
+    def _stempel_alt(self, schluessel, tage=8):
+        alt = (datetime.now(timezone.utc) - timedelta(days=tage)).isoformat()
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            con.execute("UPDATE verdacht_geprueft SET geprueft_at=? WHERE schluessel=?",
+                        (alt, schluessel))
+            con.commit()
+        finally:
+            con.close()
+
+    def test_namensvetter_mit_rolle_ohne_zweites_merkmal_keine_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed("max muster", ["belegt-ii.example"])
+        self._schreib(d, "Max Muster", "info@vetter-ii.example", "vetter-ii.example", "person")
+        self.clients.pages = {
+            **self._seiten("belegt-ii.example",
+                           f"Max Muster, Inhaber, {self.ADRESSE_A}, Tel. 030 1111111, "
+                           "info@belegt-ii.example"),
+            **self._seiten("vetter-ii.example",
+                           f"Vetter AG, Vorstand: Max Muster, {self.ADRESSE_B}, "
+                           "Tel. 040 2222222, info@vetter-ii.example"),
+        }
+        code, _ = self._tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["kein_beleg"])
+        self.assertEqual(self.clients.blocked, [])
+        # Wiedervorlage nach 7 Tagen: weiter kein Beleg, keine Sperre
+        self._stempel_alt(self._zeilen()[0][0])
+        code, _ = self._tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["kein_beleg"])
+        self.assertEqual(self.clients.blocked, [])
+
+    def test_agentur_nennung_keine_sperre_trotz_gleicher_anschrift(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed("erika beispiel", ["belegt-agentur.example"])
+        self._schreib(d, "Erika Beispiel", "info@fremd-ii.example", "fremd-ii.example", "person")
+        self.clients.pages = {
+            **self._seiten("belegt-agentur.example",
+                           f"Erika Beispiel, Inhaberin, {self.ADRESSE_A}"),
+            "https://fremd-ii.example":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+            "https://fremd-ii.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Fremd GmbH, {self.ADRESSE_A}, Geschäftsführerin Erika Fremd</p>"
+                "<p>Webdesign, Programmierung & Umsetzung: Erika Beispiel, Berlin</p>"
+                "</body></html>",
+        }
+        code, _ = self._tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["kein_beleg"])
+        self.assertEqual(self.clients.blocked, [])
+
+    def test_gleiche_anschrift_wird_gesperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed("firma beleg", ["bekannt-ii.example"])
+        self._schreib(d, "Firma Beleg", "info@verdacht-ii.example",
+                      "verdacht-ii.example", "firma")
+        self.clients.pages = {
+            **self._seiten("bekannt-ii.example", f"Firma Beleg GmbH, {self.ADRESSE_A}"),
+            **self._seiten("verdacht-ii.example", f"Firma Beleg GmbH, {self.ADRESSE_A}"),
+        }
+        code, _ = self._tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["gesperrt"])
+        self.assertEqual(set(self.clients.blocked),
+                         {"verdacht-ii.example", "info@verdacht-ii.example"})
+
+    def test_person_mit_rolle_und_anschrift_wird_gesperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed("max muster", ["belegt-person.example"])
+        self._schreib(d, "Max Muster", "info@person-ii.example", "person-ii.example", "person")
+        self.clients.pages = {
+            **self._seiten("belegt-person.example", f"Max Muster, Inhaber, {self.ADRESSE_A}"),
+            **self._seiten("person-ii.example",
+                           f"Geschäftsführer: Max Muster, {self.ADRESSE_A}"),
+        }
+        code, _ = self._tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["gesperrt"])
+        self.assertEqual(set(self.clients.blocked),
+                         {"person-ii.example", "info@person-ii.example"})
 
 
 if __name__ == "__main__":

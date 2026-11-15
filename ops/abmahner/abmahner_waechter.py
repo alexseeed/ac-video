@@ -3315,18 +3315,29 @@ def _verdacht_fehler(con, schluessel, log_key, err):
     return count >= 3
 
 
-def _verdacht_belegt(cfg, clients, con, norm, bekannte_domains, domain):
-    _, fund = _impressum_seiten_urls(clients, domain)
-    if any(_impressum_match(page, norm, norm) for _, page in fund):
-        return True
-    for d in bekannte_domains or []:
-        d_norm = _norm_domain(d)
-        if not d_norm or d_norm == domain:
-            continue
-        _, d_finale = _zweit_quellseiten(clients, d_norm)
-        if _ist_zweitdomain(cfg, clients, d_norm, domain, norm, norm, d_finale, con):
-            return True
-    return False
+def _verdacht_belegt(cfg, clients, con, norm, bekannte_domains, domain, regel):
+    """Strenger Verdachts-Beleg: Name mit Rolle bzw. Firmenkern plus zweites Merkmal."""
+    _, seiten = _impressum_seiten(clients, domain)
+    if regel == "person":
+        name, firma = norm, ""
+    elif regel == "firma":
+        name, firma = "", norm
+    else:  # anschrift: Partei kann Person oder Firma sein
+        name, firma = norm, norm
+    if not any(_alt_a_regel(seite, name, firma) for seite in seiten):
+        return False
+    _, ohne_raus = _ohne_ausgeschlossene([], bekannte_domains or [],
+                                         _ausgeschlossen_fuer(con, norm))
+    belegt = {_norm_domain(d) for d in ohne_raus} - {"", domain}
+    if not belegt:
+        return False
+    belegt_seiten = []
+    for stamm in sorted(belegt):
+        belegt_seiten += _impressum_seiten(clients, stamm)[1]
+    feeder_a = set()
+    for adresse in _feeder_adressen(cfg, belegt):
+        feeder_a |= _anschrift_schluessel(adresse)
+    return _zusatz_zweitmerkmal(domain, seiten, firma, belegt, belegt_seiten, feeder_a)
 
 
 def _verdacht_pruefen(cfg, clients, con, norm, email_raw, domain_raw, regel, zeit):
@@ -3346,7 +3357,7 @@ def _verdacht_pruefen(cfg, clients, con, norm, email_raw, domain_raw, regel, zei
             or _domain_verworfen(cfg, clients, domain, con)
             or domain in _ausgeschlossen_fuer(con, norm)):
         return "verworfen", None
-    if not _verdacht_belegt(cfg, clients, con, norm, bekannte_d, domain):
+    if not _verdacht_belegt(cfg, clients, con, norm, bekannte_d, domain, regel):
         return "kein_beleg", None
     mails = []
     if email_raw:

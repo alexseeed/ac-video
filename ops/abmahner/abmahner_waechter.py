@@ -60,7 +60,7 @@ FREEMAIL = {"gmail.com", "googlemail.com", "gmx.de", "gmx.net", "gmx.at", "gmx.c
             "outlook.com", "live.de", "live.com", "yahoo.de", "yahoo.com",
             "icloud.com", "me.com", "mac.com", "aol.de", "aol.com", "proton.me",
             "protonmail.com", "posteo.de", "mailbox.org", "freenet.de", "arcor.de",
-            "bluewin.ch", "gmx.li", "chello.at"}
+            "bluewin.ch", "gmx.li", "chello.at", "email.de"}
 PLATFORM_HOSTS = {"cal.meetergo.com"}
 PLATFORM_RE = re.compile(r"wixsite|jimdo|weebly|blogspot|webnode|business\.site|godaddysites|wordpress\.com|typepad")
 TITLE_TOKENS = {"dr", "prof", "herr", "frau", "dipl", "ing", "mba", "ll", "m",

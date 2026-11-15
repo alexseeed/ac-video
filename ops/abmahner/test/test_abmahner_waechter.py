@@ -987,6 +987,11 @@ class A1bPlattform(Base):
 
 
 class A1bFreemail(Base):
+    def test_email_de_ist_freemail(self):
+        # 15.11.: email.de (WEB.DE/1&1) ist öffentlicher Anbieter, nie Domain einer Partei
+        self.assertIn("email.de", w.FREEMAIL)
+        self.assertTrue(w._domain_verworfen(self.cfg, None, "email.de"))
+
     def test_freemail_sucht_keine_kandidaten(self):
         self.set_cursor()
         self.make_ac_db([])

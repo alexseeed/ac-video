@@ -195,6 +195,9 @@ def open_state(state_dir):
         norm_partei TEXT NOT NULL, domain TEXT NOT NULL,
         grund TEXT NOT NULL DEFAULT '', since TEXT NOT NULL DEFAULT '',
         PRIMARY KEY(norm_partei, domain))""")
+    if con.execute("SELECT value FROM meta WHERE key='a1jj_zweit_cache_streng'").fetchone() is None:
+        con.execute("DELETE FROM zweitdomain_cache")  # lockere Altergebnisse verwerfen
+        con.execute("INSERT INTO meta(key,value) VALUES('a1jj_zweit_cache_streng','1')")
     con.commit()
     return con
 
@@ -1011,16 +1014,22 @@ def _zweit_cache_schreiben(con, d, z, is_zweit):
 
 
 def _ist_zweitdomain(cfg, clients, d, z, name, firma, d_finale, con):
-    """Zweitdomain-Beleg (7-Tage-Cache): Namensmatch oder gleiche Impressum-URL."""
+    """Zweitdomain-Beleg (7-Tage-Cache): streng wie die Zusatzsuche oder gleiche Impressum-URL."""
     conn = con if con is not None else open_state(cfg["STATE_DIR"])
     try:
         cached = _zweit_cache_lesen(conn, d, z)
         if cached is not None:
             return cached
         _, fund = _impressum_seiten_urls(clients, z)
-        if any(_impressum_match(page, name, firma) for _, page in fund):
-            _zweit_cache_schreiben(conn, d, z, True)
-            return True
+        seiten = [page for _, page in fund]
+        if any(_alt_a_regel(seite, name, firma) for seite in seiten):
+            belegt_seiten = _impressum_seiten(clients, d)[1]
+            schluessel = set()
+            for adresse in _feeder_adressen(cfg, {d}):
+                schluessel |= _anschrift_schluessel(adresse)
+            if _zusatz_zweitmerkmal(z, seiten, name, firma, {d}, belegt_seiten, schluessel):
+                _zweit_cache_schreiben(conn, d, z, True)
+                return True
         if d_finale and any(_http_final(clients, url) in d_finale for url, _ in fund):
             _zweit_cache_schreiben(conn, d, z, True)
             return True
@@ -1288,39 +1297,74 @@ def _person_trifft(feld, name):
                for gruppe in _PERSON_TRENNER.split(_ohne_gender_sep(feld)))
 
 
-_AGENTUR_MARKEN = ("webdesign", "umsetzung", "realisation", "realisierung",
-                   "gestaltung", "design & entwicklung",
-                   "design und entwicklung", "programmierung",
-                   "website erstellt von", "website erstellt durch",
-                   "webseite erstellt von", "webseite erstellt durch",
-                   "konzept & design", "made by", "website by")
-_AGENTUR_RES = tuple(re.compile(re.escape(m) + r"(?![a-zäöüß0-9])") for m in _AGENTUR_MARKEN)
+_AGENTUR_SEP_RE = re.compile(r":|\bby\b|\bvon\b|\bdurch\b")
+_AGENTUR_PHRASE_RE = re.compile(r"\b(made|powered|website|webseite|homepage|site)\s+by\b")
+_AGENTUR_STAMM_RE = re.compile(
+    r"(?<![a-zäöüß0-9])(?:web\s?-?|internet\s?-?|online\s?-?|homepage\s?-?|website\s?-?|webseite\s?-?)?"
+    r"(?:design|gestaltung|programmierung|umsetzung|umgesetzt|realisation|realisierung|realisiert"
+    r"|erstellt|erstellung|entwicklung|entwickelt|agentur|made|powered)(?![a-zäöüß0-9])")
+_AGENTUR_REST_RE = re.compile(r"^[\s.,;:!?|/()\-–—\"“”„'’]*$")
 _BLOCK_TAG_RE = re.compile(r"(?is)</?(?:p|div|section|article|li|ul|ol|br|hr|h[1-6]|header|footer|table|tr|td)[^>]*>")
 _BLOCK_SPLIT_RE = re.compile(r"(?is)(</?(?:p|div|section|article|li|ul|ol|br|hr|h[1-6]|header|footer|table|tr|td)[^>]*>)")
+_BLOCK_SPLIT_OHNE_BR_RE = re.compile(r"(?is)(</?(?:p|div|section|article|li|ul|ol|hr|h[1-6]|header|footer|table|tr|td)[^>]*>)")
+_BR_SPLIT_RE = re.compile(r"(?i)(<br[^>]*>)")
 _HEAD_OPEN_RE = re.compile(r"(?i)<h[1-6](\s[^>]*)?>")
 _TELEFON_RE = re.compile(r"(?:\+49|0049|0)[\d\s\-/()]{6,}\d")
-_ANSCHRIFT_RE = re.compile(r"([a-zäöüß0-9]+)\s+(\d+\s?[a-z]?)\s+(\d{5})(?![0-9])")
+_AZ_RE = re.compile(r"(?i)\b(az|aktenzeichen)\.?[\d\s/\-.]*\d")
+_HAUSNR_PLZ_RE = re.compile(r"(\d+)\s?([a-z]?)[\s,;:\-–—/]*(\d{5})(?![0-9])")
+_SATZZEICHEN_RE = re.compile(r"[.,;:!?()\[\]{}<>\"'“”„‚‘»«–—\-/\n]+")
 _PLZ_ORT_RE = re.compile(r"(\d{5})\s+([a-zäöüß][a-zäöüß\-]*)")
 
 
-def _ohne_agentur_abschnitte(html_text):
-    """Impressum ohne Agentur-Abschnitte (nur Zusatzsuche).
+def _ist_agentur_label(text):
+    """Agentur-Label: Marke am Ende des Label-Teils (vor „:“, „by“, „von“, „durch“).
 
-    Ein Block, der mit einer Agentur-Marke beginnt, zählt nicht als Beleg;
-    eine Marke in einer Überschrift gilt bis zur nächsten Überschrift.
+    Firmennamen mit Rechtsform („Webdesign Muster e.K.“) und Sachüberschriften
+    ohne Label-Form („Umsetzung der Informationspflichten“) zählen nie.
     """
+    text = (text or "").lower()
+    if not text.strip():
+        return False
+    if _AGENTUR_PHRASE_RE.search(text):
+        return True  # „Website by …“ ist immer ein Nachweis
+    label = _AGENTUR_SEP_RE.split(text, maxsplit=1)[0]
+    for treffer in _AGENTUR_STAMM_RE.finditer(label):
+        if _AGENTUR_REST_RE.match(label[treffer.end():]):
+            worte = _words(label)
+            if any(len(wort) > 1 and wort in LEGAL_TOKENS for wort in worte):
+                return False  # Firmenname mit Rechtsform
+            if _contains_sequence(worte, ["e", "k"]):
+                return False
+            return True
+    return False
+
+
+def _zeilen_text(stueck):
+    """Tag-freier, kleingeschriebener Zeilentext für die Label-Prüfung."""
     import html as _html
-    out, schlucken, ueberschrift = [], False, False
-    for stueck in _BLOCK_SPLIT_RE.split(html_text or ""):
+    text = re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", stueck or ""))).strip().lower()
+    return re.sub(r"^[^a-zäöüß0-9]+", "", text)
+
+
+def _ohne_agentur_abschnitte(html_text):
+    """Impressum ohne Agentur-Abschnitte.
+
+    Ab der Marken-Zeile gilt der Rest des umschließenden Blocks nicht als Beleg
+    („<br>“ beendet den Abschnitt nicht); ein reiner Label-Block schluckt
+    zusätzlich den direkt folgenden Block; eine Marke in einer Überschrift gilt
+    bis zur nächsten Überschrift.
+    """
+    out, schlucken, ueberschrift, naechster_weg = [], False, False, False
+    for stueck in _BLOCK_SPLIT_OHNE_BR_RE.split(html_text or ""):
         if _BLOCK_TAG_RE.fullmatch(stueck or ""):
             out.append(stueck)
             ueberschrift = _HEAD_OPEN_RE.match(stueck) is not None
             continue
-        text = re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", stueck))).strip().lower()
-        text = re.sub(r"^[^a-zäöüß0-9]+", "", text)
-        if any(rx.match(text) for rx in _AGENTUR_RES):
-            schlucken = ueberschrift
-            ueberschrift = False
+        if naechster_weg:
+            if (stueck or "").strip():
+                naechster_weg, ueberschrift = False, False
+                continue  # Folgeblock des reinen Labels
+            out.append(stueck)
             continue
         if schlucken:
             if ueberschrift:
@@ -1328,18 +1372,41 @@ def _ohne_agentur_abschnitte(html_text):
             else:
                 ueberschrift = False
                 continue
+        teile = _BR_SPLIT_RE.split(stueck or "")
+        label_idx = next((k for k in range((len(teile) + 1) // 2)
+                          if _ist_agentur_label(_zeilen_text(teile[2 * k]))), None)
+        if label_idx is None:
+            ueberschrift = False
+            out.append(stueck)
+            continue
+        if ueberschrift:
+            schlucken, ueberschrift = True, False
+            continue
+        behalten = teile[:label_idx * 2]
+        while behalten and _BR_SPLIT_RE.fullmatch(behalten[-1] or ""):
+            behalten.pop()
+        if "".join(behalten).strip():
+            out.append("".join(behalten))
+        elif all(not _zeilen_text(teile[2 * k]) for k in range(label_idx + 1, (len(teile) + 1) // 2)):
+            rest = _AGENTUR_SEP_RE.split(_zeilen_text(teile[2 * label_idx]), maxsplit=1)
+            if len(rest) < 2 or _AGENTUR_REST_RE.match(rest[1]):
+                naechster_weg = True  # reiner Label-Block
         ueberschrift = False
-        out.append(stueck)
     return "".join(out)
 
 
 def _anschrift_schluessel(text):
-    """Anschrift-Schlüssel „letztes Straßenwort nummer plz“ aus Text."""
+    """Anschrift-Schlüssel „straße … nummer plz“ aus Text (alle Straßenwörter)."""
     roh = _strip_tags(text) if "<" in (text or "") else (text or "")
+    roh = (roh or "").lower()
     out = set()
-    for treffer in _ANSCHRIFT_RE.finditer(_anschrift_norm(roh)):
-        nummer = re.sub(r"\s+", "", treffer.group(2))
-        out.add(f"{treffer.group(1)} {nummer} {treffer.group(3)}")
+    for treffer in _HAUSNR_PLZ_RE.finditer(roh):
+        nummer = treffer.group(1) + treffer.group(2)
+        stueck = _SATZZEICHEN_RE.split(roh[:treffer.start()])[-1]
+        worte = [wort for wort in stueck.split() if wort]
+        if not worte:
+            continue
+        out.add(f"{' '.join(worte)} {nummer} {treffer.group(3)}")
     return out
 
 
@@ -1363,6 +1430,7 @@ def _telefon_norm(roh):
 
 def _telefone_im_text(text):
     roh = _strip_tags(text) if "<" in (text or "") else (text or "")
+    roh = _AZ_RE.sub(" ", roh or "")  # Aktenzeichen („Az. 0815/2026“) ist kein Telefon
     return {norm for norm in (_telefon_norm(m.group(0)) for m in _TELEFON_RE.finditer(roh or ""))
             if norm}
 
@@ -1444,15 +1512,79 @@ def _alt_a_regel(seite, name, firma):
     return ""
 
 
-def _alt_merkmale(seiten):
-    """(Anschrift-Schlüssel inkl. PLZ-Ort, Telefone) gefilterter Impressum-Seiten."""
-    anschrift, telefone = set(), set()
+_STANDARD_BLOCK_RE = re.compile(r"schlichtung|streitbeileg|hoster|hosting|kammer|aufsicht"
+                                 r"|berufshaftpflicht|datenschutzbeauftragt")
+
+
+def _ist_standard_block(text):
+    """Geteilter Standardtext (Schlichtung, Hoster, Kammer …) zählt nie als Merkmal."""
+    return _STANDARD_BLOCK_RE.search((text or "").lower()) is not None
+
+
+_ABSCHNITT_SPLIT_RE = re.compile(r"(?is)(<h[1-6](?:\s[^>]*)?>.*?</h[1-6]\s*>|<h[1-6](?:\s[^>]*)?>)")
+_HEADING_TEXT_RE = re.compile(r"(?is)<h[1-6](?:\s[^>]*)?>([^<]*)")
+
+
+def _abschnitte(seite):
+    """Abschnitte einer Seite: je Überschrift einer (ohne Überschrift: einer)."""
+    teile = _ABSCHNITT_SPLIT_RE.split(seite or "")
+    out = []
+    if teile and _strip_tags(teile[0]).strip():
+        out.append(teile[0])
+    for k in range(1, len(teile), 2):
+        abschnitt = teile[k] + (teile[k + 1] if k + 1 < len(teile) else "")
+        if _strip_tags(abschnitt).strip():
+            out.append(abschnitt)
+    return out
+
+
+def _ohne_standard_bloecke(html_text):
+    """Abschnitt ohne Standardblöcke (Tags bleiben für Links erhalten)."""
+    out = []
+    for stueck in _BLOCK_SPLIT_OHNE_BR_RE.split(html_text or ""):
+        if _BLOCK_TAG_RE.fullmatch(stueck or ""):
+            out.append(stueck)
+            continue
+        if _ist_standard_block(_strip_tags(stueck)):
+            continue
+        out.append(stueck)
+    return "".join(out)
+
+
+def _treffer_abschnitte(seite, name, firma, mit_rolle):
+    """Abschnitte mit Namens-/Firmentreffer (ohne Agentur, ohne Standardblöcke)."""
+    out = []
+    for abschnitt in _abschnitte(_ohne_agentur_abschnitte(seite)):
+        kopf = _HEADING_TEXT_RE.search(abschnitt)
+        if kopf and _ist_standard_block(_strip_tags(kopf.group(1))):
+            continue  # als Ganzes ein Standardabschnitt
+        rest = _ohne_standard_bloecke(abschnitt)
+        if not _strip_tags(rest).strip():
+            continue
+        if mit_rolle:
+            if _alt_a_regel(rest, name, firma):
+                out.append(rest)
+        elif _impressum_match_zusatz(rest, name, firma):
+            out.append(rest)
+    return out
+
+
+def _alt_merkmale(seiten, name, firma):
+    """(Anschrift, PLZ-Ort, Telefone) aus den Treffer-Abschnitten der Seiten."""
+    anschrift, plz_ort, telefone = set(), set(), set()
     for seite in seiten:
-        gefiltert = _ohne_agentur_abschnitte(seite)
-        anschrift |= _anschrift_schluessel(gefiltert)
-        anschrift |= _plz_ort_schluessel(gefiltert)
-        telefone |= _telefone_im_text(gefiltert)
-    return anschrift, telefone
+        for abschnitt in _treffer_abschnitte(seite, name, firma, True):
+            anschrift |= _anschrift_schluessel(abschnitt)
+            plz_ort |= _plz_ort_schluessel(abschnitt)
+            telefone |= _telefone_im_text(abschnitt)
+    return anschrift, plz_ort, telefone
+
+
+def _hat_alt_verdacht(con, norm):
+    """True, wenn für die Partei ein Alt-Verdacht in der Wiedervorlage liegt."""
+    entflohen = norm.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return con.execute("SELECT 1 FROM verdacht_geprueft WHERE schluessel LIKE ? ESCAPE '\\'",
+                       (entflohen + "||%",)).fetchone() is not None
 
 
 def _alt_verdacht_merken(cfg, con, norm, partei, domain, regel):
@@ -1767,20 +1899,26 @@ def _bekannt_speichern(con, norm, mails, domains, quelle):
     con.commit()
 
 
-def _zusatz_zweitmerkmal(kandidat, seiten, firma, belegt, belegt_seiten, feeder_a):
-    """Zweites Merkmal a–e der Zusatzsuche: True heißt sperren."""
+def _zusatz_zweitmerkmal(kandidat, seiten, name, firma, belegt, belegt_seiten, feeder_a):
+    """Zweites Merkmal a–e der Zusatzsuche: True heißt sperren.
+
+    Anschrift, Telefon, Mail-Domains und Links zählen nur aus dem Abschnitt mit
+    dem Namens- oder Firmentreffer, auf Kandidaten- und auf belegter Seite.
+    """
     kand_a, kand_t, kand_m, kand_l = set(), set(), set(), set()
     for page in seiten:
-        kand_a |= _anschrift_schluessel(page)
-        kand_t |= _telefone_im_text(page)
-        kand_m |= _mail_domains(page)
-        kand_l |= _link_hosts(page)
+        for abschnitt in _treffer_abschnitte(page, name, firma, False):
+            kand_a |= _anschrift_schluessel(abschnitt)
+            kand_t |= _telefone_im_text(abschnitt)
+            kand_m |= _mail_domains(abschnitt)
+            kand_l |= _link_hosts(abschnitt)
     bel_a, bel_t, bel_m, bel_l = set(), set(), set(), set()
     for page in belegt_seiten:
-        bel_a |= _anschrift_schluessel(page)
-        bel_t |= _telefone_im_text(page)
-        bel_m |= _mail_domains(page)
-        bel_l |= _link_hosts(page)
+        for abschnitt in _treffer_abschnitte(page, name, firma, False):
+            bel_a |= _anschrift_schluessel(abschnitt)
+            bel_t |= _telefone_im_text(abschnitt)
+            bel_m |= _mail_domains(abschnitt)
+            bel_l |= _link_hosts(abschnitt)
     if kand_a & (bel_a | feeder_a):  # a) gleiche Anschrift
         return True
     if kand_t & bel_t:  # b) gleiche Telefonnummer
@@ -1801,6 +1939,34 @@ def _zusatz_zweitmerkmal(kandidat, seiten, firma, belegt, belegt_seiten, feeder_
     return False
 
 
+def _beleg_merkmale(beleg_text, name, firma):
+    """(Anschrift-Schlüssel, Telefone) nur aus Beleg-Zeilen mit Name oder Firma.
+
+    Kanzlei-Briefkopf, eigene Anschrift und Aktenzeichen zählen nicht.
+    """
+    n = [wort for wort in _name_worte(name) if len(wort) > 1]
+    fkern = _firma_core_feeder(firma) if firma else ""
+    anschrift, telefone = set(), set()
+    # Satzende nur vor Großbuchstaben und nie nach Initialen („e.K.“, „Max M. Muster“).
+    for stueck in re.split(r"\n|(?<!\b[A-ZÄÖÜ])[.!?]+(?=\s+[A-ZÄÖÜ])", beleg_text or ""):
+        worte = _words(stueck)
+        if not worte:
+            continue
+        if any(marke in stueck.lower() for marke in WIR_MARKEN):
+            continue
+        if firma and (_firma_kern_trifft(firma, worte)
+                      or (fkern and _firma_kern_trifft(firma, worte, fkern))):
+            pass  # Firmenkern auch ohne Rechtsform („Muster Werbemittel“ ohne „e.K.“)
+        elif n and all(wort in set(_person_worte(stueck)) for wort in n):
+            pass
+        else:
+            continue
+        anschrift |= _anschrift_schluessel(stueck)
+        anschrift |= _plz_ort_schluessel(stueck)
+        telefone |= _telefone_im_text(stueck)
+    return anschrift, telefone
+
+
 def prove_person(cfg, clients, person, con=None, beleg_text="", dry_run=False):
     """Belegte Mails/Domains einer Gemini-Person plus Kandidaten-Nachweis."""
     name, firma = person.get("name") or "", person.get("firma") or ""
@@ -1810,11 +1976,10 @@ def prove_person(cfg, clients, person, con=None, beleg_text="", dry_run=False):
     norm_partei = _norm_party(person)
     ausgeschlossen = _ausgeschlossene_menge(cfg, con, norm_partei)
     mails = _clean_mails(person.get("mails"), cfg, clients, con)
-    mails, _ = _ohne_ausgeschlossene(mails, [], ausgeschlossen)
     bekannt_mails, bekannt_domains, bekannt = _bekannte_werte(cfg, name, firma, con, clients)
     if bekannt:
         mails = sorted(set(mails) | set(bekannt_mails))
-        mails, domains = _ohne_ausgeschlossene(mails, bekannt_domains, ausgeschlossen)
+        _, domains = _ohne_ausgeschlossene([], bekannt_domains, ausgeschlossen)
         domains = set(domains)
         for mail in mails:
             dom = _norm_domain(mail.rsplit("@", 1)[1])
@@ -1895,41 +2060,43 @@ def prove_person(cfg, clients, person, con=None, beleg_text="", dry_run=False):
                 regel = _alt_a_regel(seite, name, firma)
                 if regel:
                     break
-            anschrift, telefone = _alt_merkmale(seiten) if regel else (set(), set())
-            alt.append((domain, quelle, seiten, regel, anschrift, telefone))
+            anschrift, plz, telefone = _alt_merkmale(seiten, name, firma) \
+                if regel else (set(), set(), set())
+            alt.append((domain, quelle, seiten, regel, anschrift, plz, telefone))
             continue
         elif domain in zusatz_domains:
             treffer = any(_impressum_match_zusatz(page, name, firma) for page in seiten)
-            if not treffer:
-                ok = False
-            else:
-                if belegt_cache is None:
-                    gefundene = []
-                    for stamm in sorted(belegt):
-                        gefundene += _impressum_seiten(clients, stamm)[1]
-                    schluessel = set()
-                    for adresse in _feeder_adressen(cfg, belegt):
-                        schluessel |= _anschrift_schluessel(adresse)
-                    belegt_cache = (gefundene, schluessel)
-                ok = _zusatz_zweitmerkmal(domain, seiten, firma, belegt, *belegt_cache)
-                if not ok:
-                    print("abmahner-waechter: Zusatz-Verdacht ohne zweites Merkmal: "
-                          f"{_norm_party({'name': name, 'firma': firma})} {domain}",
-                          file=sys.stderr)
+            art = "Zusatz"
+        else:  # Abmahntext-Domain: streng mit zweitem Merkmal wie die Zusatzsuche
+            treffer = any(_alt_a_regel(seite, name, firma) for seite in seiten)
+            art = "Abmahntext"
+        if not treffer:
+            ok = False
         else:
-            ok = any(_impressum_match(page, name, firma) for page in seiten)
+            if belegt_cache is None:
+                gefundene = []
+                for stamm in sorted(belegt):
+                    gefundene += _impressum_seiten(clients, stamm)[1]
+                schluessel = set()
+                for adresse in _feeder_adressen(cfg, belegt):
+                    schluessel |= _anschrift_schluessel(adresse)
+                belegt_cache = (gefundene, schluessel)
+            ok = _zusatz_zweitmerkmal(domain, seiten, name, firma, belegt, *belegt_cache)
+            if not ok:
+                print(f"abmahner-waechter: {art}-Verdacht ohne zweites Merkmal: "
+                      f"{_norm_party({'name': name, 'firma': firma})} {domain}",
+                      file=sys.stderr)
         sinnvoll = ok or any(_impressum_sinnvoll(page, name, firma) for page in seiten)
         checked.append({"domain": domain, "quelle": quelle, "belegt": ok, "sinnvoll": sinnvoll})
         if ok:
             domains.add(domain)
     if alt_weg:
-        beleg_a = _anschrift_schluessel(beleg_text) | _plz_ort_schluessel(beleg_text)
-        beleg_t = _telefone_im_text(beleg_text)
-        for i, (domain, quelle, seiten, regel, anschrift, telefone) in enumerate(alt):
+        beleg_a, beleg_t = _beleg_merkmale(beleg_text, name, firma)
+        for i, (domain, quelle, seiten, regel, anschrift, plz, telefone) in enumerate(alt):
             ok = bool(regel) and bool(
-                (anschrift & beleg_a) or (telefone & beleg_t)
+                (anschrift & beleg_a) or (plz & beleg_a) or (telefone & beleg_t)
                 or any((anschrift & a) or (telefone & t)
-                       for j, (_, _, _, r, a, t) in enumerate(alt)
+                       for j, (_, _, _, r, a, _p, t) in enumerate(alt)
                        if j != i and r))
             if regel and not ok:
                 print("abmahner-waechter: Alt-Verdacht ohne zweites Merkmal: "
@@ -2911,11 +3078,13 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
         if not offen:
             return "eindeutig"
     fraglich = [r for r in offen if not r.get("bekannt")]
-    if (fraglich and not dry_run
+    zu_fragen = [r for r in fraglich
+                 if not (proven and _hat_alt_verdacht(con, _norm_party(r)))]
+    if (zu_fragen and not dry_run
             and not _bekannte_partei_im_betreff(cfg, activity.get("subject"), con)):
-        keys = [f"unklar:{_norm_party(r)}" for r in fraglich]
+        keys = [f"unklar:{_norm_party(r)}" for r in zu_fragen]
         if any(_frage_faellig(con, key) for key in keys):
-            _frage_stellen(con, clients, keys, _unklar_text(cfg, fraglich))
+            _frage_stellen(con, clients, keys, _unklar_text(cfg, zu_fragen))
     if fraglich:
         findings.append({**base, "status": "unklar",
                          "parteien": [_party(r) for r in fraglich],
@@ -3315,15 +3484,28 @@ def _verdacht_fehler(con, schluessel, log_key, err):
     return count >= 3
 
 
-def _verdacht_belegt(cfg, clients, con, norm, bekannte_domains, domain, regel):
+def _ist_firmenname(text):
+    """Firma anhand Rechtsform oder Firmenwort (Verdacht regel=anschrift)."""
+    worte = _words(text)
+    if any(len(wort) > 1 and wort in LEGAL_TOKENS for wort in worte):
+        return True
+    if _contains_sequence(worte, ["e", "k"]):
+        return True
+    return any(wort in FIRMENWORTE for wort in worte)
+
+
+def _verdacht_belegt(cfg, clients, con, norm, roh, bekannte_domains, domain, regel):
     """Strenger Verdachts-Beleg: Name mit Rolle bzw. Firmenkern plus zweites Merkmal."""
     _, seiten = _impressum_seiten(clients, domain)
+    roh = roh or norm
     if regel == "person":
-        name, firma = norm, ""
+        name, firma = roh, ""
     elif regel == "firma":
-        name, firma = "", norm
-    else:  # anschrift: Partei kann Person oder Firma sein
-        name, firma = norm, norm
+        name, firma = "", roh
+    elif _ist_firmenname(roh):
+        name, firma = "", roh
+    else:  # anschrift mit Person: Rollenprüfung
+        name, firma = roh, ""
     if not any(_alt_a_regel(seite, name, firma) for seite in seiten):
         return False
     _, ohne_raus = _ohne_ausgeschlossene([], bekannte_domains or [],
@@ -3337,10 +3519,10 @@ def _verdacht_belegt(cfg, clients, con, norm, bekannte_domains, domain, regel):
     feeder_a = set()
     for adresse in _feeder_adressen(cfg, belegt):
         feeder_a |= _anschrift_schluessel(adresse)
-    return _zusatz_zweitmerkmal(domain, seiten, firma, belegt, belegt_seiten, feeder_a)
+    return _zusatz_zweitmerkmal(domain, seiten, name, firma, belegt, belegt_seiten, feeder_a)
 
 
-def _verdacht_pruefen(cfg, clients, con, norm, email_raw, domain_raw, regel, zeit):
+def _verdacht_pruefen(cfg, clients, con, norm, email_raw, domain_raw, regel, zeit, roh=""):
     row = con.execute("SELECT mails_json, domains_json FROM known_parties"
                       " WHERE norm_partei=?", (norm,)).fetchone()
     if not row:
@@ -3357,7 +3539,7 @@ def _verdacht_pruefen(cfg, clients, con, norm, email_raw, domain_raw, regel, zei
             or _domain_verworfen(cfg, clients, domain, con)
             or domain in _ausgeschlossen_fuer(con, norm)):
         return "verworfen", None
-    if not _verdacht_belegt(cfg, clients, con, norm, bekannte_d, domain, regel):
+    if not _verdacht_belegt(cfg, clients, con, norm, roh or norm, bekannte_d, domain, regel):
         return "kein_beleg", None
     mails = []
     if email_raw:
@@ -3436,7 +3618,7 @@ def _verdacht_tick(cfg, clients, dry_run=False):
                                           zeit, _verdacht_snapshot(con, norm))
                 try:
                     ergebnis, sperr = _verdacht_pruefen(cfg, clients, con, norm, email_raw,
-                                                       domain_raw, fall["regel"], zeit)
+                                                       domain_raw, fall["regel"], zeit, partei_raw)
                 except Exception as err:
                     if _verdacht_fehler(con, schluessel, log_key, err):
                         con.execute("INSERT INTO verdacht_geprueft(schluessel,ergebnis,geprueft_at,fall_json)"
@@ -3481,7 +3663,8 @@ def _verdacht_tick(cfg, clients, dry_run=False):
                 zeit = str(fall.get("zeit") or _iso(_now()))
                 try:
                     ergebnis, sperr = _verdacht_pruefen(cfg, clients, con, norm, email_raw,
-                                                       domain_raw, fall.get("regel"), zeit)
+                                                       domain_raw, fall.get("regel"), zeit,
+                                                       str(fall.get("partei") or ""))
                 except Exception as err:
                     if _verdacht_fehler(con, schluessel, log_key, err):
                         con.execute("UPDATE verdacht_geprueft SET ergebnis='fehler', geprueft_at=?"

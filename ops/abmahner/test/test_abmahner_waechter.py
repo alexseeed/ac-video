@@ -10541,5 +10541,81 @@ class A1ppBetreibernameOhneRolle(Base):
         self.assertNotIn("Alt-Verdacht", err)
 
 
+class A1qqVertretungsberechtigtRolle(Base):
+    """A1qq: „Vertretungsberechtigt…“ als Rolle im alten Weg. Nur Platzhalter."""
+
+    ADRESSE_A = "Musterweg 1, 12345 Musterstadt"
+    ADRESSE_B = "Anderer Weg 9, 67890 Andersstadt"
+
+    def _prove(self, person, beleg=""):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            record = w.prove_person(self.cfg, self.clients, person, beleg_text=beleg)
+        return record, buf.getvalue()
+
+    def _seiten(self, domain, *bloecke):
+        innere = "".join(f"<p>{b}</p>" for b in bloecke)
+        return {f"https://{domain}":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+                f"https://{domain}/impressum":
+                f"<html><body><h1>Impressum</h1>{innere}</body></html>"}
+
+    def _betreiber_seiten(self, kandidat):
+        return self._seiten(kandidat, "Muster Waren e.K.", "Musterweg 1",
+                            "12345 Musterstadt", "Telefon: 030 1111111",
+                            "Vertretungsberechtigt: Max Muster (Inhaber)")
+
+    def test_rolle_zeilen_treffen(self):
+        for zeile in ("Vertretungsberechtigt: Max Muster",
+                      "Vertretungsberechtigt: Max Muster (Inhaber)",
+                      "Vertretungsberechtigter Geschäftsführer: Max Muster",
+                      "Vertretungsberechtigte Person: Max Muster"):
+            with self.subTest(zeile=zeile):
+                self.assertTrue(w._alt_rolle_name_trifft(zeile, "Max Muster"))
+
+    def test_alter_weg_mit_beleg_anschrift_sperre(self):
+        kandidat = "qq-betreiber.example"
+        self.clients.grounding = {"Muster": [kandidat]}
+        self.clients.pages = self._betreiber_seiten(kandidat)
+        record, err = self._prove({"name": "Max Muster", "firma": "",
+                                    "mails": [], "domains": []},
+                                   beleg=f"Abmahnung Max Muster, {self.ADRESSE_A}.")
+        self.assertEqual(record["domains"], [kandidat])
+        self.assertNotIn("Alt-Verdacht", err)
+
+    def test_alter_weg_andere_beleg_anschrift_keine_sperre(self):
+        kandidat = "qq-betreiber-anders.example"
+        self.clients.grounding = {"Muster": [kandidat]}
+        self.clients.pages = self._betreiber_seiten(kandidat)
+        record, err = self._prove({"name": "Max Muster", "firma": "",
+                                    "mails": [], "domains": []},
+                                   beleg=f"Abmahnung Max Muster, {self.ADRESSE_B}.")
+        self.assertEqual(record["domains"], [])
+        self.assertFalse(record["candidates"][0]["belegt"])
+        self.assertIn("Alt-Verdacht", err)  # Verdacht statt Sperre
+
+    def test_grenze_falscher_vorname_trifft_nicht(self):
+        self.assertFalse(w._alt_rolle_name_trifft(
+            "Vertretungsberechtigt: Moritz Muster", "Max Muster"))
+
+    def test_grenze_person_ohne_vertretungsberechtigt_trifft_nicht(self):
+        self.assertFalse(w._alt_rolle_name_trifft("Person Max Muster", "Max Muster"))
+
+    def test_grenze_frank_fliesstext_sperrt_nicht(self):
+        page = ("<html><body><h1>Impressum</h1>"
+                "<p>Muster Waren GmbH</p>"
+                "<p>Musterstraße 12</p>"
+                "<p>12345 Musterstadt</p>"
+                "<p>Tel. 030 1111111</p>"
+                "<p>Fax 030 1111112</p>"
+                "<p>info@muster.example</p>"
+                "<p>Für Feedback und Anfragen nutzen Sie bitte den Kontakt "
+                "zu unserem Kundenservice.</p>"
+                "<p>Vertretungsberechtigt: Max Muster (Inhaber)</p></body></html>")
+        self.assertEqual(w._alt_a_regel(page, "Max Muster", ""), "")
+
+
 if __name__ == "__main__":
     unittest.main()

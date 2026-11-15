@@ -1309,17 +1309,13 @@ _AGENTUR_STAMM_RE = re.compile(
     r"(?:design|gestaltung|programmierung|umsetzung|umgesetzt|realisation|realisierung|realisiert"
     r"|erstellt|erstellung|entwicklung|entwickelt|agentur|made|powered)(?![a-zäöüß0-9])")
 _AGENTUR_REST_RE = re.compile(r"^[\s.,;:!?|/()\-–—\"“”„'’]*$")
-_BLOCK_TAG_RE = re.compile(r"(?is)</?(?:p|div|section|article|li|ul|ol|br|hr|h[1-6]|header|footer|table|tr|td)[^>]*>")
-_BLOCK_SPLIT_RE = re.compile(r"(?is)(</?(?:p|div|section|article|li|ul|ol|br|hr|h[1-6]|header|footer|table|tr|td)[^>]*>)")
-_BLOCK_SPLIT_OHNE_BR_RE = re.compile(r"(?is)(</?(?:p|div|section|article|li|ul|ol|hr|h[1-6]|header|footer|table|tr|td)[^>]*>)")
-_BR_SPLIT_RE = re.compile(r"(?i)(<br[^>]*>)")
 _HEAD_OPEN_RE = re.compile(r"(?i)<h[1-6](\s[^>]*)?>")
 _TELEFON_RE = re.compile(r"(?:\+49|0049|0)[\d\s\-/()]{6,}\d")
 _AZ_RE = re.compile(r"(?i)\b(az|aktenzeichen)\.?[\d\s/\-.]*\d")
 _HAUSNR_PLZ_RE = re.compile(r"(\d+)\s?([a-z]?)[\s,;:|·\-–—/]*(\d{5})(?![0-9])")
 _SATZZEICHEN_RE = re.compile(r"[.,;:!?()\[\]{}<>\"'“”„‚‘»«–—/\n]+")
 _PLZ_ORT_RE = re.compile(r"(\d{5})\s+([a-zäöüß][a-zäöüß\-]*)")
-_BETREIBER_TRENN_RE = re.compile(r"(?i)(<br[^>]*>|</?(?:p|div|li|h1|h2|h3|h4|h5|h6|tr|td|section|address|nav)[^>]*>)")
+_BETREIBER_TRENN_RE = re.compile(r"(?i)(<br[^>]*>|</?(?:p|div|li|h1|h2|h3|h4|h5|h6|tr|td|th|dt|dd|section|address|nav)[^>]*>)")
 _H_CLOSE_RE = re.compile(r"(?i)</h[1-6]\s*>")
 _LI_OPEN_RE = re.compile(r"(?i)<li(\s[^>]*)?>")
 _LI_CLOSE_RE = re.compile(r"(?i)</li\s*>")
@@ -1327,22 +1323,28 @@ _NAV_OPEN_RE = re.compile(r"(?i)<nav(\s[^>]*)?>")
 _NAV_CLOSE_RE = re.compile(r"(?i)</nav\s*>")
 _MENUE_A_RE = re.compile(r"(?is)^\s*<a(?:\s[^>]*)?>.*?</a\s*>\s*$")
 _MENUE_A_TAG_RE = re.compile(r"(?i)<a(?:\s|>)")
-_FETT_TAG_RE = re.compile(r"(?i)<(?:strong|b)(?:\s[^>]*)?>")
-_FETT_WEG_RE = re.compile(r"(?is)</?(?:strong|b)(?:\s[^>]*)?>")
-_ROLLEN_RE = re.compile(r"(?i)vertretungsberechtigt|vertreten\s+durch|inhaberin|inhaber|"
-                        r"geschäftsführerin|geschäftsführer|geschaeftsfuehrerin|geschaeftsfuehrer|"
-                        r"vorständin|vorstaendin|vorstand")
-_STOPP_STANDARD_RE = re.compile(r"(?i)umsatzsteuer|\bust[.\s/-]*id|registereintrag|handelsregister|"
-                               r"registergericht|\bhrb\b|\bhra\b|streitschlicht|streitbeileg|"
-                               r"schlichtung|os\s?[-–—]?\s?plattform|haftung(?!sbeschr)|datenschutz|"
-                               r"bildnachweis|bildquell")
-_REGISTER_RE = re.compile(r"(?i)registereintrag|handelsregister|registergericht|\bhrb\b|\bhra\b")
 _REINE_START_WORTE = frozenset({"angaben", "gem", "gemaess", "gemäß", "tmg", "ddg", "mstv", "ecg"})
 _SCRIPT_STYLE_RE = re.compile(r"(?is)<(script|style).*?</\1>")
 _MAIN_RE = re.compile(r"(?is)<main[^>]*>(.*?)</main>")
 _BODY_RE = re.compile(r"(?is)<body[^>]*>(.*?)</body>")
 _NAV_HF_RE = re.compile(r"(?is)<(?:nav|header|footer)[^>]*>.*?</(?:nav|header|footer)>")
 _PLZ4_ORT_RE = re.compile(r"(?<![0-9])[0-9]{4}(?![0-9])\s+[A-Za-zÄÖÜäöüß][A-Za-zäöüß\-]*")
+_ANFANG_STRIP_RE = re.compile(r"^[\s.,;:!?|/()\[\]{}\-–—\"“”„'’‹›«»·•*+©]+")
+_TELEFON_LABEL_RE = re.compile(r"(?i)^(telefon|tel|fon|mobil|fax)\b")
+_MAIL_LABEL_RE = re.compile(r"(?i)^(e\s?-?\s?mail|mail)\b")
+_WEB_LABEL_RE = re.compile(r"(?i)^(web|internet|www)\b")
+_REGISTER_START_RE = re.compile(r"(?i)^(handelsregister|registereintrag|registergericht|"
+                                r"registernummer|amtsgericht|register|hrb|hra)\b")
+_UST_START_RE = re.compile(r"(?i)^(umsatzsteuer|steuernummer|ust)\b")
+_ROLLE_START_RE = re.compile(r"(?i)^(inhaberin|inhaber|geschäftsführerin|geschäftsführer|"
+                             r"geschaeftsfuehrerin|geschaeftsfuehrer|vorständin|vorstaendin|"
+                             r"vorstand|vertretungsberechtigt|vertreten\s+durch)\b")
+_AGENTUR_MARKE_RE = re.compile(
+    r"(?<![a-zäöüß0-9])(?:web\s?-?|internet\s?-?|online\s?-?|homepage\s?-?|website\s?-?|webseite\s?-?)?"
+    r"(?:design|gestaltung|programmierung|umsetzung|umgesetzt|realisation|realisierung|realisiert"
+    r"|erstellt|erstellung|entwicklung|entwickelt|agentur|made|powered|webmaster"
+    r"|gestalt|programm|betreu|realisier)")
+_AGENTUR_LABEL_SEP_RE = re.compile(r":|\bby\b|\bvon\b")
 
 
 def _ist_agentur_label(text):
@@ -1366,62 +1368,6 @@ def _ist_agentur_label(text):
                 return False
             return True
     return False
-
-
-def _zeilen_text(stueck):
-    """Tag-freier, kleingeschriebener Zeilentext für die Label-Prüfung."""
-    import html as _html
-    text = re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", stueck or ""))).strip().lower()
-    return re.sub(r"^[^a-zäöüß0-9]+", "", text)
-
-
-def _ohne_agentur_abschnitte(html_text):
-    """Impressum ohne Agentur-Abschnitte.
-
-    Ab der Marken-Zeile gilt der Rest des umschließenden Blocks nicht als Beleg
-    („<br>“ beendet den Abschnitt nicht); ein reiner Label-Block schluckt
-    zusätzlich den direkt folgenden Block; eine Marke in einer Überschrift gilt
-    bis zur nächsten Überschrift.
-    """
-    out, schlucken, ueberschrift, naechster_weg = [], False, False, False
-    for stueck in _BLOCK_SPLIT_OHNE_BR_RE.split(html_text or ""):
-        if _BLOCK_TAG_RE.fullmatch(stueck or ""):
-            out.append(stueck)
-            ueberschrift = _HEAD_OPEN_RE.match(stueck) is not None
-            continue
-        if naechster_weg:
-            if (stueck or "").strip():
-                naechster_weg, ueberschrift = False, False
-                continue  # Folgeblock des reinen Labels
-            out.append(stueck)
-            continue
-        if schlucken:
-            if ueberschrift:
-                schlucken = False
-            else:
-                ueberschrift = False
-                continue
-        teile = _BR_SPLIT_RE.split(stueck or "")
-        label_idx = next((k for k in range((len(teile) + 1) // 2)
-                          if _ist_agentur_label(_zeilen_text(teile[2 * k]))), None)
-        if label_idx is None:
-            ueberschrift = False
-            out.append(stueck)
-            continue
-        if ueberschrift:
-            schlucken, ueberschrift = True, False
-            continue
-        behalten = teile[:label_idx * 2]
-        while behalten and _BR_SPLIT_RE.fullmatch(behalten[-1] or ""):
-            behalten.pop()
-        if "".join(behalten).strip():
-            out.append("".join(behalten))
-        elif all(not _zeilen_text(teile[2 * k]) for k in range(label_idx + 1, (len(teile) + 1) // 2)):
-            rest = _AGENTUR_SEP_RE.split(_zeilen_text(teile[2 * label_idx]), maxsplit=1)
-            if len(rest) < 2 or _AGENTUR_REST_RE.match(rest[1]):
-                naechster_weg = True  # reiner Label-Block
-        ueberschrift = False
-    return "".join(out)
 
 
 def _betreiber_zeilen(page_html):
@@ -1459,15 +1405,20 @@ def _betreiber_zeilen(page_html):
         for zeile_html in re.split(r"\r?\n", stueck or ""):
             text = re.sub(r"\s+", " ", _html.unescape(
                 re.sub(r"<[^>]+>", " ", zeile_html or ""))).strip()
-            if text:
-                marken = set()
-                if h_offen:
-                    marken.add("h")
-                if li_offen:
-                    marken.add("li")
-                if nav_offen:
-                    marken.add("nav")
-                out.append((text, zeile_html or "", marken))
+            if not text:
+                # Leerzeilen-Ersatz wie &nbsp; bleibt als Stoppzeile sichtbar;
+                # wirklich leere Tags (<p></p>) fallen weg.
+                if not re.sub(r"<[^>]+>", "", zeile_html or "").strip():
+                    continue
+                text = ""
+            marken = set()
+            if h_offen:
+                marken.add("h")
+            if li_offen:
+                marken.add("li")
+            if nav_offen:
+                marken.add("nav")
+            out.append((text, zeile_html or "", marken))
     return out
 
 
@@ -1511,37 +1462,107 @@ def _ist_menue_link(html, marken):
     return len(_MENUE_A_TAG_RE.findall(h)) == 1 and _MENUE_A_RE.match(h) is not None
 
 
-def _ist_fett_label(html):
-    """Zeile besteht nur aus fettem Label-Text (<strong>/<b>, sonst kein Text)."""
-    h = html or ""
-    if not _FETT_TAG_RE.search(h):
+def _zeilen_anfang(text):
+    """Zeilenanfang kleingeschrieben, ohne führende Satzzeichen und Leerraum."""
+    return _ANFANG_STRIP_RE.sub("", (text or "").strip().lower())
+
+
+def _ist_telefon_zeile(text):
+    anfang = _zeilen_anfang(text)
+    if _TELEFON_LABEL_RE.match(anfang):
+        return True
+    if anfang[:1].isdigit() or anfang.startswith("("):
+        return _TELEFON_RE.search(text or "") is not None
+    return False
+
+
+def _ist_mail_zeile(text):
+    anfang = _zeilen_anfang(text)
+    if _MAIL_LABEL_RE.match(anfang):
+        return True
+    erster = anfang.split(None, 1)[0] if anfang.split() else ""
+    return "@" in erster and "." in erster.split("@", 1)[1]
+
+
+def _ist_web_zeile(text):
+    anfang = _zeilen_anfang(text)
+    if _WEB_LABEL_RE.match(anfang):
+        return True
+    return anfang.startswith(("http://", "https://", "www."))
+
+
+def _ist_register_zeile(text):
+    return _REGISTER_START_RE.match(_zeilen_anfang(text)) is not None
+
+
+def _ist_ust_zeile(text):
+    return _UST_START_RE.match(_zeilen_anfang(text)) is not None
+
+
+def _ist_rollen_zeile(text):
+    return _ROLLE_START_RE.match(_zeilen_anfang(text)) is not None
+
+
+def _ist_rollen_label_ohne_namen(text):
+    """Rollenzeile ohne Namen danach („Vertreten durch:“, „Inhaber“)."""
+    match = _ROLLE_START_RE.match(_zeilen_anfang(text))
+    if not match:
         return False
-    rest = re.sub(r"<[^>]+>", " ", _FETT_WEG_RE.sub("", h))
-    return not rest.strip()
+    rest = _ANFANG_STRIP_RE.sub("", _zeilen_anfang(text)[match.end():])
+    return not rest
 
 
-def _ist_standard_abschnitt(text, rolle_gesehen=True):
-    """Standard-Abschnitt nach dem Betreiber (USt, Register, Haftung …).
+def _hat_agentur_marke(text):
+    """Agentur-Marke im Label-Teil vor dem ersten „:“, „von“ oder „by“.
 
-    Registerzeilen zählen erst nach einer Rollenzeile (A1ll-2).
+    Alte Stämme (endverankert, mit Rechtsform-Ausschluss) oder neue Stämme
+    per Suche im Label. Ohne Label-Form (kein Trenner) nur die alte Prüfung,
+    damit Sachüberschriften wie „Umsetzung der Informationspflichten“ nie zählen.
     """
     low = (text or "").lower()
-    if _STOPP_STANDARD_RE.search(low):
-        if rolle_gesehen or _STOPP_STANDARD_RE.search(_REGISTER_RE.sub(" ", low)):
-            return True
-    return ("verantwortlich" in low
-            and any(k in low for k in ("inhalt", "mstv", "rstv", "§ 18", "§18", "§ 55", "§55")))
-
-
-def _ist_stoppzeile(text, html, marken, rolle_gesehen=True):
-    """Stoppzeile beendet den Block; Rollenzeilen stoppen nie."""
-    if _ROLLEN_RE.search(text or ""):
+    if not low.strip():
         return False
-    if "h" in marken or _ist_fett_label(html):
+    if _ist_agentur_label(low):
         return True
-    if _ist_standard_abschnitt(text, rolle_gesehen):
+    if not _AGENTUR_LABEL_SEP_RE.search(low):
+        return False
+    label = _AGENTUR_LABEL_SEP_RE.split(low, maxsplit=1)[0]
+    if not _AGENTUR_MARKE_RE.search(label):
+        return False
+    worte = _words(label)
+    if any(len(wort) > 1 and wort in LEGAL_TOKENS for wort in worte):
+        return False
+    return not _contains_sequence(worte, ["e", "k"])
+
+
+def _ist_namens_zeile(text):
+    """Reine Namenszeile nach einem Rollen-Label ohne Namen."""
+    if not text or ":" in text or re.search(r"[0-9]", text):
+        return False
+    worte = _words(text)
+    if not 2 <= len(worte) <= 5:
+        return False
+    return not _hat_agentur_marke(text)
+
+
+def _ist_erlaubte_folgezeile(text, nach_rollen_label):
+    """Positivliste nach der PLZ (A1mm)."""
+    if not (text or "").strip():
+        return False
+    if _ist_telefon_zeile(text) or _ist_mail_zeile(text) or _ist_web_zeile(text):
         return True
-    return _ist_agentur_label(_zeilen_text(html))
+    if _ist_register_zeile(text) or _ist_ust_zeile(text):
+        return True
+    if _ist_rollen_zeile(text):
+        return True
+    return bool(nach_rollen_label) and _ist_namens_zeile(text)
+
+
+def _ist_echte_startzeile(zeilen, i):
+    text, html, marken = zeilen[i]
+    return (_ist_block_start(text)
+            and ("h" in marken or _ist_reine_startzeile(text))
+            and not _ist_menue_link(html, marken))
 
 
 def _betreiber_span(page_html):
@@ -1553,46 +1574,56 @@ def _betreiber_span(page_html):
     plz0 = next((i for i, t in enumerate(texte) if _ist_plz_zeile(t)), None)
     if plz0 is None:
         return None
-    echte = [i for i in range(plz0)
-             if _ist_block_start(texte[i])
-             and ("h" in zeilen[i][2] or _ist_reine_startzeile(texte[i]))
-             and not _ist_menue_link(zeilen[i][1], zeilen[i][2])]
-    if echte:
-        start, plz = echte[-1], plz0
+    # Dienstleister zwischen h1 und h2: echte „Angaben gemäß …“-Zeile nach
+    # der ersten PLZ startet den Block neu (Befund 5).
+    neu = next((j for j in range(plz0 + 1, len(texte))
+                if "angaben" in (texte[j] or "").lower() and _ist_echte_startzeile(zeilen, j)), None)
+    if neu is not None:
+        plz = next((j for j in range(neu, len(texte)) if _ist_plz_zeile(texte[j])), None)
+        if plz is None:
+            return None
+        start = neu
     else:
-        erste = next((i for i, t in enumerate(texte)
-                      if _ist_block_start(t)
-                      and not _ist_menue_link(zeilen[i][1], zeilen[i][2])), None)
-        if erste is None:
-            start, plz = 0, plz0
+        echte = [i for i in range(plz0) if _ist_echte_startzeile(zeilen, i)]
+        if echte:
+            start, plz = echte[-1], plz0
         else:
-            start = erste
-            plz = next((j for j in range(start, len(texte)) if _ist_plz_zeile(texte[j])), None)
-            if plz is None:
-                return None
+            erste = next((i for i, t in enumerate(texte)
+                          if _ist_block_start(t)
+                          and not _ist_menue_link(zeilen[i][1], zeilen[i][2])), None)
+            if erste is None:
+                start, plz = 0, plz0
+            else:
+                start = erste
+                plz = next((j for j in range(start, len(texte)) if _ist_plz_zeile(texte[j])), None)
+                if plz is None:
+                    return None
     ende = min(plz + 11, len(texte))
-    rolle_gesehen = False
+    nach_label = _ist_rollen_label_ohne_namen(texte[plz])
     for i in range(plz + 1, ende):
-        if _ist_stoppzeile(texte[i], zeilen[i][1], zeilen[i][2], rolle_gesehen):
+        if not _ist_erlaubte_folgezeile(texte[i], nach_label):
             ende = i
             break
-        if _ROLLEN_RE.search(texte[i] or ""):
-            rolle_gesehen = True
+        nach_label = _ist_rollen_label_ohne_namen(texte[i])
     return zeilen, start, plz, ende
 
 
 def _betreiber_block(page_html):
-    """Betreiber-Block als Textzeilen oder None (A1ll).
+    """Betreiber-Block als Textzeilen oder None (A1mm).
 
-    Start an der letzten echten Start-Überschrift vor der PLZ-Zeile, sonst wie
-    bisher. Ende: erste Stoppzeile nach der PLZ, höchstens PLZ + 10. Ohne
-    PLZ-Zeile kein Block, also kein Beleg.
+    Nach der PLZ gilt die Positivliste (Telefon, Mail, Web, Register, USt,
+    Rolle am Zeilenanfang, Namenszeile danach), höchstens bis PLZ + 10.
+    Enthält eine Blockzeile eine Agentur-Marke im Label, zählt der Block
+    nicht (None). Ohne PLZ-Zeile kein Block, also kein Beleg.
     """
     span = _betreiber_span(page_html)
     if span is None:
         return None
     zeilen, start, _plz, ende = span
-    return [t for t, _, _ in zeilen[start:ende]]
+    block = [t for t, _, _ in zeilen[start:ende]]
+    if any(_hat_agentur_marke(t) for t in block):
+        return None
+    return block
 
 
 def _betreiber_block_html(page_html):
@@ -1601,7 +1632,14 @@ def _betreiber_block_html(page_html):
     if span is None:
         return None
     zeilen, start, _plz, ende = span
+    if any(_hat_agentur_marke(t) for t, _, _ in zeilen[start:ende]):
+        return None
     return "\n".join(h for _, h, _ in zeilen[start:ende])
+
+
+def _ohne_ust(zeilen):
+    """Blockzeilen ohne USt-Zeilen (USt gehört zum Block, nie zum Merkmal)."""
+    return [z for z in (zeilen or []) if not _ist_ust_zeile(z)]
 
 
 def _anschrift_schluessel(text):
@@ -1662,11 +1700,10 @@ def _link_hosts(html_text):
 
 def _impressum_match_zusatz(page_text, name, firma):
     """Impressum-Beleg der Zusatzsuche: Firmenkern oder Name je Satzteil exakt (nur Betreiber-Block)."""
-    gefiltert = _ohne_agentur_abschnitte(page_text)
-    block = _betreiber_block(gefiltert)
+    block = _betreiber_block(page_text)
     if not block:
         return False
-    text = "\n".join(block)
+    text = "\n".join(_ohne_ust(block))
     if _firma_kern_trifft(firma, _words(text)):
         return True
     n = _name_bereit(name)
@@ -1717,11 +1754,10 @@ def _alt_rolle_name_trifft(seite, name):
 
 def _alt_a_regel(seite, name, firma):
     """Alter Weg a): „firma“/„person“ nur aus dem Betreiber-Block, sonst „“."""
-    gefiltert = _ohne_agentur_abschnitte(seite)
-    block = _betreiber_block(gefiltert)
+    block = _betreiber_block(seite)
     if not block:
         return ""
-    text = "\n".join(block)
+    text = "\n".join(_ohne_ust(block))
     if _firma_kern_trifft(firma, _words(text)):
         return "firma"
     if _alt_rolle_name_trifft(text, name):
@@ -1729,67 +1765,9 @@ def _alt_a_regel(seite, name, firma):
     return ""
 
 
-_STANDARD_BLOCK_RE = re.compile(r"schlichtung|streitbeileg|hoster|hosting|kammer|aufsicht"
-                                 r"|berufshaftpflicht|datenschutzbeauftragt")
-
-
-def _ist_standard_block(text):
-    """Geteilter Standardtext (Schlichtung, Hoster, Kammer …) zählt nie als Merkmal."""
-    return _STANDARD_BLOCK_RE.search((text or "").lower()) is not None
-
-
-_ABSCHNITT_SPLIT_RE = re.compile(r"(?is)(<h[1-6](?:\s[^>]*)?>.*?</h[1-6]\s*>|<h[1-6](?:\s[^>]*)?>)")
-_HEADING_TEXT_RE = re.compile(r"(?is)<h[1-6](?:\s[^>]*)?>([^<]*)")
-
-
-def _abschnitte(seite):
-    """Abschnitte einer Seite: je Überschrift einer (ohne Überschrift: einer)."""
-    teile = _ABSCHNITT_SPLIT_RE.split(seite or "")
-    out = []
-    if teile and _strip_tags(teile[0]).strip():
-        out.append(teile[0])
-    for k in range(1, len(teile), 2):
-        abschnitt = teile[k] + (teile[k + 1] if k + 1 < len(teile) else "")
-        if _strip_tags(abschnitt).strip():
-            out.append(abschnitt)
-    return out
-
-
-def _ohne_standard_bloecke(html_text):
-    """Abschnitt ohne Standardblöcke (Tags bleiben für Links erhalten)."""
-    out = []
-    for stueck in _BLOCK_SPLIT_OHNE_BR_RE.split(html_text or ""):
-        if _BLOCK_TAG_RE.fullmatch(stueck or ""):
-            out.append(stueck)
-            continue
-        if _ist_standard_block(_strip_tags(stueck)):
-            continue
-        out.append(stueck)
-    return "".join(out)
-
-
-def _treffer_abschnitte(seite, name, firma, mit_rolle):
-    """Abschnitte mit Namens-/Firmentreffer (ohne Agentur, ohne Standardblöcke)."""
-    out = []
-    for abschnitt in _abschnitte(_ohne_agentur_abschnitte(seite)):
-        kopf = _HEADING_TEXT_RE.search(abschnitt)
-        if kopf and _ist_standard_block(_strip_tags(kopf.group(1))):
-            continue  # als Ganzes ein Standardabschnitt
-        rest = _ohne_standard_bloecke(abschnitt)
-        if not _strip_tags(rest).strip():
-            continue
-        if mit_rolle:
-            if _alt_a_regel(rest, name, firma):
-                out.append(rest)
-        elif _impressum_match_zusatz(rest, name, firma):
-            out.append(rest)
-    return out
-
-
 def _block_merkmale(seite, name, firma, mit_rolle):
     """(Anschrift, Telefone, Mail-Domains, Links) aus dem Treffer-Block oder leer."""
-    gefiltert = _ohne_agentur_abschnitte(seite)
-    block = _betreiber_block(gefiltert)
+    block = _betreiber_block(seite)
     if not block:
         return set(), set(), set(), set()
     if mit_rolle:
@@ -1797,8 +1775,8 @@ def _block_merkmale(seite, name, firma, mit_rolle):
             return set(), set(), set(), set()
     elif not _impressum_match_zusatz(seite, name, firma):
         return set(), set(), set(), set()
-    text = "\n".join(block)
-    html = _betreiber_block_html(gefiltert) or text
+    text = "\n".join(_ohne_ust(block))
+    html = _betreiber_block_html(seite) or text
     return (_anschrift_schluessel(text), _telefone_im_text(text),
             _mail_domains(html), _link_hosts(html))
 
@@ -1809,11 +1787,10 @@ def _alt_merkmale(seiten, name, firma):
     for seite in seiten:
         if not _alt_a_regel(seite, name, firma):
             continue
-        gefiltert = _ohne_agentur_abschnitte(seite)
-        block = _betreiber_block(gefiltert)
+        block = _betreiber_block(seite)
         if not block:
             continue
-        text = "\n".join(block)
+        text = "\n".join(_ohne_ust(block))
         anschrift |= _anschrift_schluessel(text)
         plz_ort |= _plz_ort_schluessel(text)
         telefone |= _telefone_im_text(text)
@@ -2167,8 +2144,8 @@ def _zusatz_zweitmerkmal(kandidat, seiten, name, firma, belegt, belegt_seiten, f
         return True
     if firma and _firma_core(firma).strip():  # e) Firmenkern in beiden Betreiber-Blöcken
         def _kern_in_block(p):
-            block = _betreiber_block(_ohne_agentur_abschnitte(p))
-            return bool(block) and _firma_kern_trifft(firma, _words("\n".join(block)))
+            block = _betreiber_block(p)
+            return bool(block) and _firma_kern_trifft(firma, _words("\n".join(_ohne_ust(block))))
         if any(_kern_in_block(p) for p in seiten) and any(_kern_in_block(p) for p in belegt_seiten):
             return True
     return False
@@ -2345,9 +2322,9 @@ def prove_person(cfg, clients, person, con=None, beleg_text="", dry_run=False):
         for i, (domain, quelle, seiten, regel, anschrift, plz, telefone) in enumerate(alt):
             ok = bool(regel) and bool(
                 (anschrift & beleg_a) or (plz & beleg_a) or (telefone & beleg_t)
-                or any((anschrift & a) or (telefone & t)
-                       for j, (_, _, _, r, a, _p, t) in enumerate(alt)
-                       if j != i and r))
+                or (not beleg_a and any((anschrift & a) or (telefone & t)
+                                        for j, (_, _, _, r, a, _p, t) in enumerate(alt)
+                                        if j != i and r)))
             if regel and not ok:
                 print("abmahner-waechter: Alt-Verdacht ohne zweites Merkmal: "
                       f"{norm_partei} {domain}", file=sys.stderr)

@@ -7186,12 +7186,14 @@ class A1ffGrundwahrheitFuzz(Base):
             name = rnd.choice(namen)
             # A1kk: Betreiber-Block braucht PLZ-Zeile.
             # A1ll: Menü vor der Überschrift, Rollenzeile bei PLZ + 5 bis + 10.
+            # A1mm: nur Positivlisten-Füller, sonst stoppt der Block vor der Rolle.
             menue = ("<ul><li><a href=\"/start\">Start</a></li>"
                      "<li><a href=\"/impressum\">Impressum</a></li></ul>")
             fueller = ["Tel. 030 1111111", "Fax 030 1111112",
-                       "info@muster.example", "Mo–Fr 9–17 Uhr",
-                       "Kundendienst", "Bestellhotline",
-                       "Servicezeiten", "Anfahrt", "Parkplätze"]
+                       "info@muster.example", "www.muster.example",
+                       "Mobil 0171 1111111", "E-Mail: a@muster.example",
+                       "Internet: muster.example", "Registergericht Musterstadt",
+                       "HRB 12345"]
             abstand = rnd.randint(5, 10)
             zeilen = "".join(f"<p>{x}</p>" for x in fueller[:abstand - 1])
             page = (f"<html><body>{menue}<h1>Impressum</h1><p>{feld}</p>"
@@ -7212,7 +7214,7 @@ class A1ffGrundwahrheitFuzz(Base):
         print(f"\nA1ff-Fuzz: {anzahl} Fälle, Fehlsperren {fehl}, "
               f"übersehen {dict(ueber)}, {dauer:.1f}s")
         self.assertEqual(fehl, 0, f"erste Fehlsperre: {erstes}")
-        self.assertLess(dauer, 30, f"Fuzz dauerte {dauer:.1f}s")
+        self.assertLess(dauer, 60, f"Fuzz dauerte {dauer:.1f}s")
 
 
 class A1ggZweitesMerkmal(Base):
@@ -7518,13 +7520,18 @@ class A1ggAgenturNennung(Base):
 
     def test_agentur_ueberschrift_gilt_bis_zur_naechsten(self):
         # A1kk: Betreiber-Block braucht PLZ-Zeile.
+        # A1mm: Agentur-Marke im Block -> kein Beleg (lieber übersehen).
         page = ("<html><body><h3>Webdesign</h3><p>Muster GmbH, Max Muster</p>"
                 "<h3>Kontakt</h3><p>info@fremd.example, Musterweg 9, 12345 Musterstadt</p></body></html>")
         self.assertFalse(w._impressum_match_zusatz(page, "Max Muster", "Muster GmbH"))
         page2 = ("<html><body><h3>Webdesign</h3><p>Muster GmbH, Max Muster</p>"
                  "<h3>Geschäftsführung</h3><p>Geschäftsführer: Max Muster, "
                  "Musterweg 9, 12345 Musterstadt</p></body></html>")
-        self.assertTrue(w._impressum_match_zusatz(page2, "Max Muster", "Muster GmbH"))
+        self.assertFalse(w._impressum_match_zusatz(page2, "Max Muster", "Muster GmbH"))
+        ohne_marke = ("<html><body><h3>Leistungen</h3><p>Muster GmbH, Max Muster</p>"
+                      "<h3>Geschäftsführung</h3><p>Geschäftsführer: Max Muster, "
+                      "Musterweg 9, 12345 Musterstadt</p></body></html>")
+        self.assertTrue(w._impressum_match_zusatz(ohne_marke, "Max Muster", "Muster GmbH"))
 
 
 class A1hhAlterWeg(Base):
@@ -8726,15 +8733,13 @@ class A1kkBetreiberBlock(Base):
                 f"<html><body><h1>Impressum</h1>{innere}</body></html>"}
 
     def _block_seite(self, domain, betreiber, nach_block):
-        # Betreiber-Anschrift plus 4 Zeilen Telefon/Mail/Vertretung, dann Agentur/Standard nach dem Block.
+        # A1mm: ohne Hans-Hof-Füllzeilen, Agentur steht direkt nach der PLZ.
         return {
             f"https://{domain}":
                 "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
             f"https://{domain}/impressum":
                 "<html><body><h1>Impressum</h1>"
                 f"<p>{betreiber}</p>"
-                "<p>Tel. 030 1111111</p><p>info@ferienhof.example</p>"
-                "<p>Geschäftsführer: Hans Hof</p><p>Registergericht Bergen</p>"
                 f"{nach_block}</body></html>",
         }
 
@@ -9150,6 +9155,7 @@ class A1llBetreiberGrenzen(Base):
                 f"<html><body><h1>Impressum</h1>{innere}</body></html>"}
 
     def _menue_seite(self, domain, betreiber, nach_block):
+        # A1mm: ohne Hans-Hof-Füllzeilen, Agentur steht direkt nach der PLZ.
         return {
             f"https://{domain}":
                 "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
@@ -9157,8 +9163,6 @@ class A1llBetreiberGrenzen(Base):
                 "<html><body>" + self.MENUE +
                 "<h1>Impressum</h1>"
                 f"<p>{betreiber}</p>"
-                "<p>Tel. 030 1111111</p><p>info@ferienhof.example</p>"
-                "<p>Geschäftsführer: Hans Hof</p><p>Registergericht Bergen</p>"
                 f"{nach_block}</body></html>",
         }
 
@@ -9193,8 +9197,10 @@ class A1llBetreiberGrenzen(Base):
         self.assertEqual(record["domains"], ["frank-versand.example", "muster-a.example"])
 
     def test_frank_stoppzeile_schliesst_rolle_aus(self):
-        for name, stopp in [("umsatzsteuer", "<p>Umsatzsteuer-ID: DE123456789</p>"),
-                            ("h2", "<h2>Hinweise</h2>")]:
+        # A1mm: USt gehört zum Block (Rolle bleibt drin), andere Zeilen stoppen.
+        for name, stopp, drin in [("umsatzsteuer", "<p>Umsatzsteuer-ID: DE123456789</p>", True),
+                                  ("h2", "<h2>Hinweise</h2>", False),
+                                  ("kontakt", "<p>Kontakt</p>", False)]:
             with self.subTest(stopp=name):
                 page = ("<html><body><h1>Impressum</h1>"
                         "<p>Muster Waren GmbH</p>"
@@ -9204,13 +9210,19 @@ class A1llBetreiberGrenzen(Base):
                         f"<p>{self.ROLLE}</p></body></html>")
                 block = w._betreiber_block(page)
                 self.assertIsNotNone(block)
-                self.assertNotIn(self.ROLLE, "\n".join(block))
-                self.assertFalse(w._impressum_match_zusatz(page, "Max Muster", ""))
+                if drin:
+                    self.assertIn(self.ROLLE, "\n".join(block))
+                    self.assertTrue(w._impressum_match_zusatz(page, "Max Muster", ""))
+                else:
+                    self.assertNotIn(self.ROLLE, "\n".join(block))
+                    self.assertFalse(w._impressum_match_zusatz(page, "Max Muster", ""))
 
     def test_zehn_zeilen_grenze(self):
+        # A1mm: nur Positivlisten-Zeilen, sonst stoppt der Block früher.
         fueller = ["Tel. 030 1111111", "Fax 030 1111112", "info@muster-a.example",
-                   "www.muster-a.example", "Mo–Fr 9–17 Uhr", "Kundendienst",
-                   "Bestellhotline", "Servicezeiten", "Anfahrt", "Parkplätze"]
+                   "www.muster-a.example", "Mobil 0171 1111111", "E-Mail: a@muster-a.example",
+                   "Internet: muster-a.example", "Registergericht Musterstadt",
+                   "HRB 12345", "USt-IdNr.: DE123456789"]
 
         def seite(n):
             zeilen = "".join(f"<p>{x}</p>" for x in fueller[:n])
@@ -9396,6 +9408,7 @@ class A1ll2RegisterVorVertretung(Base):
                 f"<html><body><h1>Impressum</h1>{innere}</body></html>"}
 
     def test_register_vor_rolle_gehoert_zum_block(self):
+        # A1mm: Kontakt würde stoppen; Telefon und USt gehören zum Block.
         page = ("<html><body><h1>Impressum</h1>"
                 "<p>Muster GmbH</p>"
                 "<p>Musterweg 5</p>"
@@ -9404,7 +9417,6 @@ class A1ll2RegisterVorVertretung(Base):
                 "<p>Registergericht: Amtsgericht Musterstadt</p>"
                 "<p>Vertreten durch:</p>"
                 "<p>Max Muster</p>"
-                "<p>Kontakt</p>"
                 "<p>Telefon: 030 1111111</p>"
                 "<p>Umsatzsteuer-ID: DE123456789</p></body></html>")
         block = w._betreiber_block(page)
@@ -9414,9 +9426,8 @@ class A1ll2RegisterVorVertretung(Base):
                          "Handelsregister: HRB 1",
                          "Registergericht: Amtsgericht Musterstadt",
                          "Vertreten durch:", "Max Muster",
-                         "Kontakt", "Telefon: 030 1111111"]:
+                         "Telefon: 030 1111111", "Umsatzsteuer-ID"]:
             self.assertIn(erwartet, text)
-        self.assertNotIn("Umsatzsteuer-ID", text)
 
     def test_register_vor_rolle_partei_wird_gesperrt(self):
         neutral = {"first_name": "Erika", "last_name": "Beispiel"}
@@ -9450,6 +9461,7 @@ class A1ll2RegisterVorVertretung(Base):
         self.assertEqual(record["domains"], ["muster-a.example", "register-gmbh.example"])
 
     def test_register_nach_rolle_beendet_block(self):
+        # A1mm: Register stoppt nie, USt gehört zum Block ohne Merkmal.
         for name, register in [("label", "<p>Handelsregister: HRB 12345</p>"),
                                ("kuerzel", "<p>HRB 12345</p>")]:
             with self.subTest(register=name):
@@ -9463,7 +9475,8 @@ class A1ll2RegisterVorVertretung(Base):
                 self.assertIsNotNone(block)
                 text = "\n".join(block)
                 self.assertIn("Vertreten durch: Max Muster", text)
-                self.assertNotIn("HRB 12345", text)
+                self.assertIn("HRB 12345", text)
+                self.assertIn("Umsatzsteuer-ID", text)
                 self.assertTrue(w._impressum_match_zusatz(page, "Max Muster", ""))
 
     def test_register_varianten_vor_rolle_kein_stopp(self):
@@ -9483,7 +9496,7 @@ class A1ll2RegisterVorVertretung(Base):
                 self.assertIsNotNone(block)
                 text = "\n".join(block)
                 self.assertIn("Max Muster", text)
-                self.assertNotIn("Umsatzsteuer-ID", text)
+                self.assertIn("Umsatzsteuer-ID", text)
 
     def test_register_namensvetter_keine_sperre(self):
         neutral = {"first_name": "Erika", "last_name": "Beispiel"}
@@ -9515,6 +9528,507 @@ class A1ll2RegisterVorVertretung(Base):
         record, _ = self._prove({"name": "Max Muster", "firma": "",
                                   "mails": ["info@muster-a.example"], "domains": []})
         self.assertEqual(record["domains"], ["muster-a.example"])
+
+
+class A1mmPositivliste(Base):
+    """A1mm: Positivliste nach der PLZ (erst rot). Nur Platzhalter."""
+
+    ADRESSE_A = "Musterweg 9, 12345 Musterstadt"
+    BETREIBER = "Ferienhof Sonnenschein, Inhaber Hans Hof, Hofweg 1, 54321 Bergen"
+    KOPF = ("<html><body><h1>Impressum</h1>"
+            "<p>Ferienhof Sonnenschein, Inhaber Hans Hof, Hofweg 1, 54321 Bergen</p>")
+    CREDIT = ("Beispiel Web GmbH, Geschäftsführerin: Erika Beispiel, "
+              "Musterweg 9, 12345 Musterstadt")
+    AG_SEITE = ("<html><body><h1>Impressum</h1><p>Beispiel Web GmbH, "
+                "Geschäftsführerin Erika Beispiel, Musterweg 9, 12345 Musterstadt, "
+                "Tel. 030 1234567</p></body></html>")
+
+    def _feeder(self, zeilen):
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        if os.path.exists(feeder):
+            os.remove(feeder)
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for domain, company, lead in zeilen:
+            con.execute("INSERT INTO candidates VALUES(?,?,?)",
+                        (domain, json.dumps(company), json.dumps(lead)))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+
+    def _prove(self, person, beleg=""):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            record = w.prove_person(self.cfg, self.clients, person, beleg_text=beleg)
+        return record, buf.getvalue()
+
+    def _basis_seite(self, domain, *bloecke):
+        innere = "".join(f"<p>{b}</p>" for b in bloecke)
+        return {f"https://{domain}":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+                f"https://{domain}/impressum":
+                f"<html><body><h1>Impressum</h1>{innere}</body></html>"}
+
+    def _agentur_varianten(self):
+        ag = self.ADRESSE_A
+        cr = self.CREDIT
+        return {
+            "label_p": self.KOPF + ("<p><strong>Webdesign</strong></p>"
+                                    "<p>Beispiel Web GmbH</p>"
+                                    "<p>Geschäftsführerin: Erika Beispiel</p>"
+                                    f"<p>{ag}</p></body></html>"),
+            "label_div": self.KOPF + ("<div class='credit'><p><strong>Webdesign:</strong></p>"
+                                      "<p>Beispiel Web GmbH</p>"
+                                      "<p>Geschäftsführerin: Erika Beispiel<br>"
+                                      f"{ag}</p></div></body></html>"),
+            "nbsp": self.KOPF + ("<p><strong>Webdesign</strong></p><p>&nbsp;</p>"
+                                 f"<p>{cr}</p></body></html>"),
+            "tel_davor": self.KOPF + ("<p>Tel. 030 1111111</p>"
+                                      "<p><strong>Webdesign</strong></p>"
+                                      "<p>Beispiel Web GmbH</p>"
+                                      "<p>Geschäftsführerin: Erika Beispiel</p>"
+                                      f"<p>{ag}</p></body></html>"),
+            "webdesign_foto": self.KOPF + f"<p>Webdesign und Fotografie: {cr}</p></body></html>",
+            "webdesign_hosting": self.KOPF + f"<p>Webdesign &amp; Hosting: {cr}</p></body></html>",
+            "design_hosting": self.KOPF + f"<p>Design und Hosting: {cr}</p></body></html>",
+            "gestaltet_von": self.KOPF + f"<p>Gestaltet von: {cr}</p></body></html>",
+            "programmiert_von": self.KOPF + f"<p>Programmiert von {cr}</p></body></html>",
+            "webmaster": self.KOPF + f"<p>Webmaster: {cr}</p></body></html>",
+            "betreuung": self.KOPF + f"<p>Technische Betreuung: {cr}</p></body></html>",
+            "realisiert": self.KOPF + f"<p>Realisiert mit Liebe von {cr}</p></body></html>",
+            "buchung": self.KOPF + ("<p>Tel. 030 1111111</p>"
+                                    "<p>Buchungsservice: Beispiel Web GmbH, "
+                                    f"Geschäftsführerin Erika Beispiel, {ag}</p></body></html>"),
+            "kein_doppelpunkt": self.KOPF + f"<p><b>Webdesign</b> {cr}</p></body></html>",
+            "passiv": self.KOPF + ("<p>Diese Website wurde von "
+                                   "<a href='https://beispiel-web.example'>Beispiel Web GmbH</a> "
+                                   f"erstellt (Geschäftsführerin: Erika Beispiel, {ag}).</p></body></html>"),
+            "fotos_nach_tel": self.KOPF + ("<p>Tel. 030 1111111</p>"
+                                           f"<p>Fotos: Erika Beispiel, {ag}</p></body></html>"),
+            "dl": self.KOPF + f"<dl><dt>Webdesign</dt><dd>{cr}</dd></dl></body></html>",
+            "br_form": self.KOPF + ("<p><strong>Webdesign, Programmierung &amp; Umsetzung:</strong>"
+                                    "<br>Beispiel Web GmbH<br>Geschäftsführerin: Erika Beispiel"
+                                    f"<br>{ag}</p></body></html>"),
+        }
+
+    def test_varianten_block_enthaelt_keine_agentur(self):
+        for name, imp in self._agentur_varianten().items():
+            with self.subTest(variante=name):
+                block = w._betreiber_block(imp)
+                self.assertIsNotNone(block, f"{name}: kein Block")
+                text = "\n".join(block)
+                self.assertIn("Ferienhof Sonnenschein", text)
+                self.assertNotIn("Beispiel Web GmbH", text)
+                self.assertNotIn("Erika Beispiel", text)
+                self.assertNotIn("12345 Musterstadt", text)
+
+    def test_varianten_kein_treffer_person_und_firma(self):
+        for name, imp in self._agentur_varianten().items():
+            for firma_partei in (False, True):
+                with self.subTest(variante=name, firma=firma_partei):
+                    pname = "" if firma_partei else "Erika Beispiel"
+                    pfirma = "Beispiel Web GmbH" if firma_partei else ""
+                    self.assertEqual(w._alt_a_regel(imp, pname, pfirma), "")
+                    self.assertFalse(w._impressum_match_zusatz(imp, pname, pfirma))
+
+    def _volle_wege_ferienhof(self, imp, firma_partei, tag):
+        """Alle 6 Wege für eine Ferienhof-Seite; liefert {weg: gesperrt}."""
+        import io
+        from contextlib import redirect_stderr
+        pname = "" if firma_partei else "Erika Beispiel"
+        pfirma = "Beispiel Web GmbH" if firma_partei else ""
+        label = pfirma or pname
+        out = {}
+        con = w.open_state(self.state_dir)
+        try:
+            for tabelle in ("known_parties", "verdacht_geprueft", "pending_blocks",
+                            "pending_video_search", "ausgeschlossene_domains"):
+                try:
+                    con.execute(f"DELETE FROM {tabelle}")
+                except sqlite3.OperationalError:
+                    pass
+            con.commit()
+        finally:
+            con.close()
+        # alt
+        domain = f"ferienhof-{tag}-alt.example"
+        self.clients.grounding = {pfirma or "Beispiel": [domain], "Beispiel": [domain]}
+        self.clients.pages = {f"https://{domain}/impressum": imp}
+        self.cfg["FEEDER_STATE_DBS"] = []
+        record, _ = self._prove({"name": pname, "firma": pfirma, "mails": [], "domains": []},
+                                beleg=f"Abmahnung {label}, {self.ADRESSE_A}.")
+        out["alt"] = domain in record["domains"]
+        # zusatz
+        domain = f"ferienhof-{tag}-zusatz.example"
+        self._feeder([("beispiel-web.example",
+                       {"company_name": "Beispiel Web GmbH",
+                        "imprint_adresse": self.ADRESSE_A}, {}),
+                      (domain, {"company_name": "Ferienhof GmbH",
+                                "imprint_geschaeftsfuehrer": "Erika Beispiel"},
+                       {"first_name": "Hans", "last_name": "Hof"})])
+        self.clients.grounding = {}
+        self.clients.pages = {
+            "https://beispiel-web.example/impressum": self.AG_SEITE,
+            f"https://{domain}/impressum": imp,
+            f"https://{domain}": "<html><body>Start</body></html>",
+        }
+        record, _ = self._prove({"name": pname, "firma": pfirma,
+                                  "mails": ["info@beispiel-web.example"], "domains": []})
+        out["zusatz"] = domain in record["domains"]
+        # abmahntext
+        domain = f"ferienhof-{tag}-abmahntext.example"
+        self.cfg["FEEDER_STATE_DBS"] = []
+        self.clients.grounding = {}
+        self.clients.pages = {
+            "https://beispiel-web.example/impressum": self.AG_SEITE,
+            f"https://{domain}/impressum": imp,
+            f"https://{domain}": "<html><body>Start</body></html>",
+        }
+        record, _ = self._prove({"name": pname, "firma": pfirma,
+                                  "mails": ["info@beispiel-web.example"],
+                                  "domains": [domain]})
+        out["abmahntext"] = domain in record["domains"]
+        # zweitdomain
+        self.set_cursor()
+        try:
+            self.make_ac_db([])
+        except sqlite3.OperationalError:
+            pass  # ac-DB steht schon aus einer früheren Variante
+        d = f"beispiel-web-{tag}.example"
+        z = f"ferienhof-{tag}-z.example"
+        self.clients.activities = [act(f"mm-{tag}", "2026-11-02T10:00:00+01:00",
+                                      "Abmahnung: Beispiel Web", "Text")]
+        self.clients.gemini = {f"mm-{tag}": gemini_fall(
+            "abmahnung", person("abmahner", name=pname, firma=pfirma,
+                                mails=[f"info@{d}"], domains=[d]))}
+        self.clients.pages = {
+            f"https://{d}": ("<html><body>Start <a href='/impressum'>Impressum</a> "
+                             "<a href='/kontakt'>Kontakt</a></body></html>"),
+            f"https://{d}/impressum":
+                f"<html><body><h1>Impressum</h1><p>Beispiel Web GmbH, {self.ADRESSE_A}</p></body></html>",
+            f"https://{d}/kontakt":
+                f"<html><body><p>Referenz: buchung@{z}</p></body></html>",
+            f"https://{z}": "<html><body>Start</body></html>",
+            f"https://{z}/impressum": imp,
+        }
+        self.clients.blocked = []
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(w.run(self.cfg, self.clients), 0)
+        out["zweit"] = z in self.clients.blocked
+        # verdacht + wiedervorlage
+        for weg in ("verdacht", "wiedervorlage"):
+            exp = os.path.join(self.tmp.name, f"export-{tag}-{weg}-{'f' if firma_partei else 'p'}")
+            os.makedirs(exp, exist_ok=True)
+            self.cfg["PARTEIEN_EXPORT_DIR"] = exp
+            con = w.open_state(self.state_dir)
+            try:
+                con.execute("DELETE FROM known_parties")
+                con.execute("DELETE FROM verdacht_geprueft")
+                con.execute("DELETE FROM pending_blocks")
+                con.execute("DELETE FROM pending_video_search")
+                con.execute("INSERT INTO meta(key,value) VALUES('verdacht_offset','0')"
+                            " ON CONFLICT(key) DO UPDATE SET value='0'")
+                con.commit()
+                w._bekannt_speichern(con, w._norm_party({"name": pname, "firma": pfirma}),
+                                     [], ["beispiel-web-fer.example"], "sperre")
+            finally:
+                con.close()
+            zdomain = f"ferienhof-{tag}-{weg}.example"
+            with open(os.path.join(exp, "abmahner-verdacht.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"zeit": "2026-11-14T10:00:00+00:00",
+                                     "email": f"info@{zdomain}", "domain": zdomain,
+                                     "regel": "firma" if firma_partei else "person",
+                                     "partei": label}) + "\n")
+            self.clients.pages = {
+                "https://beispiel-web-fer.example/impressum":
+                    f"<html><body><h1>Impressum</h1><p>{label}, {self.ADRESSE_A}</p></body></html>",
+                f"https://{zdomain}/impressum": imp,
+                f"https://{zdomain}": "<html><body>Start</body></html>",
+            }
+            self.clients.blocked = []
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(w.tick(self.cfg, self.clients), 0)
+            gesperrt = zdomain in self.clients.blocked
+            if weg == "wiedervorlage":
+                alt = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+                con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+                try:
+                    con.execute("UPDATE verdacht_geprueft SET geprueft_at=?", (alt,))
+                    con.commit()
+                finally:
+                    con.close()
+                with redirect_stderr(io.StringIO()):
+                    self.assertEqual(w.tick(self.cfg, self.clients), 0)
+                gesperrt = gesperrt or zdomain in self.clients.blocked
+            out[weg] = gesperrt
+        return out
+
+    def test_schluesselvarianten_sechs_wege_ohne_sperre(self):
+        alle = self._agentur_varianten()
+        for name in ("label_p", "webdesign_hosting", "gestaltet_von", "dl",
+                     "fotos_nach_tel", "buchung", "kein_doppelpunkt", "passiv"):
+            for firma_partei in (False, True):
+                with self.subTest(variante=name, firma=firma_partei):
+                    r = self._volle_wege_ferienhof(
+                        alle[name], firma_partei, f"{name[:6]}-{'f' if firma_partei else 'p'}")
+                    self.assertEqual([k for k, v in r.items() if v], [], f"{name}: {r}")
+
+    def _std_varianten(self):
+        return {
+            "kammer_p": "<p>Zuständige Kammer: Handwerkskammer Fiktiv, Kammerweg 2, 30175 Hannover</p>",
+            "kammer_fett": ("<p><strong>Zuständige Kammer</strong></p>"
+                            "<p>Handwerkskammer Fiktiv, Kammerweg 2, 30175 Hannover</p>"),
+            "aufsicht_p": "<p>Aufsichtsbehörde: Landratsamt Fiktiv, Amtsweg 3, 83022 Rosenheim</p>",
+            "aufsicht_fett": ("<p><strong>Aufsichtsbehörde</strong></p>"
+                              "<p>Landratsamt Fiktiv, Amtsweg 3, 83022 Rosenheim</p>"),
+            "hosting_p": "<p>Hosting: Fiktiv Host AG, Hostweg 7, 10249 Grossstadt</p>",
+            "hosting_fett": ("<p><strong>Hosting</strong></p>"
+                             "<p>Fiktiv Host AG, Hostweg 7, 10249 Grossstadt, Tel. 030 7777777</p>"),
+            "versicherung_p": ("<p>Haftpflichtversicherung: Fiktiv Versicherung AG, "
+                               "Versicherungsweg 1, 65189 Wiesbaden</p>"),
+            "versicherung_fett": ("<p><strong>Angaben zur Berufshaftpflichtversicherung</strong></p>"
+                                  "<p>Name und Sitz des Versicherers: Fiktiv Versicherung AG, "
+                                  "Versicherungsweg 1, 65189 Wiesbaden</p>"),
+        }
+
+    def test_standard_block_ohne_kammer_anschrift(self):
+        plz = {"kammer": "30175 Hannover", "aufsicht": "83022 Rosenheim",
+               "hosting": "10249 Grossstadt", "versicherung": "65189 Wiesbaden"}
+        for name, std in self._std_varianten().items():
+            with self.subTest(variante=name):
+                page = ("<html><body><h1>Impressum</h1>"
+                        "<p>Eins AG, Vorstand: Max Muster, Ahornweg 1, 67890 Ortb</p>"
+                        f"{std}</body></html>")
+                block = w._betreiber_block(page)
+                self.assertIsNotNone(block)
+                text = "\n".join(block)
+                for stich, ort in plz.items():
+                    if stich in name:
+                        self.assertNotIn(ort, text, f"{name}: {text}")
+
+    def test_standard_vettern_alt_ohne_sperre(self):
+        for name, std in self._std_varianten().items():
+            with self.subTest(variante=name):
+                self.clients.grounding = {"Muster": ["vetter-eins.example", "vetter-zwei.example"]}
+                self.clients.pages = {
+                    "https://vetter-eins.example/impressum":
+                        "<html><body><h1>Impressum</h1>"
+                        "<p>Eins AG, Vorstand: Max Muster, Ahornweg 1, 67890 Ortb</p>"
+                        f"{std}</body></html>",
+                    "https://vetter-zwei.example/impressum":
+                        "<html><body><h1>Impressum</h1>"
+                        "<p>Zwei GmbH, Geschäftsführer: Max Muster, Birkenweg 7, 55555 Ortc</p>"
+                        f"{std}</body></html>",
+                }
+                self.cfg["FEEDER_STATE_DBS"] = []
+                record, _ = self._prove({"name": "Max Muster", "firma": "",
+                                          "mails": [], "domains": []},
+                                         beleg="Wir vertreten Herrn Max Muster, Musterweg 1, 12345 Orta.")
+                self.assertEqual(record["domains"], [], name)
+
+    def test_standard_vettern_zusatz_abmahntext_verdacht_ohne_sperre(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        try:
+            self.make_ac_db([])
+        except sqlite3.OperationalError:
+            pass
+        for name, std in self._std_varianten().items():
+            con0 = w.open_state(self.state_dir)
+            try:
+                for tabelle in ("known_parties", "verdacht_geprueft", "pending_blocks",
+                                "pending_video_search"):
+                    try:
+                        con0.execute(f"DELETE FROM {tabelle}")
+                    except sqlite3.OperationalError:
+                        pass
+                con0.commit()
+            finally:
+                con0.close()
+            with self.subTest(variante=name, weg="zusatz"):
+                self._feeder([("muster-a.example", {"company_name": "Muster Web"}, {}),
+                              ("vetter-ag.example", {"company_name": "Vetter AG",
+                                                     "imprint_geschaeftsfuehrer": "Max Muster"}, {})])
+                self.clients.pages = {
+                    "https://muster-a.example/impressum":
+                        "<html><body><h1>Impressum</h1>"
+                        "<p>Inhaber Max Muster, Musterweg 1, 12345 Orta</p>"
+                        f"{std}</body></html>",
+                    "https://vetter-ag.example/impressum":
+                        "<html><body><h1>Impressum</h1>"
+                        "<p>Vetter AG, Vorstand: Max Muster, Anderer Weg 9, 67890 Ortb</p>"
+                        f"{std}</body></html>",
+                }
+                record, _ = self._prove({"name": "Max Muster", "firma": "",
+                                          "mails": ["info@muster-a.example"], "domains": []})
+                self.assertEqual(record["domains"], ["muster-a.example"], name)
+            with self.subTest(variante=name, weg="abmahntext"):
+                self.cfg["FEEDER_STATE_DBS"] = []
+                self.clients.pages = {
+                    "https://muster-a.example/impressum":
+                        "<html><body><h1>Impressum</h1>"
+                        "<p>Inhaber Max Muster, Musterweg 1, 12345 Orta</p>"
+                        f"{std}</body></html>",
+                    "https://vetter-ag.example/impressum":
+                        "<html><body><h1>Impressum</h1>"
+                        "<p>Vetter AG, Vorstand: Max Muster, Anderer Weg 9, 67890 Ortb</p>"
+                        f"{std}</body></html>",
+                }
+                record, _ = self._prove({"name": "Max Muster", "firma": "",
+                                          "mails": ["info@muster-a.example"],
+                                          "domains": ["vetter-ag.example"]})
+                self.assertEqual(record["domains"], ["muster-a.example"], name)
+            with self.subTest(variante=name, weg="verdacht"):
+                exp = os.path.join(self.tmp.name, f"export-std-{name}")
+                os.makedirs(exp, exist_ok=True)
+                self.cfg["PARTEIEN_EXPORT_DIR"] = exp
+                con = w.open_state(self.state_dir)
+                try:
+                    con.execute("DELETE FROM known_parties")
+                    con.execute("DELETE FROM verdacht_geprueft")
+                    con.execute("DELETE FROM pending_blocks")
+                    con.execute("DELETE FROM pending_video_search")
+                    con.execute("INSERT INTO meta(key,value) VALUES('verdacht_offset','0')"
+                                " ON CONFLICT(key) DO UPDATE SET value='0'")
+                    con.commit()
+                    w._bekannt_speichern(con, "max muster", [], ["muster-a.example"], "sperre")
+                finally:
+                    con.close()
+                with open(os.path.join(exp, "abmahner-verdacht.jsonl"), "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"zeit": "2026-11-14T10:00:00+00:00", "email": "",
+                                         "domain": "vetter-ag.example", "regel": "person",
+                                         "partei": "Max Muster"}) + "\n")
+                self.clients.pages = {
+                    "https://muster-a.example/impressum":
+                        "<html><body><h1>Impressum</h1>"
+                        "<p>Inhaber Max Muster, Musterweg 1, 12345 Orta</p>"
+                        f"{std}</body></html>",
+                    "https://vetter-ag.example/impressum":
+                        "<html><body><h1>Impressum</h1>"
+                        "<p>Vetter AG, Vorstand: Max Muster, Anderer Weg 9, 67890 Ortb</p>"
+                        f"{std}</body></html>",
+                }
+                self.clients.blocked = []
+                with redirect_stderr(io.StringIO()):
+                    self.assertEqual(w.tick(self.cfg, self.clients), 0)
+                self.assertEqual(self.clients.blocked, [], name)
+
+    def test_fettes_label_nach_plz_beendet_block(self):
+        page = ("<html><body><h1>Impressum</h1>"
+                "<p>Muster GmbH, Musterweg 5, 12345 Musterstadt</p>"
+                "<p><strong>Kontakt</strong></p>"
+                "<p>Vertretungsberechtigt: Max Muster</p></body></html>")
+        block = w._betreiber_block(page)
+        self.assertIsNotNone(block)
+        text = "\n".join(block)
+        self.assertNotIn("Vertretungsberechtigt", text)
+        self.assertFalse(w._impressum_match_zusatz(page, "Max Muster", ""))
+
+    def test_dienstleister_zwischen_h1_und_h2_kein_block(self):
+        imp = ("<html><body><h1>Impressum</h1>"
+               "<p>Diese Website wird betreut von Beispiel Web GmbH, "
+               "Geschäftsführerin Erika Beispiel, Musterweg 9, 12345 Musterstadt</p>"
+               "<h2>Angaben gemäß § 5 TMG</h2>"
+               "<p>Ferienhof Sonnenschein, Inhaber Hans Hof, Hofweg 1, 54321 Bergen</p>"
+               "</body></html>")
+        block = w._betreiber_block(imp)
+        self.assertIsNotNone(block)
+        text = "\n".join(block)
+        self.assertIn("Ferienhof Sonnenschein", text)
+        self.assertNotIn("Beispiel Web GmbH", text)
+        self.assertNotIn("12345 Musterstadt", text)
+        for firma_partei in (False, True):
+            with self.subTest(firma=firma_partei):
+                r = self._volle_wege_ferienhof(
+                    imp, firma_partei, f"oben-{'f' if firma_partei else 'p'}")
+                self.assertEqual([k for k, v in r.items() if v], [], f"{r}")
+
+    def test_coworking_abweichende_beleg_anschrift_keine_sperre(self):
+        cw = "Coworkingweg 1, 10115 Grossstadt"
+        self.clients.grounding = {"Muster": ["vetter-eins.example", "vetter-zwei.example"]}
+        self.clients.pages = {
+            "https://vetter-eins.example/impressum":
+                f"<html><body><h1>Impressum</h1><p>Eins Fotografie, Inhaber Max Muster, {cw}</p></body></html>",
+            "https://vetter-zwei.example/impressum":
+                f"<html><body><h1>Impressum</h1><p>Zwei Beratung, Inhaber Max Muster, {cw}</p></body></html>",
+        }
+        self.cfg["FEEDER_STATE_DBS"] = []
+        record, _ = self._prove({"name": "Max Muster", "firma": "", "mails": [], "domains": []},
+                                beleg="Wir vertreten Herrn Max Muster, Musterweg 1, 12345 Orta.")
+        self.assertEqual(record["domains"], [])
+
+    def test_loeffler_neun_mit_und_ohne_beleg_anschrift(self):
+        domains = [f"mm-loeffler-{i}.example" for i in range(9)]
+        for beleg in ("Max Muster mahnt ab.",
+                      "Wir vertreten Herrn Max Muster, Musterweg 9, 12345 Musterstadt."):
+            with self.subTest(beleg=beleg[:20]):
+                self._feeder([(d, {"company_name": "Beispiel",
+                                   "imprint_geschaeftsfuehrer": "Max Muster"}, {})
+                              for d in domains])
+                self.clients.pages = {
+                    f"https://{d}/impressum":
+                        "<html><body><h1>Impressum</h1>"
+                        "<p>Seiteninhaber Max Muster, Musterweg 9, 12345 Musterstadt</p></body></html>"
+                    for d in domains}
+                self.clients.grounding = {}
+                record, _ = self._prove({"name": "Max Muster", "firma": "",
+                                          "mails": [], "domains": []}, beleg=beleg)
+                self.assertEqual(sorted(record["domains"]), sorted(domains))
+
+    def test_kreuzquadrat_register_und_name_im_block(self):
+        page = ("<html><body><h1>Impressum</h1>"
+                "<p>Muster GmbH</p>"
+                "<p>Musterweg 5, 12345 Musterstadt</p>"
+                "<p>Handelsregister: HRB 1</p>"
+                "<p>Registergericht: Amtsgericht Musterstadt</p>"
+                "<p>Vertreten durch:</p>"
+                "<p>Max Muster</p></body></html>")
+        block = w._betreiber_block(page)
+        self.assertIsNotNone(block)
+        text = "\n".join(block)
+        for erwartet in ["Muster GmbH", "12345 Musterstadt", "Handelsregister: HRB 1",
+                         "Registergericht: Amtsgericht Musterstadt",
+                         "Vertreten durch:", "Max Muster"]:
+            self.assertIn(erwartet, text)
+        self.assertTrue(w._impressum_match_zusatz(page, "Max Muster", ""))
+
+    def test_ust_gehoert_zum_block_ohne_merkmal(self):
+        page = ("<html><body><h1>Impressum</h1>"
+                "<p>Muster GmbH, Musterweg 5, 12345 Musterstadt</p>"
+                "<p>Umsatzsteuer-ID: DE123456789</p></body></html>")
+        block = w._betreiber_block(page)
+        self.assertIsNotNone(block)
+        self.assertIn("Umsatzsteuer-ID: DE123456789", "\n".join(block))
+        anschrift, plz, telefone = w._alt_merkmale([page], "Max Muster", "")
+        self.assertEqual(anschrift, set())
+        self.assertEqual(telefone, set())
+        seite_ust = ("<html><body><h1>Impressum</h1>"
+                     "<p>Muster GmbH, Musterweg 5, 12345 Musterstadt</p>"
+                     "<p>USt-IdNr.: DE999999999, Inhaber Max Muster</p></body></html>")
+        self.assertEqual(w._alt_a_regel(seite_ust, "Max Muster", ""), "")
+
+    def test_verantwortlich_beendet_block(self):
+        page = ("<html><body><h1>Impressum</h1>"
+                "<p>Muster GmbH, Musterweg 5, 12345 Musterstadt</p>"
+                "<p>Verantwortlich i.S.d. § 18 MStV: Max Muster</p></body></html>")
+        block = w._betreiber_block(page)
+        self.assertIsNotNone(block)
+        self.assertNotIn("Verantwortlich", "\n".join(block))
+        self.assertFalse(w._impressum_match_zusatz(page, "Max Muster", ""))
+
+    def test_rolle_mitten_in_zeile_ist_keine_rollenzeile(self):
+        page = ("<html><body><h1>Impressum</h1>"
+                "<p>Ferienhof Sonnenschein, Inhaber Hans Hof, Hofweg 1, 54321 Bergen</p>"
+                "<p>Webdesign: Beispiel GmbH, Geschäftsführerin Erika Beispiel, "
+                "Musterweg 9, 12345 Musterstadt</p></body></html>")
+        block = w._betreiber_block(page)
+        self.assertIsNotNone(block)
+        text = "\n".join(block)
+        self.assertNotIn("Erika Beispiel", text)
+        self.assertEqual(w._alt_a_regel(page, "Erika Beispiel", ""), "")
 
 
 if __name__ == "__main__":

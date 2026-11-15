@@ -212,6 +212,7 @@ class Base(unittest.TestCase):
             "AC_VIDEO_GIF_DIR": self.gif_dir,
             "AC_VIDEO_PUBLIC_BASE": "https://videos.example",
             "FEEDER_STATE_DBS": [],
+            "VERDACHT_VERARBEITEN": "1",  # bisheriges Verhalten; Hotfix-2-Standard prüft Hotfix2VerdachtPausiert
             "AGENCY_PY_CMD": None,
             "STATE_DIR": self.state_dir,
             "OPS_ALERT_BIN": "/usr/local/sbin/ops-alert",
@@ -10029,6 +10030,36 @@ class A1mmPositivliste(Base):
         text = "\n".join(block)
         self.assertNotIn("Erika Beispiel", text)
         self.assertEqual(w._alt_a_regel(page, "Erika Beispiel", ""), "")
+
+
+class Hotfix2VerdachtPausiert(Base):
+    """Hotfix 2, 15.11.: ohne VERDACHT_VERARBEITEN liest der Tick die Verdachtsdatei nicht."""
+
+    def test_pausiert_ohne_schalter(self):
+        V = A1wVerdacht  # Helfer leihen, ohne dessen Tests zu erben
+        self.cfg.pop("VERDACHT_VERARBEITEN", None)
+        V._seed(self)
+        self.clients.pages = V._beleg_seiten(self)
+        path = V._schreib(self, V._export_dir(self), [V._fall(self)])
+        code, err = V._stderr_tick(self)
+        self.assertEqual(code, 0)
+        self.assertIn(f"Verdacht pausiert, {os.path.getsize(path)} Byte warten", err)
+        self.assertEqual(V._geprueft(self), [])
+        self.assertIsNone(self.meta("verdacht_offset"))
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM pending_blocks").fetchone()[0], 0)
+        finally:
+            con.close()
+
+    def test_mit_schalter_wie_bisher(self):
+        V = A1wVerdacht
+        V._seed(self)
+        self.clients.pages = V._beleg_seiten(self)
+        V._schreib(self, V._export_dir(self), [V._fall(self)])
+        code, err = V._stderr_tick(self)
+        self.assertNotIn("Verdacht pausiert", err)
+        self.assertEqual(len(V._geprueft(self)), 1)
 
 
 if __name__ == "__main__":

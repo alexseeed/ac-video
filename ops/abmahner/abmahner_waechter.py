@@ -3789,6 +3789,9 @@ def _verdacht_tick(cfg, clients, dry_run=False):
     path = os.path.join(export_dir, "abmahner-verdacht.jsonl")
     if not os.path.exists(path):
         return 0
+    if str(cfg.get("VERDACHT_VERARBEITEN") or "") != "1":  # Hotfix 2, 15.11.: Verdacht nur mit Schalter
+        print(f"abmahner-waechter: Verdacht pausiert, {os.path.getsize(path)} Byte warten", file=sys.stderr)
+        return 0
     con = open_state(cfg["STATE_DIR"])
     try:
         try:

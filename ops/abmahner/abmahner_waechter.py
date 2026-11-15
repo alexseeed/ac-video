@@ -46,7 +46,7 @@ EXCLUDED_DOMAINS = {"cyfire.de", "palebridge.com", "clpr.eu", "anwalt-kg.de",
                     "copecart.com", "qonto.com", "instagram.com", "google.com",
                     "kp-recht.de"}
 EXCLUDED_RE = re.compile(r"(^|[.-])(ra|rae|rechtsanw\w*|anwalt\w*|anwaelte|anwaltskanzlei\w*|kanzlei\w*|inkasso\w*|justiz|gericht\w*|notar\w*)([.-]|$)")
-RECHTSBERUF_RE = re.compile(r"(?<![a-z0-9])(rechtsanwaltskammer|rechtsanwaltin|rechtsanwalte|"
+RECHTSBERUF_RE = re.compile(r"(?<![a-z0-9])(rechtsanwaltskammer|rechtsanwaltsgesellschaft|rechtsanwaltin|rechtsanwalte|"
                             r"rechtsanwalt|anwaltskanzlei|kanzlei|notar|inkasso|"
                             r"zugelassen bei)(?![a-z0-9])")
 RECHTSPORTALE = frozenset({"jurawelt.com", "anwalt.de", "juraforum.de", "frag-einen-anwalt.de",
@@ -917,8 +917,11 @@ def _eigener_impressum_text(text):
 
 
 def _rechtsberuf_impressum(page_text):
-    """True, wenn das (gefaltete) Impressum einen Rechtsberuf nennt."""
-    return RECHTSBERUF_RE.search(_falte(_strip_tags(page_text))) is not None
+    """True, wenn der Betreiber-Block einen Rechtsberuf nennt (A1rr)."""
+    block = _betreiber_block(page_text)
+    if block is None:
+        return False
+    return RECHTSBERUF_RE.search(_falte("\n".join(block))) is not None
 
 
 def _domain_rolle(cfg, clients, domain, con=None):

@@ -10301,5 +10301,245 @@ class A1ooHostingVorPlz(Base):
                 self.assertIsNotNone(w._betreiber_block(self._seite(label)), label)
 
 
+class A1ppBetreibernameOhneRolle(Base):
+    """A1pp: Betreibername ohne Rolle in derselben Zeile. Nur Platzhalter."""
+
+    ADRESSE_A = "Musterweg 1, 12345 Musterstadt"
+    ADRESSE_B = "Anderer Weg 9, 67890 Andersstadt"
+
+    def _prove(self, person, beleg=""):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            record = w.prove_person(self.cfg, self.clients, person, beleg_text=beleg)
+        return record, buf.getvalue()
+
+    def _alt_verdacht_zeilen(self):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT schluessel, ergebnis FROM verdacht_geprueft").fetchall()
+        finally:
+            con.close()
+
+    def _export_dir(self):
+        d = os.path.join(self.tmp.name, "export")
+        self.cfg["PARTEIEN_EXPORT_DIR"] = d
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _seed(self, norm, domains):
+        con = w.open_state(self.state_dir)
+        try:
+            w._bekannt_speichern(con, norm, [], list(domains), "sperre")
+        finally:
+            con.close()
+
+    def _seiten(self, domain, *bloecke):
+        innere = "".join(f"<p>{b}</p>" for b in bloecke)
+        return {f"https://{domain}":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+                f"https://{domain}/impressum":
+                f"<html><body><h1>Impressum</h1>{innere}</body></html>"}
+
+    def _schreib(self, d, partei, email, domain, regel):
+        with open(os.path.join(d, "abmahner-verdacht.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"zeit": "2026-11-14T10:00:00+00:00", "email": email,
+                                 "domain": domain, "regel": regel, "partei": partei}) + "\n")
+
+    def _tick(self):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = w.tick(self.cfg, self.clients)
+        return code, buf.getvalue()
+
+    def _zeilen(self):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT schluessel, ergebnis FROM verdacht_geprueft").fetchall()
+        finally:
+            con.close()
+
+    def _vetter_seite(self):
+        return ("<html><body><h1>Impressum</h1>"
+                "<p>Beispiel Finanz GmbH</p>"
+                "<p>Musterweg 1</p>"
+                "<p>12345 Musterstadt</p>"
+                "<p>Vertreten durch: Erika Beispiel</p>"
+                "<p>Hinweise</p>"
+                "<p>Verantwortlich für den Inhalt: Max Muster</p></body></html>")
+
+    def test_namensvetter_fremder_betreiber_verdacht_keine_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed("max muster", ["muster-a.example"])
+        kandidat = "pp-vetter.example"
+        self._schreib(d, "Max Muster", f"info@{kandidat}", kandidat, "person")
+        self.clients.pages = {
+            **self._seiten("muster-a.example",
+                           f"Max Muster, Inhaber, {self.ADRESSE_A}"),
+            f"https://{kandidat}":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+            f"https://{kandidat}/impressum": self._vetter_seite(),
+        }
+        self.assertEqual(w._alt_a_regel(
+            self.clients.pages[f"https://{kandidat}/impressum"], "Max Muster", ""), "")
+        code, _ = self._tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["kein_beleg"])
+        self.assertEqual(self.clients.blocked, [])
+
+    def test_namensvetter_fremder_betreiber_alt_keine_sperre(self):
+        kandidat = "pp-vetter-alt.example"
+        self.clients.grounding = {"Muster": [kandidat]}
+        self.clients.pages = {
+            f"https://{kandidat}/impressum": self._vetter_seite(),
+        }
+        record, err = self._prove({"name": "Max Muster", "firma": "",
+                                    "mails": [], "domains": []},
+                                   beleg=f"Abmahnung Max Muster, {self.ADRESSE_A}.")
+        self.assertEqual(record["domains"], [])
+        self.assertNotIn("Alt-Verdacht", err)
+        self.assertEqual(self._alt_verdacht_zeilen(), [])
+
+    def test_form_a_gleiche_anschrift_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed("max muster", ["muster-a.example"])
+        kandidat = "pp-forma-anschrift.example"
+        self._schreib(d, "Max Muster", f"info@{kandidat}", kandidat, "person")
+        self.clients.pages = {
+            **self._seiten("muster-a.example",
+                           f"Max Muster, Inhaber, Muster Web GmbH, {self.ADRESSE_A}"),
+            **self._seiten(kandidat, "Max Muster", "c/o Muster Web GmbH",
+                           "Musterweg 1", "12345 Musterstadt", "Telefon: 030 1111111"),
+        }
+        self.assertEqual(w._alt_a_regel(
+            self.clients.pages[f"https://{kandidat}/impressum"], "Max Muster", ""),
+            "person")
+        code, _ = self._tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["gesperrt"])
+        self.assertEqual(set(self.clients.blocked), {kandidat, f"info@{kandidat}"})
+
+    def test_form_a_maildomain_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed("max muster", ["muster-a.example"])
+        kandidat = "pp-forma-mail.example"
+        self._schreib(d, "Max Muster", f"info@{kandidat}", kandidat, "person")
+        self.clients.pages = {
+            **self._seiten("muster-a.example",
+                           f"Max Muster, Inhaber, {self.ADRESSE_A}"),
+            **self._seiten(kandidat, "Max Muster", "Anderer Weg 9",
+                           "67890 Andersstadt", "E-Mail: hallo@muster-a.example"),
+        }
+        code, _ = self._tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["gesperrt"])
+        self.assertEqual(set(self.clients.blocked), {kandidat, f"info@{kandidat}"})
+
+    def _form_b_seite(self, strasse, plz_ort, kandidat):
+        return self._seiten(kandidat, "Muster & Muster GbR", strasse, plz_ort,
+                            "Vertreten durch:", "Max Muster", "Erika Muster",
+                            "Telefon: 040 2222222", f"E-Mail: info@{kandidat}")[
+            f"https://{kandidat}/impressum"]
+
+    def test_form_b_ohne_zweites_merkmal_keine_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed("max muster", ["muster-a.example"])
+        kandidat = "pp-formb-ohne.example"
+        self._schreib(d, "Max Muster", f"info@{kandidat}", kandidat, "person")
+        seite = self._form_b_seite("Anderer Weg 9", "67890 Andersstadt", kandidat)
+        self.assertEqual(w._alt_a_regel(seite, "Max Muster", ""), "person")
+        self.clients.pages = {
+            **self._seiten("muster-a.example",
+                           f"Max Muster, Inhaber, {self.ADRESSE_A}, Tel. 030 1111111"),
+            f"https://{kandidat}":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+            f"https://{kandidat}/impressum": seite,
+        }
+        code, _ = self._tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["kein_beleg"])
+        self.assertEqual(self.clients.blocked, [])
+
+    def test_form_b_mit_gleicher_anschrift_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed("max muster", ["muster-a.example"])
+        kandidat = "pp-formb-mit.example"
+        self._schreib(d, "Max Muster", f"info@{kandidat}", kandidat, "person")
+        seite = self._form_b_seite("Musterweg 1", "12345 Musterstadt", kandidat)
+        self.clients.pages = {
+            **self._seiten("muster-a.example",
+                           f"Max Muster, Inhaber, {self.ADRESSE_A}, Tel. 030 1111111"),
+            f"https://{kandidat}":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+            f"https://{kandidat}/impressum": seite,
+        }
+        code, _ = self._tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["gesperrt"])
+        self.assertEqual(set(self.clients.blocked), {kandidat, f"info@{kandidat}"})
+
+    def test_grenze_nur_nachname_kein_treffer(self):
+        page = ("<html><body><h1>Impressum</h1><p>Muster</p>"
+                "<p>Musterweg 1</p><p>12345 Musterstadt</p></body></html>")
+        self.assertEqual(w._alt_a_regel(page, "Max Muster", ""), "")
+
+    def test_grenze_name_in_zweiter_zeile_kein_treffer(self):
+        page = ("<html><body><h1>Impressum</h1><p>Muster Web GmbH</p>"
+                "<p>Max Muster</p><p>Musterweg 1</p>"
+                "<p>12345 Musterstadt</p></body></html>")
+        self.assertEqual(w._alt_a_regel(page, "Max Muster", ""), "")
+
+    def test_grenze_ohne_echte_startzeile_kein_treffer(self):
+        page = ("<html><body><main><p>Max Muster</p>"
+                "<p>Musterweg 1, 12345 Musterstadt</p></main></body></html>")
+        self.assertEqual(w._alt_a_regel(page, "Max Muster", ""), "")
+
+    def test_grenze_vierte_namenszeile_kein_treffer(self):
+        page = ("<html><body><h1>Impressum</h1>"
+                "<p>Muster GmbH, Musterweg 5, 12345 Musterstadt</p>"
+                "<p>Vertreten durch:</p>"
+                "<p>Max Muster</p>"
+                "<p>Moritz Muster</p>"
+                "<p>Erika Beispiel</p>"
+                "<p>Hans Hof</p></body></html>")
+        self.assertEqual(w._alt_a_regel(page, "Max Muster", ""), "person")
+        self.assertEqual(w._alt_a_regel(page, "Hans Hof", ""), "")
+
+    def test_form_a_titel_erlaubt(self):
+        for erste in ("Dr. Max Muster", "Prof. Max Muster", "Prof. Dr. Max Muster"):
+            with self.subTest(erste=erste):
+                page = ("<html><body><h1>Impressum</h1>"
+                        f"<p>{erste}</p><p>Musterweg 1</p>"
+                        "<p>12345 Musterstadt</p></body></html>")
+                self.assertEqual(w._alt_a_regel(page, "Max Muster", ""), "person")
+
+    def test_form_a_alt_mit_beleg_anschrift_sperre(self):
+        kandidat = "pp-forma-alt.example"
+        self.clients.grounding = {"Muster": [kandidat]}
+        self.clients.pages = {
+            f"https://{kandidat}/impressum": self._seiten(
+                kandidat, "Max Muster", "Musterweg 1", "12345 Musterstadt")[
+                f"https://{kandidat}/impressum"],
+        }
+        record, err = self._prove({"name": "Max Muster", "firma": "",
+                                    "mails": [], "domains": []},
+                                   beleg=f"Abmahnung Max Muster, {self.ADRESSE_A}.")
+        self.assertEqual(record["domains"], [kandidat])
+        self.assertNotIn("Alt-Verdacht", err)
+
+
 if __name__ == "__main__":
     unittest.main()

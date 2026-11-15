@@ -1852,6 +1852,29 @@ def _alt_a_regel(seite, name, firma):
         return "firma"
     if _alt_rolle_name_trifft(text, name):
         return "person"
+    span = _betreiber_span(seite)
+    if span is None:
+        return ""
+    zeilen, start, plz, ende = span
+    if _ist_echte_startzeile(zeilen, start):  # A1pp Form A: Name in erster Zeile
+        for i in range(start + 1, plz):
+            erste = zeilen[i][0]
+            if not (erste or "").strip():
+                continue
+            worte = _person_worte(erste)
+            if (_person_trifft(erste, name)
+                    and _ohne_rollen(worte) == worte):  # nur Satzzeichen und Titel
+                return "person"
+            break  # nur die erste Zeile zählt, c/o danach ist egal
+    for i in range(start, ende):  # A1pp Form B: Name nach Rollen-Label
+        if not _ist_rollen_label_ohne_namen(zeilen[i][0]):
+            continue
+        for k in range(1, 4):
+            j = i + k
+            if j >= ende or not _ist_namens_zeile(zeilen[j][0]):
+                break
+            if _person_trifft(zeilen[j][0], name):
+                return "person"
     return ""
 
 

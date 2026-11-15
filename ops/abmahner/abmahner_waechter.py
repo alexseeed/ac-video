@@ -76,6 +76,11 @@ FIRMENWORTE = frozenset({"consulting", "marketing", "media", "digital", "agentur
                          "studio", "studios", "recruiting", "personal", "management",
                          "production", "produktion", "verlag", "group", "gruppe", "systems",
                          "it", "gmbh", "ug", "heeg", "alexander"})
+_FIRMENKENNWORTE = frozenset({"consulting", "marketing", "media", "digital", "agentur", "agency",
+                              "design", "webdesign", "services", "service", "solutions", "software",
+                              "studio", "studios", "recruiting", "personal", "management",
+                              "production", "produktion", "verlag", "group", "gruppe", "systems",
+                              "it"})
 LEGAL_FORMS = re.compile(r"\b(gmbh|ug|e\.k\.|ek|haftungsbeschr.nkt|gbr|ohg|kg|ag|gmbh\s*&\s*co\.?\s*kg)\b", re.I)
 RELEVANT_ARTEN = {"abmahnung", "unterlassung_werbung", "schadensersatz_spam"}
 MAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
@@ -1311,9 +1316,15 @@ _BR_SPLIT_RE = re.compile(r"(?i)(<br[^>]*>)")
 _HEAD_OPEN_RE = re.compile(r"(?i)<h[1-6](\s[^>]*)?>")
 _TELEFON_RE = re.compile(r"(?:\+49|0049|0)[\d\s\-/()]{6,}\d")
 _AZ_RE = re.compile(r"(?i)\b(az|aktenzeichen)\.?[\d\s/\-.]*\d")
-_HAUSNR_PLZ_RE = re.compile(r"(\d+)\s?([a-z]?)[\s,;:\-–—/]*(\d{5})(?![0-9])")
-_SATZZEICHEN_RE = re.compile(r"[.,;:!?()\[\]{}<>\"'“”„‚‘»«–—\-/\n]+")
+_HAUSNR_PLZ_RE = re.compile(r"(\d+)\s?([a-z]?)[\s,;:|·\-–—/]*(\d{5})(?![0-9])")
+_SATZZEICHEN_RE = re.compile(r"[.,;:!?()\[\]{}<>\"'“”„‚‘»«–—/\n]+")
 _PLZ_ORT_RE = re.compile(r"(\d{5})\s+([a-zäöüß][a-zäöüß\-]*)")
+_BETREIBER_TRENN_RE = re.compile(r"(?i)<br[^>]*>|</?(?:p|div|li|h1|h2|h3|h4|h5|h6|tr|td|section|address)[^>]*>")
+_SCRIPT_STYLE_RE = re.compile(r"(?is)<(script|style).*?</\1>")
+_MAIN_RE = re.compile(r"(?is)<main[^>]*>(.*?)</main>")
+_BODY_RE = re.compile(r"(?is)<body[^>]*>(.*?)</body>")
+_NAV_HF_RE = re.compile(r"(?is)<(?:nav|header|footer)[^>]*>.*?</(?:nav|header|footer)>")
+_PLZ4_ORT_RE = re.compile(r"(?<![0-9])[0-9]{4}(?![0-9])\s+[A-Za-zÄÖÜäöüß][A-Za-zäöüß\-]*")
 
 
 def _ist_agentur_label(text):
@@ -1395,10 +1406,90 @@ def _ohne_agentur_abschnitte(html_text):
     return "".join(out)
 
 
+def _betreiber_zeilen(page_html):
+    """[(Text, HTML)] des Hauptinhalts: <main>, sonst <body> ohne nav/header/footer."""
+    import html as _html
+    roh = _SCRIPT_STYLE_RE.sub(" ", page_html or "")
+    treffer = _MAIN_RE.search(roh)
+    if treffer:
+        inhalt = treffer.group(1)
+    else:
+        body = _BODY_RE.search(roh)
+        inhalt = body.group(1) if body else roh
+        inhalt = _NAV_HF_RE.sub(" ", inhalt)
+    out = []
+    for stueck in _BETREIBER_TRENN_RE.split(inhalt):
+        for zeile_html in re.split(r"\r?\n", stueck or ""):
+            text = re.sub(r"\s+", " ", _html.unescape(
+                re.sub(r"<[^>]+>", " ", zeile_html or ""))).strip()
+            if text:
+                out.append((text, zeile_html or ""))
+    return out
+
+
+def _ist_block_start(text):
+    low = (text or "").lower()
+    if "impressum" in low or "anbieterkennzeichnung" in low:
+        return True
+    if "angaben" in low and ("gem" in low or "§" in low):
+        return ("§" in low or " 5" in low or "tmg" in low or "ddg" in low
+                or "mstv" in low or "ecg" in low)
+    return False
+
+
+def _ist_plz_zeile(text):
+    if PLZ_RE.search(text or ""):
+        return True
+    if "©" in (text or "") or "copyright" in (text or "").lower():
+        return False  # Jahreszahl im Footer ist keine AT/CH-PLZ
+    match = _PLZ4_ORT_RE.search(text or "")
+    if not match:
+        return False
+    ort = match.group(0).split(None, 1)[1] if " " in match.group(0).strip() else ""
+    return len(ort.strip(" -–—.,;:!?")) > 1
+
+
+def _betreiber_span(page_html):
+    """(Zeilen, Start, PLZ-Index) oder None ohne PLZ-Zeile."""
+    zeilen = _betreiber_zeilen(page_html)
+    if not zeilen:
+        return None
+    texte = [t for t, _ in zeilen]
+    start = next((i for i, t in enumerate(texte) if _ist_block_start(t)), 0)
+    plz = next((i for i in range(start, len(texte)) if _ist_plz_zeile(texte[i])), None)
+    if plz is None:
+        return None
+    return zeilen, start, plz
+
+
+def _betreiber_block(page_html):
+    """Betreiber-Block als Textzeilen oder None (A1kk).
+
+    Start ab „Impressum“/„Angaben gemäß § 5“/„Anbieterkennzeichnung“, sonst ab
+    Hauptinhalt. Ende: PLZ-Zeile plus bis zu 4 Folgezeilen. Ohne PLZ-Zeile
+    kein Block, also kein Beleg.
+    """
+    span = _betreiber_span(page_html)
+    if span is None:
+        return None
+    zeilen, start, plz = span
+    return [t for t, _ in zeilen[start:plz + 5]]
+
+
+def _betreiber_block_html(page_html):
+    """HTML der Block-Zeilen für Mail-/Link-Merkmale oder None."""
+    span = _betreiber_span(page_html)
+    if span is None:
+        return None
+    zeilen, start, plz = span
+    return "\n".join(h for _, h in zeilen[start:plz + 5])
+
+
 def _anschrift_schluessel(text):
     """Anschrift-Schlüssel „straße … nummer plz“ aus Text (alle Straßenwörter)."""
     roh = _strip_tags(text) if "<" in (text or "") else (text or "")
     roh = (roh or "").lower()
+    roh = re.sub(r"(?<=[a-zäöüß])\.(?=\s*\d)", "", roh)  # „Musterstr. 9“ wie „Musterstr 9“
     out = set()
     for treffer in _HAUSNR_PLZ_RE.finditer(roh):
         nummer = treffer.group(1) + treffer.group(2)
@@ -1451,16 +1542,19 @@ def _link_hosts(html_text):
 
 
 def _impressum_match_zusatz(page_text, name, firma):
-    """Impressum-Beleg der Zusatzsuche: Firmenkern oder Name je Satzteil exakt."""
-    page_text = _ohne_agentur_abschnitte(page_text)
-    if _firma_kern_trifft(firma, _words(_strip_tags(page_text))):
+    """Impressum-Beleg der Zusatzsuche: Firmenkern oder Name je Satzteil exakt (nur Betreiber-Block)."""
+    gefiltert = _ohne_agentur_abschnitte(page_text)
+    block = _betreiber_block(gefiltert)
+    if not block:
+        return False
+    text = "\n".join(block)
+    if _firma_kern_trifft(firma, _words(text)):
         return True
     n = _name_bereit(name)
     if n is None:
         return False
-    roh = re.sub(r"(?is)<(script|style).*?</\1>", " ", page_text or "")
-    for zeile in re.split(r"<[^>]*>|\n", roh):
-        satz = re.sub(r"(?<!\w)([A-Za-zÄÖÜäöüß])\.", r"\1", _strip_tags(zeile))
+    for zeile in text.split("\n"):
+        satz = re.sub(r"(?<!\w)([A-Za-zÄÖÜäöüß])\.", r"\1", zeile)
         satz = _TITEL_PUNKT.sub(r"\1 ", _ohne_gender_sep(satz))
         if any(_gruppe_trifft(g, n) for stueck in re.split(r"[.:;]", satz)
                for g in _PERSON_TRENNER.split(stueck)):
@@ -1503,11 +1597,15 @@ def _alt_rolle_name_trifft(seite, name):
 
 
 def _alt_a_regel(seite, name, firma):
-    """Alter Weg a): „firma“ bei Firmenkern, „person“ bei Name mit Rolle, sonst „“."""
+    """Alter Weg a): „firma“/„person“ nur aus dem Betreiber-Block, sonst „“."""
     gefiltert = _ohne_agentur_abschnitte(seite)
-    if _firma_kern_trifft(firma, _words(_strip_tags(gefiltert))):
+    block = _betreiber_block(gefiltert)
+    if not block:
+        return ""
+    text = "\n".join(block)
+    if _firma_kern_trifft(firma, _words(text)):
         return "firma"
-    if _alt_rolle_name_trifft(gefiltert, name):
+    if _alt_rolle_name_trifft(text, name):
         return "person"
     return ""
 
@@ -1569,14 +1667,37 @@ def _treffer_abschnitte(seite, name, firma, mit_rolle):
     return out
 
 
+def _block_merkmale(seite, name, firma, mit_rolle):
+    """(Anschrift, Telefone, Mail-Domains, Links) aus dem Treffer-Block oder leer."""
+    gefiltert = _ohne_agentur_abschnitte(seite)
+    block = _betreiber_block(gefiltert)
+    if not block:
+        return set(), set(), set(), set()
+    if mit_rolle:
+        if not _alt_a_regel(seite, name, firma):
+            return set(), set(), set(), set()
+    elif not _impressum_match_zusatz(seite, name, firma):
+        return set(), set(), set(), set()
+    text = "\n".join(block)
+    html = _betreiber_block_html(gefiltert) or text
+    return (_anschrift_schluessel(text), _telefone_im_text(text),
+            _mail_domains(html), _link_hosts(html))
+
+
 def _alt_merkmale(seiten, name, firma):
-    """(Anschrift, PLZ-Ort, Telefone) aus den Treffer-Abschnitten der Seiten."""
+    """(Anschrift, PLZ-Ort, Telefone) aus den Treffer-Blöcken der Seiten."""
     anschrift, plz_ort, telefone = set(), set(), set()
     for seite in seiten:
-        for abschnitt in _treffer_abschnitte(seite, name, firma, True):
-            anschrift |= _anschrift_schluessel(abschnitt)
-            plz_ort |= _plz_ort_schluessel(abschnitt)
-            telefone |= _telefone_im_text(abschnitt)
+        if not _alt_a_regel(seite, name, firma):
+            continue
+        gefiltert = _ohne_agentur_abschnitte(seite)
+        block = _betreiber_block(gefiltert)
+        if not block:
+            continue
+        text = "\n".join(block)
+        anschrift |= _anschrift_schluessel(text)
+        plz_ort |= _plz_ort_schluessel(text)
+        telefone |= _telefone_im_text(text)
     return anschrift, plz_ort, telefone
 
 
@@ -1900,25 +2021,21 @@ def _bekannt_speichern(con, norm, mails, domains, quelle):
 
 
 def _zusatz_zweitmerkmal(kandidat, seiten, name, firma, belegt, belegt_seiten, feeder_a):
-    """Zweites Merkmal a–e der Zusatzsuche: True heißt sperren.
-
-    Anschrift, Telefon, Mail-Domains und Links zählen nur aus dem Abschnitt mit
-    dem Namens- oder Firmentreffer, auf Kandidaten- und auf belegter Seite.
-    """
+    """Zweites Merkmal a–e der Zusatzsuche: True heißt sperren (nur Betreiber-Blöcke)."""
     kand_a, kand_t, kand_m, kand_l = set(), set(), set(), set()
     for page in seiten:
-        for abschnitt in _treffer_abschnitte(page, name, firma, False):
-            kand_a |= _anschrift_schluessel(abschnitt)
-            kand_t |= _telefone_im_text(abschnitt)
-            kand_m |= _mail_domains(abschnitt)
-            kand_l |= _link_hosts(abschnitt)
+        a, t, m, l = _block_merkmale(page, name, firma, False)
+        kand_a |= a
+        kand_t |= t
+        kand_m |= m
+        kand_l |= l
     bel_a, bel_t, bel_m, bel_l = set(), set(), set(), set()
     for page in belegt_seiten:
-        for abschnitt in _treffer_abschnitte(page, name, firma, False):
-            bel_a |= _anschrift_schluessel(abschnitt)
-            bel_t |= _telefone_im_text(abschnitt)
-            bel_m |= _mail_domains(abschnitt)
-            bel_l |= _link_hosts(abschnitt)
+        a, t, m, l = _block_merkmale(page, name, firma, False)
+        bel_a |= a
+        bel_t |= t
+        bel_m |= m
+        bel_l |= l
     if kand_a & (bel_a | feeder_a):  # a) gleiche Anschrift
         return True
     if kand_t & bel_t:  # b) gleiche Telefonnummer
@@ -1929,23 +2046,37 @@ def _zusatz_zweitmerkmal(kandidat, seiten, name, firma, belegt, belegt_seiten, f
         return True
     if any(h == kandidat or h.endswith("." + kandidat) for h in bel_l):
         return True
-    if firma and _firma_core(firma).strip():  # e) Firmenkern in beiden Impressen
-        kand_f = any(_firma_kern_trifft(firma, _words(_strip_tags(_ohne_agentur_abschnitte(p))))
-                     for p in seiten)
-        bel_f = any(_firma_kern_trifft(firma, _words(_strip_tags(_ohne_agentur_abschnitte(p))))
-                    for p in belegt_seiten)
-        if kand_f and bel_f:
+    if firma and _firma_core(firma).strip():  # e) Firmenkern in beiden Betreiber-Blöcken
+        def _kern_in_block(p):
+            block = _betreiber_block(_ohne_agentur_abschnitte(p))
+            return bool(block) and _firma_kern_trifft(firma, _words("\n".join(block)))
+        if any(_kern_in_block(p) for p in seiten) and any(_kern_in_block(p) for p in belegt_seiten):
             return True
     return False
+
+
+def _ab_partei(stueck, worte):
+    """Stück ab dem ersten Parteiwort (Kanzlei-Anschrift davor zählt nicht)."""
+    low = (stueck or "").lower()
+    pos = None
+    for wort in worte or []:
+        if len(wort) <= 1:
+            continue
+        match = re.search(r"(?<![a-zäöüß0-9])" + re.escape(wort) + r"(?![a-zäöüß0-9])", low)
+        if match and (pos is None or match.start() < pos):
+            pos = match.start()
+    return stueck[pos:] if pos is not None else stueck
 
 
 def _beleg_merkmale(beleg_text, name, firma):
     """(Anschrift-Schlüssel, Telefone) nur aus Beleg-Zeilen mit Name oder Firma.
 
-    Kanzlei-Briefkopf, eigene Anschrift und Aktenzeichen zählen nicht.
+    Kanzlei-Briefkopf, eigene Anschrift und Aktenzeichen zählen nicht. Im
+    Treffer-Satz zählt nur das Stück ab dem Parteinamen (A1kk B7).
     """
     n = [wort for wort in _name_worte(name) if len(wort) > 1]
     fkern = _firma_core_feeder(firma) if firma else ""
+    kernworte = (_firma_core(firma).split() + fkern.split()) if firma else []
     anschrift, telefone = set(), set()
     # Satzende nur vor Großbuchstaben und nie nach Initialen („e.K.“, „Max M. Muster“).
     for stueck in re.split(r"\n|(?<!\b[A-ZÄÖÜ])[.!?]+(?=\s+[A-ZÄÖÜ])", beleg_text or ""):
@@ -1956,14 +2087,14 @@ def _beleg_merkmale(beleg_text, name, firma):
             continue
         if firma and (_firma_kern_trifft(firma, worte)
                       or (fkern and _firma_kern_trifft(firma, worte, fkern))):
-            pass  # Firmenkern auch ohne Rechtsform („Muster Werbemittel“ ohne „e.K.“)
+            relevant = _ab_partei(stueck, kernworte)
         elif n and all(wort in set(_person_worte(stueck)) for wort in n):
-            pass
+            relevant = _ab_partei(stueck, n)
         else:
             continue
-        anschrift |= _anschrift_schluessel(stueck)
-        anschrift |= _plz_ort_schluessel(stueck)
-        telefone |= _telefone_im_text(stueck)
+        anschrift |= _anschrift_schluessel(relevant)
+        anschrift |= _plz_ort_schluessel(relevant)
+        telefone |= _telefone_im_text(relevant)
     return anschrift, telefone
 
 
@@ -3491,7 +3622,7 @@ def _ist_firmenname(text):
         return True
     if _contains_sequence(worte, ["e", "k"]):
         return True
-    return any(wort in FIRMENWORTE for wort in worte)
+    return any(wort in _FIRMENKENNWORTE for wort in worte)
 
 
 def _verdacht_belegt(cfg, clients, con, norm, roh, bekannte_domains, domain, regel):

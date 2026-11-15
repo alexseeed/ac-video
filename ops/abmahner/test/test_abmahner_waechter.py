@@ -406,7 +406,7 @@ class BelegenDryRun(Base):
     def test_firmenname_mit_impressum_wird_eindeutig(self):
         self.set_cursor()
         self.clients.activities = [
-            act("b1", "2026-11-02T10:00:00+01:00", "Abmahnung: Cedra", "Cedra Media GmbH mahnt ab"),
+            act("b1", "2026-11-02T10:00:00+01:00", "Abmahnung: Cedra", "Cedra Media GmbH, Birkenstraße 2, 80331 München, mahnt ab"),
         ]
         self.make_ac_db([])
         self.clients.gemini = {"b1": gemini_fall(
@@ -414,7 +414,8 @@ class BelegenDryRun(Base):
         self.clients.grounding = {"Cedra": ["firma-cedra.example"]}
         self.clients.pages = {
             "https://firma-cedra.example": "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
-            "https://firma-cedra.example/impressum": "<html><body><h1>Impressum</h1><p>Cedra Media GmbH, München</p></body></html>",
+            # A1hh: zweites Merkmal (Anschrift aus dem Beleg) für den alten Weg ergänzt
+            "https://firma-cedra.example/impressum": "<html><body><h1>Impressum</h1><p>Cedra Media GmbH, Birkenstraße 2, 80331 München</p></body></html>",
         }
         code = w.run(self.cfg, self.clients, dry_run=True)
         self.assertEqual(code, 0)
@@ -451,14 +452,15 @@ class BelegenDryRun(Base):
         self.cfg["FEEDER_STATE_DBS"] = [feeder]
         self.set_cursor()
         self.clients.activities = [
-            act("d1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Feeder Firma mahnt ab"),
+            act("d1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Feeder Firma, Musterweg 9, 12345 Musterstadt, mahnt ab"),
         ]
         self.make_ac_db([])
         self.clients.gemini = {"d1": gemini_fall(
             "abmahnung", person("abmahner", firma="Feeder Firma GmbH"))}
         self.clients.pages = {
             "https://feeder-firma.example": "<html><body>Start</body></html>",
-            "https://feeder-firma.example/impressum": "<html><body><h1>Impressum</h1><p>Feeder Firma GmbH</p></body></html>",
+            # A1hh: zweites Merkmal (Anschrift aus dem Beleg) für den alten Weg ergänzt
+            "https://feeder-firma.example/impressum": "<html><body><h1>Impressum</h1><p>Feeder Firma GmbH, Musterweg 9, 12345 Musterstadt</p></body></html>",
         }
         code = w.run(self.cfg, self.clients, dry_run=True)
         self.assertEqual(code, 0)
@@ -469,7 +471,7 @@ class BelegenDryRun(Base):
     def test_crm_leadsuche_liefert_kandidaten_domain(self):
         self.set_cursor()
         self.clients.activities = [
-            act("c1", "2026-11-02T10:00:00+01:00", "Abmahnung: Novafiktiv", "Firma mahnt ab"),
+            act("c1", "2026-11-02T10:00:00+01:00", "Abmahnung: Novafiktiv", "Firma, Musterweg 9, 12345 Musterstadt, mahnt ab"),
         ]
         self.make_ac_db([])
         self.clients.gemini = {"c1": gemini_fall(
@@ -478,7 +480,8 @@ class BelegenDryRun(Base):
             {"url": "https://novafiktiv.example", "emails": ["info@novafiktiv.example"]}]}
         self.clients.pages = {
             "https://novafiktiv.example": "<html><body>Start</body></html>",
-            "https://novafiktiv.example/impressum": "<html><body><h1>Impressum</h1><p>Novafiktiv Consulting GmbH</p></body></html>",
+            # A1hh: zweites Merkmal (Anschrift aus dem Beleg) für den alten Weg ergänzt
+            "https://novafiktiv.example/impressum": "<html><body><h1>Impressum</h1><p>Novafiktiv Consulting GmbH, Musterweg 9, 12345 Musterstadt</p></body></html>",
         }
         code = w.run(self.cfg, self.clients, dry_run=True)
         self.assertEqual(code, 0)
@@ -838,6 +841,7 @@ class Geheimnisse(Base):
 
 
 class Altfaelle(Base):
+    # A1hh: alt-11 trägt Beleg-Anschrift als zweites Merkmal (alter Weg braucht a+b).
     def test_dry_run_findet_erwartete_domains_ohne_anwalt_kunde(self):
         data = altfaelle()
         self.make_ac_db([])
@@ -925,12 +929,13 @@ class A1bImpressum(Base):
     def test_firma_mit_rechtsform_trifft(self):
         self.set_cursor()
         self.make_ac_db([])
-        self.clients.activities = [act("p3", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        # A1hh: Beleg-Anschrift als zweites Merkmal ergänzt (alter Weg braucht a+b)
+        self.clients.activities = [act("p3", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text, Musterweg 9, 12345 Musterstadt.")]
         self.clients.gemini = {"p3": gemini_fall("abmahnung", person("abmahner", firma="Platzwortaa UG"))}
         self.clients.grounding = {"Platzwortaa": ["kandidat-a1b.example"]}
         self.clients.pages = {
             "https://kandidat-a1b.example": "<html><body>Start</body></html>",
-            "https://kandidat-a1b.example/impressum": "<html><body><p>Platzwortaa UG (haftungsbeschränkt) Platzwortcc Platzwortee</p></body></html>",
+            "https://kandidat-a1b.example/impressum": "<html><body><p>Platzwortaa UG (haftungsbeschränkt) Platzwortcc Platzwortee, Musterweg 9, 12345 Musterstadt</p></body></html>",
         }
         code = w.run(self.cfg, self.clients, dry_run=True)
         self.assertEqual(code, 0)
@@ -941,12 +946,13 @@ class A1bImpressum(Base):
     def test_kurzer_kern_braucht_rechtsform_daneben(self):
         self.set_cursor()
         self.make_ac_db([])
-        self.clients.activities = [act("p4", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+        # A1hh: Beleg-Anschrift als zweites Merkmal ergänzt (alter Weg braucht a+b)
+        self.clients.activities = [act("p4", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text, Musterweg 9, 12345 Musterstadt.")]
         self.clients.gemini = {"p4": gemini_fall("abmahnung", person("abmahner", firma="OSC UG"))}
         self.clients.grounding = {"OSC": ["kandidat-a1b.example"]}
         self.clients.pages = {
             "https://kandidat-a1b.example": "<html><body>Start</body></html>",
-            "https://kandidat-a1b.example/impressum": "<html><body><p>OSC UG, Berlin</p></body></html>",
+            "https://kandidat-a1b.example/impressum": "<html><body><p>OSC UG, Musterweg 9, 12345 Musterstadt</p></body></html>",
         }
         code = w.run(self.cfg, self.clients, dry_run=True)
         self.assertEqual(code, 0)
@@ -2882,7 +2888,7 @@ class A1jAusschlussKandidaten(Base):
         self.set_cursor()
         self.make_ac_db([])
         self.clients.activities = [
-            act("i1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text")]
+            act("i1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Text, Musterweg 9, 12345 Musterstadt.")]
         self.clients.gemini = {"i1": gemini_fall(
             "abmahnung", person("abmahner", firma="Instant Beispiel AG"))}
         self.clients.instantly_leads = {"Instant Beispiel AG": [
@@ -2890,8 +2896,9 @@ class A1jAusschlussKandidaten(Base):
              "website": "https://instant-beispiel.example"}]}
         self.clients.pages = {
             "https://instant-beispiel.example": "<html><body>Start</body></html>",
+            # A1hh: zweites Merkmal (Anschrift aus dem Beleg) für den alten Weg ergänzt
             "https://instant-beispiel.example/impressum":
-                "<html><body><p>Instant Beispiel AG, Berlin</p></body></html>",
+                "<html><body><p>Instant Beispiel AG, Musterweg 9, 12345 Musterstadt</p></body></html>",
         }
         code = w.run(self.cfg, self.clients, dry_run=True)
         self.assertEqual(code, 0)
@@ -3115,11 +3122,12 @@ class A1kTrockenlauf(Base):
         self.make_ac_db([])
         self.clients.activities = [
             act("k3", "2026-11-02T10:00:00+01:00",
-                "Abmahnung: Musterbau GmbH", "Musterbau mahnt ab.")]
+                "Abmahnung: Musterbau GmbH", "Musterbau, Musterweg 9, 12345 Musterstadt, mahnt ab.")]
         self.clients.gemini = {"k3": gemini_fall(
             "abmahnung", person("abmahner", firma="Musterbau GmbH",
                                 domains=["musterbau.example", "jurawelt.com"]))}
-        seite = "<html><body><h1>Impressum</h1><p>Musterbau GmbH, Berlin</p></body></html>"
+        # A1hh: zweites Merkmal (Anschrift aus dem Beleg) für den alten Weg ergänzt
+        seite = "<html><body><h1>Impressum</h1><p>Musterbau GmbH, Musterweg 9, 12345 Musterstadt</p></body></html>"
         self.clients.pages = {
             "https://musterbau.example/impressum": seite,
             "https://jurawelt.com/impressum": seite,
@@ -3134,11 +3142,12 @@ class A1kTrockenlauf(Base):
         self.make_ac_db([])
         self.clients.activities = [
             act("k4", "2026-11-02T10:00:00+01:00",
-                "Abmahnung: Musterwerk GmbH", "Musterwerk mahnt ab.")]
+                "Abmahnung: Musterwerk GmbH", "Musterwerk, Musterweg 9, 12345 Musterstadt, mahnt ab.")]
         self.clients.gemini = {"k4": gemini_fall(
             "abmahnung", person("abmahner", firma="Musterwerk GmbH",
                                 domains=["www.musterwerk.example", "musterwerk.example"]))}
-        seite = "<html><body><h1>Impressum</h1><p>Musterwerk GmbH, Berlin</p></body></html>"
+        # A1hh: zweites Merkmal (Anschrift aus dem Beleg) für den alten Weg ergänzt
+        seite = "<html><body><h1>Impressum</h1><p>Musterwerk GmbH, Musterweg 9, 12345 Musterstadt</p></body></html>"
         self.clients.pages = {
             "https://musterwerk.example/impressum": seite,
             "https://www.musterwerk.example/impressum": seite,
@@ -4066,14 +4075,15 @@ class A1mCrmSucheRobust(Base):
         self.make_ac_db([])
         self.clients.activities = [
             act("c9", "2026-11-02T10:00:00+01:00",
-                "Abmahnung: Spezial", "Müller Spezial GmbH mahnt ab.")]
+                "Abmahnung: Spezial", "Müller Spezial GmbH, Musterweg 9, 12345 Musterstadt, mahnt ab.")]
         self.clients.gemini = {"c9": gemini_fall(
             "abmahnung", person("abmahner", firma="Müller Spezial GmbH"))}
         self.clients.crm_search_fail = w.StepError("crm", "CRM-Leadsuche: HTTP 400")
         self.clients.grounding = {"Müller": ["spezial.example"]}
         self.clients.pages = {
+            # A1hh: zweites Merkmal (Anschrift aus dem Beleg) für den alten Weg ergänzt
             "https://spezial.example/impressum":
-                "<html><body><h1>Impressum</h1><p>Müller Spezial GmbH, Berlin</p></body></html>",
+                "<html><body><h1>Impressum</h1><p>Müller Spezial GmbH, Musterweg 9, 12345 Musterstadt</p></body></html>",
         }
         code = w.run(self.cfg, self.clients, dry_run=True)
         self.assertEqual(code, 0)
@@ -4087,14 +4097,15 @@ class A1mCrmSucheRobust(Base):
         firma = 'Müller "Spezial" GmbH (Berlin)'
         self.clients.activities = [
             act("c8", "2026-11-02T10:00:00+01:00",
-                "Abmahnung: Spezial", "Spezial GmbH mahnt ab.")]
+                "Abmahnung: Spezial", "Spezial GmbH, Musterweg 9, 12345 Berlin, mahnt ab.")]
         self.clients.gemini = {"c8": gemini_fall(
             "abmahnung", person("abmahner", firma=firma))}
         self.clients.leads = {"Müller Spezial GmbH Berlin": [
             {"url": "https://spezial.example"}]}
         self.clients.pages = {
+            # A1hh: zweites Merkmal ergänzt; „Berlin“ bleibt am Kern für die Firmenfolge
             "https://spezial.example/impressum":
-                "<html><body><h1>Impressum</h1><p>Müller Spezial, Berlin</p></body></html>",
+                "<html><body><h1>Impressum</h1><p>Müller Spezial, Berlin, Musterweg 9, 12345 Berlin</p></body></html>",
         }
         code = w.run(self.cfg, self.clients, dry_run=True)
         self.assertEqual(code, 0)
@@ -4123,6 +4134,7 @@ class A1mCrmSucheRobust(Base):
 
 
 class A1mTrockenlaufDryRun6(Base):
+    # A1hh: dr6-05 trägt Beleg-Anschrift als zweites Merkmal (alter Weg braucht a+b).
     def test_regressionsset_ohne_fehlgriffe(self):
         with open(os.path.join(FIXTURES, "dryrun6_regression.json"), encoding="utf-8") as fh:
             data = json.load(fh)
@@ -4328,9 +4340,10 @@ class A1nGegenprobe(Base):
         self.assertTrue(all(not c["belegt"] for c in record["candidates"]))
 
     def test_mit_namen_belegt(self):
+        # A1hh: gleiche Anschrift als zweites Merkmal untereinander ergänzt
         record = self._record({
-            "gegenprobe-a.example": f"<html><body><h1>Impressum</h1><p>{self.FIRMA}, Berlin</p></body></html>",
-            "gegenprobe-b.example": f"<html><body><h1>Impressum</h1><p>{self.FIRMA}, Berlin</p></body></html>",
+            "gegenprobe-a.example": f"<html><body><h1>Impressum</h1><p>{self.FIRMA}, Musterweg 9, 12345 Musterstadt</p></body></html>",
+            "gegenprobe-b.example": f"<html><body><h1>Impressum</h1><p>{self.FIRMA}, Musterweg 9, 12345 Musterstadt</p></body></html>",
         })
         self.assertEqual(record["domains"], ["gegenprobe-a.example", "gegenprobe-b.example"])
 
@@ -4695,15 +4708,16 @@ class A1pOrtsname(Base):
         self.clients.activities = [
             act("p4", "2026-11-02T10:00:00+01:00",
                 "Re: Sperrliste: Ortsname Marketing GmbH",
-                "Anbei die Abmahnung zur Prüfung."),
+                "Anbei die Abmahnung zur Prüfung, Musterweg 9, 12345 Musterstadt."),
         ]
         self.clients.gemini = {"p4": gemini_fall(
             "abmahnung", person("abmahner", firma="Ortsname",
                                 domains=["ortsname-marketing.example", "palm-ortsname.example",
                                          "vogel-webentwicklung.example"]))}
         self.clients.pages = {
+            # A1hh: zweites Merkmal (Anschrift aus dem Beleg) für den alten Weg ergänzt
             "https://ortsname-marketing.example/impressum":
-                "<html><body><h1>Impressum</h1><p>Ortsname Marketing GmbH, Ortsname</p></body></html>",
+                "<html><body><h1>Impressum</h1><p>Ortsname Marketing GmbH, Ortsname, Musterweg 9, 12345 Musterstadt</p></body></html>",
             "https://palm-ortsname.example/impressum": self.PALM,
             "https://vogel-webentwicklung.example/impressum": self.VOGEL,
         }
@@ -4718,7 +4732,7 @@ class A1pOrtsname(Base):
         self.make_ac_db([])
         self.clients.activities = [
             act("p5", "2026-11-02T10:00:00+01:00",
-                "Abmahnung", "Anbei die Abmahnung zur Prüfung."),
+                "Abmahnung", "Anbei die Abmahnung zur Prüfung, Musterweg 9, 12345 Musterstadt."),
         ]
         self.clients.gemini = {"p5": gemini_fall(
             "abmahnung", person("abmahner", firma="Ortsname",
@@ -4727,8 +4741,9 @@ class A1pOrtsname(Base):
         self.clients.pages = {
             "https://palm-ortsname.example/impressum": self.PALM,
             "https://vogel-webentwicklung.example/impressum": self.VOGEL,
+            # A1hh: zweites Merkmal (Anschrift aus dem Beleg) für den alten Weg ergänzt
             "https://ortsname-beispiel.example/impressum":
-                "<html><body><h1>Impressum</h1><p>Ortsname GmbH, Berlin</p></body></html>",
+                "<html><body><h1>Impressum</h1><p>Ortsname GmbH, Musterweg 9, 12345 Musterstadt</p></body></html>",
         }
         self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
         finding = self.dryrun_report()["activities"][0]
@@ -5149,11 +5164,14 @@ class A1uZweitdomains(Base):
             con.close()
 
     def test_muster_zweitdomain_wird_mitgesperrt_und_video_geloescht(self):
+        # A1hh: Stamm-Beleg per Mail (alter Weg bräuchte zusätzlich Rolle+Merkmal)
         d = "muster-itsystems.example"
         self._run_case(
             "u1", "Abmahnung: Muster IT-Systems",
             gemini_fall("abmahnung", person("abmahner", name="Alexander Muster",
-                                            firma="Muster IT-Systems GmbH", domains=[d])),
+                                            firma="Muster IT-Systems GmbH",
+                                            mails=["info@muster-itsystems.example"],
+                                            domains=[d])),
             {f"https://{d}": ("<html><body>Start, Kontakt info@alexmuster.example "
                               "<a href='/impressum'>Impressum</a> "
                               "<a href='/kontakt'>Kontakt</a></body></html>"),
@@ -5166,9 +5184,11 @@ class A1uZweitdomains(Base):
             [{"id": "v-z", "shortId": "shortZweit11",
               "variables": {"website": "https://alexmuster.example/kontakt"}, "originalRow": {}}])
         self.assertEqual(set(self.clients.blocked),
-                         {"info@alexmuster.example", "alexmuster.example", "muster-itsystems.example"})
+                         {"info@muster-itsystems.example", "info@alexmuster.example",
+                          "alexmuster.example", "muster-itsystems.example"})
         self.assertEqual({(e["kind"], e["value"]) for e in self.clients.legal_posts},
-                         {("email", "info@alexmuster.example"), ("domain", "alexmuster.example"),
+                         {("email", "info@muster-itsystems.example"),
+                          ("email", "info@alexmuster.example"), ("domain", "alexmuster.example"),
                           ("domain", "muster-itsystems.example")})
         self.assertIn(("domain", "alexmuster.example"),
                           {(k, v) for k, v, _ in self.clients.psql})
@@ -5181,19 +5201,24 @@ class A1uZweitdomains(Base):
         self.assertEqual(self._cache_zeile("muster-itsystems.example", "alexmuster.example"), (1,))
 
     def test_fremde_maildomain_fragt_einmal_statt_sperre(self):
+        # A1hh: Stamm-Beleg per Mail (alter Weg bräuchte zusätzlich Rolle+Merkmal)
         d = "firma-fremd.example"
         self._run_case(
             "u2", "Abmahnung: Firma Fremd",
-            gemini_fall("abmahnung", person("abmahner", firma="Firma Fremd GmbH", domains=[d])),
+            gemini_fall("abmahnung", person("abmahner", firma="Firma Fremd GmbH",
+                                            mails=["info@firma-fremd.example"],
+                                            domains=[d])),
             {f"https://{d}": ("<html><body>Start <a href='/impressum'>Impressum</a> "
                               "Webdesign by Studio Muster (hallo@studio-muster.example)</body></html>"),
              f"https://{d}/impressum": "<html><body><p>Firma Fremd GmbH, Berlin</p></body></html>",
              "https://studio-muster.example": "<html><body>Start</body></html>",
              "https://studio-muster.example/impressum":
                  "<html><body><p>Studio Muster, Inhaber Max Muster, Berlin</p></body></html>"})
-        self.assertEqual(self.clients.blocked, ["firma-fremd.example"])
+        self.assertEqual(self.clients.blocked, ["info@firma-fremd.example", "firma-fremd.example"])
         self.assertEqual(self.clients.legal_posts,
-                         [{"kind": "domain", "value": "firma-fremd.example",
+                         [{"kind": "email", "value": "info@firma-fremd.example",
+                           "source": "abmahner-waechter 02.11.2026"},
+                          {"kind": "domain", "value": "firma-fremd.example",
                            "source": "abmahner-waechter 02.11.2026"}])
         self.assertEqual(len(self.clients.alerts), 1)
         self.assertEqual(
@@ -5214,23 +5239,27 @@ class A1uZweitdomains(Base):
         self.assertEqual(n, 0)
 
     def test_eigene_und_recht_domain_im_footer_ignoriert(self):
+        # A1hh: Stamm-Beleg per Mail (alter Weg bräuchte zusätzlich Rolle+Merkmal)
         self.cfg["OWN_DOMAINS"] = "eigene-firma.example"
         d = "firma-g.example"
         self._run_case(
             "u3", "Abmahnung: Firma G",
-            gemini_fall("abmahnung", person("abmahner", firma="Firma G GmbH", domains=[d])),
+            gemini_fall("abmahnung", person("abmahner", firma="Firma G GmbH",
+                                            mails=["info@firma-g.example"], domains=[d])),
             {f"https://{d}": ("<html><body>Start info@eigene-firma.example kanzlei@musterpartei.example "
                               "<a href='/impressum'>Impressum</a></body></html>"),
              f"https://{d}/impressum": "<html><body><p>Firma G GmbH, Berlin</p></body></html>",
              "https://musterpartei.example/impressum": A1rMailDomainRolle.KANZLEI})
-        self.assertEqual(self.clients.blocked, ["firma-g.example"])
+        self.assertEqual(self.clients.blocked, ["info@firma-g.example", "firma-g.example"])
         self.assertEqual(self.clients.alerts, [])
 
     def test_gleiche_impressum_url_zaehlt_ohne_namensmatch(self):
+        # A1hh: Stamm-Beleg per Mail (alter Weg bräuchte zusätzlich Rolle+Merkmal)
         d = "d-gleich.example"
         self._run_case(
             "u4", "Abmahnung: Firma Gleich",
-            gemini_fall("abmahnung", person("abmahner", firma="Firma Gleich GmbH", domains=[d])),
+            gemini_fall("abmahnung", person("abmahner", firma="Firma Gleich GmbH",
+                                            mails=["info@d-gleich.example"], domains=[d])),
             {f"https://{d}": "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
              f"https://{d}/impressum": ("<html><body><p>Firma Gleich GmbH, Berlin, "
                                         "service@z-gleich.example</p></body></html>"),
@@ -5249,9 +5278,11 @@ class A1uZweitdomains(Base):
         for i in range(1, 7):
             pages[f"https://z{i}.example/impressum"] = (
                 "<html><body><p>Firma Cap GmbH, Zweigstelle, Berlin</p></body></html>")
+        # A1hh: Stamm-Beleg per Mail (alter Weg bräuchte zusätzlich Rolle+Merkmal)
         self._run_case(
             "u5", "Abmahnung: Firma Cap",
-            gemini_fall("abmahnung", person("abmahner", firma="Firma Cap GmbH", domains=[d])),
+            gemini_fall("abmahnung", person("abmahner", firma="Firma Cap GmbH",
+                                            mails=["info@d-cap.example"], domains=[d])),
             pages)
         for i in range(1, 6):
             self.assertIn(f"z{i}.example", self.clients.blocked)
@@ -5273,9 +5304,11 @@ class A1uZweitdomains(Base):
             con.commit()
         finally:
             con.close()
+        # A1hh: Stamm-Beleg per Mail (alter Weg bräuchte zusätzlich Rolle+Merkmal)
         self._run_case(
             "u6", "Abmahnung: Firma Cache",
-            gemini_fall("abmahnung", person("abmahner", firma="Firma Cache GmbH", domains=[d])),
+            gemini_fall("abmahnung", person("abmahner", firma="Firma Cache GmbH",
+                                            mails=["info@d-cache.example"], domains=[d])),
             {f"https://{d}": "<html><body>Start x@z-cache.example</body></html>",
              f"https://{d}/impressum": "<html><body><p>Firma Cache GmbH, Berlin</p></body></html>"})
         self.assertIn("z-cache.example", self.clients.blocked)
@@ -6255,7 +6288,9 @@ class A1bbPersonTrifft(Base):
 
 
 class A1bbAlterWeg(Base):
-    """A1bb: Parteien ohne belegte Domain exakt wie b9ec1fa (erst rot)."""
+    """A1hh: alter Weg nur strenger als b9ec1fa, nie lockerer (Parität aufgehoben)."""
+
+    BELEG = "Abmahnung, Musterweg 9, 12345 Musterstadt."
 
     def _stand(self, zeilen):
         feeder = os.path.join(self.tmp.name, "feeder.sqlite")
@@ -6271,19 +6306,24 @@ class A1bbAlterWeg(Base):
                          json.dumps({})))
             pages[f"https://{domain}/impressum"] = (
                 "<html><body><h1>Impressum</h1>"
-                f"<p>Geschäftsführer: {gf}</p></body></html>")
+                f"<p>Geschäftsführer: {gf}.</p><p>Musterweg 9, 12345 Musterstadt</p></body></html>")
         con.commit()
         con.close()
         self.cfg["FEEDER_STATE_DBS"] = [feeder]
         self.clients.pages = pages
 
-    def _belegt(self, name):
-        record = w.prove_person(
-            self.cfg, self.clients,
-            {"name": name, "firma": "", "mails": [], "domains": []})
+    def _belegt(self, name, beleg=""):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            record = w.prove_person(
+                self.cfg, self.clients,
+                {"name": name, "firma": "", "mails": [], "domains": []},
+                beleg_text=beleg)
         return record["domains"]
 
-    def test_doppelnamen_wie_b9ec1fa(self):
+    def test_doppelnamen_nur_strenger_als_b9ec1fa(self):
         faelle = [("Max-Peter Muster", "eigen-doppel-vor.example"),
                   ("Max von Muster", "eigen-von.example"),
                   ("Max Peter Muster", "eigen-zweit-vor.example"),
@@ -6293,22 +6333,58 @@ class A1bbAlterWeg(Base):
         for name, domain in faelle:
             with self.subTest(name=name):
                 self._stand([(domain, name)])
-                self.assertEqual(self._belegt(name), [domain])
+                self.assertEqual(self._belegt(name, self.BELEG), [domain])  # a+b: wie früher
+                self.assertEqual(self._belegt(name), [])  # ohne b: kein Treffer (strenger)
 
-    def test_komma_gf_wie_b9ec1fa(self):
-        faelle = [("Muster, Max", "Muster, Max", "eigen-komma-name.example"),
+    def test_komma_gf_nur_strenger_als_b9ec1fa(self):
+        faelle = [("Muster, Max", "Muster, Max", "eigen-komma-name.example",
+                   ["eigen-komma-name.example"]),  # Kommaform mit Rolle: wie früher
                   ("Max Muster", "Geschäftsführer: Dr. Muster, Max",
-                   "eigen-komma-titel.example"),
+                   "eigen-komma-titel.example", ["eigen-komma-titel.example"]),
                   ("Max Muster", "Muster, Max, Geschäftsführer",
-                   "eigen-komma-drei.example"),
+                   "eigen-komma-drei.example", []),  # Rolle hinter Komma: übersehen
                   ("Max Muster", "Muster, Max, Beispiel, Erika",
-                   "eigen-komma-vier.example")]
-        for name, gf, domain in faelle:
+                   "eigen-komma-vier.example", [])]  # zwei Personen: übersehen
+        for name, gf, domain, erwartet in faelle:
             with self.subTest(gf=gf):
                 self._stand([(domain, gf)])
-                self.assertEqual(self._belegt(name), [domain])
+                alt_seite = (f"<p>Geschäftsführer: {gf}.</p>"
+                             "<p>Musterweg 9, 12345 Musterstadt</p>")
+                self.assertTrue(w._impressum_match_alt(alt_seite, name, ""))  # b9ec1fa traf
+                neu = self._belegt(name, self.BELEG)
+                self.assertEqual(neu, erwartet)
+                self.assertLessEqual(set(neu), {domain})  # nie lockerer als b9ec1fa
 
-    def test_komplettlauf_doppelname_sperrt_wie_b9ec1fa(self):
+    def test_alt_beleg_nie_ohne_b9ec1fa_treffer(self):
+        """A1hh: neuer Alt-Beleg (a) trifft nur bei b9ec1fa-Treffer (saubere Namen)."""
+        import random
+        rnd = random.Random(20261115)
+        vornamen = ["Max", "Erika", "Peter", "Klaus", "Maria"]
+        nachnamen = ["Muster", "Beispiel", "Schulz", "Meier", "Schmidt"]
+        rollen = ["Geschäftsführer", "Geschäftsführerin", "GF", "Inhaber", "Inhaberin",
+                  "Vorstand", "Seiteninhaber", "Verantwortlich", "V.i.S.d.P.",
+                  "vertreten durch"]
+        for _ in range(3000):
+            name = f"{rnd.choice(vornamen)} {rnd.choice(nachnamen)}"
+            firma = f"{rnd.choice(nachnamen)} GmbH" if rnd.random() < 0.3 else ""
+            teile = []
+            for _ in range(rnd.randint(1, 3)):
+                art = rnd.random()
+                if art < 0.5:
+                    teile.append(f"{rnd.choice(rollen)}: {rnd.choice(vornamen)} {rnd.choice(nachnamen)}")
+                elif art < 0.8:
+                    teile.append(f"{rnd.choice(nachnamen)} GmbH, Berlin")
+                else:
+                    teile.append(f"{rnd.choice(vornamen)} {rnd.choice(nachnamen)}")
+            if rnd.random() < 0.2:
+                teile.append(f"Webdesign: {rnd.choice(vornamen)} {rnd.choice(nachnamen)}")
+            page = "<html><body><p>" + "</p><p>".join(teile) + "</p></body></html>"
+            if w._alt_a_regel(page, name, firma):
+                self.assertTrue(w._impressum_match_alt(page, name, firma),
+                                f"neuer Treffer ohne b9ec1fa: {page} {name} {firma}")
+
+    def test_komplettlauf_doppelname_ohne_merkmal_fragt_wie_frueher(self):
+        """A1hh: ohne b keine Sperre, nur Verdacht+Journal; Frage unverändert."""
         self.set_cursor()
         self.make_ac_db([])
         self._stand([("eigen-lauf.example", "Max Peter Muster")])
@@ -6318,9 +6394,23 @@ class A1bbAlterWeg(Base):
         ]
         self.clients.gemini = {"bb1": gemini_fall(
             "abmahnung", person("abmahner", name="Max Peter Muster"))}
-        code = w.run(self.cfg, self.clients)
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = w.run(self.cfg, self.clients)
         self.assertEqual(code, 0)
-        self.assertEqual(sorted(self.clients.blocked), ["eigen-lauf.example"])
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("keine eindeutige Website", self.clients.alerts[0])
+        self.assertIn("eigen-lauf.example", self.clients.alerts[0])
+        self.assertIn("Alt-Verdacht", buf.getvalue())
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            rows = con.execute("SELECT ergebnis FROM verdacht_geprueft").fetchall()
+        finally:
+            con.close()
+        self.assertEqual(rows, [("kein_beleg",)])
 
 
 class A1bbZusatzsuche(Base):
@@ -7366,6 +7456,407 @@ class A1ggAgenturNennung(Base):
         page2 = ("<html><body><h3>Webdesign</h3><p>Muster GmbH, Max Muster</p>"
                  "<h3>Geschäftsführung</h3><p>Geschäftsführer: Max Muster</p></body></html>")
         self.assertTrue(w._impressum_match_zusatz(page2, "Max Muster", "Muster GmbH"))
+
+
+class A1hhAlterWeg(Base):
+    """A1hh: alter Weg sperrt nur mit Rolle und zweitem Merkmal (erst rot)."""
+
+    ADRESSE = "Musterweg 9, 12345 Musterstadt"
+
+    def _feeder(self, zeilen):
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        if os.path.exists(feeder):
+            os.remove(feeder)
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for domain, company, lead in zeilen:
+            con.execute("INSERT INTO candidates VALUES(?,?,?)",
+                        (domain, json.dumps(company), json.dumps(lead)))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+
+    def _prove(self, person, beleg=""):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            record = w.prove_person(self.cfg, self.clients, person, beleg_text=beleg)
+        return record, buf.getvalue()
+
+    def _verdacht_zeilen(self):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT schluessel, ergebnis FROM verdacht_geprueft").fetchall()
+        finally:
+            con.close()
+
+    def test_neun_hobby_domains_gleiche_anschrift_werden_gesperrt(self):
+        domains = [f"hobby-{i}.example" for i in range(9)]
+        self._feeder([(d, {"company_name": "Beispiel GmbH",
+                            "imprint_geschaeftsfuehrer": "Max Muster"}, {})
+                      for d in domains])
+        self.clients.pages = {
+            f"https://{d}/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Seiteninhaber Max Muster, {self.ADRESSE}</p></body></html>"
+            for d in domains}
+        record, err = self._prove({"name": "Max Muster", "firma": "",
+                                    "mails": [], "domains": []})
+        self.assertEqual(sorted(record["domains"]), sorted(domains))
+        self.assertNotIn("Alt-Verdacht", err)
+
+    def test_namensvetter_nur_verdacht_und_journal(self):
+        domains = [f"hobby-{i}.example" for i in range(9)]
+        vetter = "vetter-ag.example"
+        self._feeder([(d, {"company_name": "Beispiel GmbH",
+                            "imprint_geschaeftsfuehrer": "Max Muster"}, {})
+                      for d in domains]
+                     + [(vetter, {"company_name": "Vetter AG",
+                                  "imprint_geschaeftsfuehrer": "Max Muster"}, {})])
+        seiten = {f"https://{d}/impressum":
+                  "<html><body><h1>Impressum</h1>"
+                  f"<p>Seiteninhaber Max Muster, {self.ADRESSE}</p></body></html>"
+                  for d in domains}
+        seiten[f"https://{vetter}/impressum"] = (
+            "<html><body><h1>Impressum</h1><p>Vetter AG, Vorstand: Max Muster, "
+            "Anderer Weg 1, 67890 Andersstadt</p></body></html>")
+        self.clients.pages = seiten
+        record, err = self._prove({"name": "Max Muster", "firma": "",
+                                    "mails": [], "domains": []})
+        self.assertEqual(sorted(record["domains"]), sorted(domains))
+        kandidaten = {c["domain"]: c for c in record["candidates"]}
+        self.assertIn(vetter, kandidaten)
+        self.assertFalse(kandidaten[vetter]["belegt"])
+        self.assertIn("Alt-Verdacht", err)
+        self.assertIn(vetter, err)
+        self.assertEqual(self._verdacht_zeilen(), [(f"max muster||{vetter}", "kein_beleg")])
+
+    def test_agentur_nennung_keine_sperre(self):
+        self.clients.grounding = {"Beispiel": ["ferienhof.example"]}
+        self.clients.pages = {
+            "https://ferienhof.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                "<p>Ferienhof Sonnenschein, Bergen</p>"
+                "<p>Webdesign, Programmierung & Umsetzung: Erika Beispiel, Berlin</p>"
+                "</body></html>",
+        }
+        record, err = self._prove({"name": "Erika Beispiel", "firma": "",
+                                    "mails": [], "domains": []})
+        self.assertEqual(record["domains"], [])
+        self.assertEqual([c["domain"] for c in record["candidates"]], ["ferienhof.example"])
+        self.assertFalse(record["candidates"][0]["belegt"])
+        self.assertNotIn("Alt-Verdacht", err)
+
+    def test_einzelkandidat_mit_beleg_anschrift_wird_gesperrt(self):
+        self.clients.grounding = {"Muster": ["einzel.example"]}
+        self.clients.pages = {
+            "https://einzel.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Inhaber Max Muster, {self.ADRESSE}</p></body></html>",
+        }
+        record, err = self._prove({"name": "Max Muster", "firma": "",
+                                    "mails": [], "domains": []},
+                                   beleg=f"Abmahnung Max Muster, {self.ADRESSE}.")
+        self.assertEqual(record["domains"], ["einzel.example"])
+        self.assertNotIn("Alt-Verdacht", err)
+
+    def test_einzelkandidat_ohne_merkmal_nur_verdacht(self):
+        self.clients.grounding = {"Muster": ["einzel.example"]}
+        self.clients.pages = {
+            "https://einzel.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Inhaber Max Muster, {self.ADRESSE}</p></body></html>",
+        }
+        record, err = self._prove({"name": "Max Muster", "firma": "",
+                                    "mails": [], "domains": []})
+        self.assertEqual(record["domains"], [])
+        kandidaten = {c["domain"]: c for c in record["candidates"]}
+        self.assertFalse(kandidaten["einzel.example"]["belegt"])
+        self.assertIn("Alt-Verdacht", err)
+        self.assertEqual(self._verdacht_zeilen(),
+                         [("max muster||einzel.example", "kein_beleg")])
+
+    def test_einzelkandidat_telefon_aus_beleg_wird_gesperrt(self):
+        self.clients.grounding = {"Muster": ["tel.example"]}
+        self.clients.pages = {
+            "https://tel.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                "<p>Geschäftsführer Max Muster, Anderer Weg 1, 67890 Andersstadt, "
+                "Tel. 030 12345678</p></body></html>",
+        }
+        record, _ = self._prove({"name": "Max Muster", "firma": "",
+                                  "mails": [], "domains": []},
+                                 beleg="Abmahnung Max Muster, Tel. +49 30 12345678.")
+        self.assertEqual(record["domains"], ["tel.example"])
+
+    def test_einzelkandidat_plz_ort_aus_beleg_wird_gesperrt(self):
+        self.clients.grounding = {"Muster": ["plz.example"]}
+        self.clients.pages = {
+            "https://plz.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Geschäftsführer Max Muster, {self.ADRESSE}</p></body></html>",
+        }
+        record, _ = self._prove({"name": "Max Muster", "firma": "",
+                                  "mails": [], "domains": []},
+                                 beleg="Abmahnung Max Muster, 12345 Musterstadt.")
+        self.assertEqual(record["domains"], ["plz.example"])
+
+    def test_firma_mit_kern_und_beleg_wird_gesperrt(self):
+        self.clients.grounding = {"Werbemittel": ["werbemittel-alt.example"]}
+        self.clients.pages = {
+            "https://werbemittel-alt.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Muster Werbemittel e.K., {self.ADRESSE}</p></body></html>",
+        }
+        record, err = self._prove({"name": "", "firma": "Muster Werbemittel e.K.",
+                                    "mails": [], "domains": []},
+                                   beleg=f"Abmahnung Muster Werbemittel, {self.ADRESSE}.")
+        self.assertEqual(record["domains"], ["werbemittel-alt.example"])
+        self.assertNotIn("Alt-Verdacht", err)
+
+    def test_alle_pflicht_rollentragen_a(self):
+        faelle = ["Inhaber Max Muster", "Inhaberin Erika Beispiel", "Inh. Max Muster",
+                  "Geschäftsführer Max Muster", "Geschäftsführerin Erika Beispiel",
+                  "GF Max Muster", "Vorstand Max Muster", "vertreten durch Max Muster",
+                  "Seiteninhaber Max Muster", "Verantwortlich: Max Muster",
+                  "V.i.S.d.P. Max Muster", "Verantwortliche Erika Beispiel"]
+        for satz in faelle:
+            name = "Erika Beispiel" if "Erika Beispiel" in satz else "Max Muster"
+            with self.subTest(satz=satz):
+                page = f"<html><body><p>{satz}, Musterweg 9, 12345 Musterstadt</p></body></html>"
+                self.assertEqual(w._alt_a_regel(page, name, ""), "person")
+        for satz in ["CEO Max Muster", "Gesellschafter Max Muster",
+                     "Gründer Max Muster", "Max Muster"]:
+            with self.subTest(satz=satz):
+                page = f"<html><body><p>{satz}, Musterweg 9, 12345 Musterstadt</p></body></html>"
+                self.assertEqual(w._alt_a_regel(page, "Max Muster", ""), "")
+
+    def test_name_ohne_rolle_keine_sperre_kein_verdacht(self):
+        self.clients.grounding = {"Muster": ["rollolos.example"]}
+        self.clients.pages = {
+            "https://rollolos.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Max Muster, {self.ADRESSE}</p></body></html>",
+        }
+        record, err = self._prove({"name": "Max Muster", "firma": "",
+                                    "mails": [], "domains": []},
+                                   beleg=f"Abmahnung Max Muster, {self.ADRESSE}.")
+        self.assertEqual(record["domains"], [])
+        self.assertNotIn("Alt-Verdacht", err)
+        self.assertEqual(self._verdacht_zeilen(), [])
+
+    def test_komplettlauf_beleg_adresse_aus_aktivitaet_wird_gesperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.grounding = {"Muster": ["einzel-lauf.example"]}
+        self.clients.pages = {
+            "https://einzel-lauf.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                f"<p>Inhaber Max Muster, {self.ADRESSE}</p></body></html>",
+        }
+        self.clients.activities = [
+            act("hh1", "2026-11-02T10:00:00+01:00", "Abmahnung: Max Muster",
+                f"Max Muster, {self.ADRESSE}, mahnt ab"),
+        ]
+        self.clients.gemini = {"hh1": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster"))}
+        code = w.run(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, ["einzel-lauf.example"])
+        self.assertEqual(self.clients.alerts, [])
+
+
+class A1hhAusgeschlosseneDomains(Base):
+    """A1hh: ausgeschlossene Domains nie Beleg, nie Kandidat, nie gesperrt (erst rot)."""
+
+    def _ausschliessen(self, norm, domain, grund="Namensvetter"):
+        con = w.open_state(self.state_dir)
+        try:
+            con.execute("INSERT INTO ausgeschlossene_domains(norm_partei,domain,grund,since)"
+                        " VALUES(?,?,?,?)",
+                        (norm, domain, grund, "2026-11-13T00:00:00+00:00"))
+            con.commit()
+        finally:
+            con.close()
+
+    def test_tabelle_wird_angelegt(self):
+        con = w.open_state(self.state_dir)
+        try:
+            spalten = [r[1] for r in con.execute("PRAGMA table_info(ausgeschlossene_domains)").fetchall()]
+        finally:
+            con.close()
+        self.assertEqual(spalten, ["norm_partei", "domain", "grund", "since"])
+
+    def test_alter_weg_ohne_ausgeschlossene_domain(self):
+        self._ausschliessen("max muster", "raus.example")
+        self.clients.grounding = {"Muster": ["raus.example"]}
+        self.clients.pages = {
+            "https://raus.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                "<p>Seiteninhaber Max Muster, Musterweg 9, 12345 Musterstadt</p></body></html>",
+        }
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "Max Muster", "firma": "", "mails": [], "domains": []},
+            beleg_text="Abmahnung Max Muster, Musterweg 9, 12345 Musterstadt.")
+        self.assertEqual(record["domains"], [])
+        self.assertEqual(record["candidates"], [])
+
+    def test_bekannte_werte_ohne_ausgeschlossene_domain(self):
+        con = w.open_state(self.state_dir)
+        try:
+            w._bekannt_speichern(con, "max muster",
+                                 ["info@gut.example", "info@raus.example"],
+                                 ["gut.example", "raus.example"], "sperre")
+        finally:
+            con.close()
+        self._ausschliessen("max muster", "raus.example")
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "Max Muster", "firma": "", "mails": [], "domains": []})
+        self.assertTrue(record["bekannt"])
+        self.assertEqual(record["domains"], ["gut.example"])
+        self.assertEqual(record["mails"], ["info@gut.example"])
+
+    def test_bekannte_werte_schreibvariante_filtert_nach_getroffener_partei(self):
+        con = w.open_state(self.state_dir)
+        try:
+            w._bekannt_speichern(con, "muster", [], ["gut.example", "raus.example"], "sperre")
+        finally:
+            con.close()
+        self._ausschliessen("muster", "raus.example")
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "", "firma": "Muster GmbH & Co KG", "mails": [], "domains": []})
+        self.assertTrue(record["bekannt"])
+        self.assertEqual(record["domains"], ["gut.example"])
+
+    def test_bekannt_speichern_speichert_ausgeschlossene_nicht(self):
+        self._ausschliessen("max muster", "raus.example")
+        con = w.open_state(self.state_dir)
+        try:
+            w._bekannt_speichern(con, "max muster",
+                                 ["info@raus.example", "info@gut.example"],
+                                 ["raus.example", "gut.example"], "sperre")
+            row = con.execute("SELECT mails_json, domains_json FROM known_parties"
+                              " WHERE norm_partei=?", ("max muster",)).fetchone()
+        finally:
+            con.close()
+        self.assertEqual(json.loads(row[0]), ["info@gut.example"])
+        self.assertEqual(json.loads(row[1]), ["gut.example"])
+
+    def test_zusatzsuche_ohne_ausgeschlossene_domain(self):
+        self._ausschliessen("max muster", "raus.example")
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        con.execute("INSERT INTO candidates VALUES(?,?,?)",
+                    ("belegt.example",
+                     json.dumps({"company_name": "Beispiel GmbH",
+                                 "imprint_adresse": "Musterweg 1, 12345 Berlin"}),
+                     json.dumps({})))
+        con.execute("INSERT INTO candidates VALUES(?,?,?)",
+                    ("raus.example",
+                     json.dumps({"company_name": "Beispiel GmbH",
+                                 "imprint_geschaeftsfuehrer": "Max Muster"}),
+                     json.dumps({"first_name": "Erika", "last_name": "Beispiel"})))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+        self.clients.pages = {
+            "https://raus.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                "<p>Geschäftsführer: Max Muster, Musterweg 1, 12345 Berlin</p></body></html>",
+        }
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "Max Muster", "firma": "",
+             "mails": ["info@belegt.example"], "domains": []})
+        self.assertEqual(record["domains"], ["belegt.example"])
+        self.assertNotIn("raus.example", [c["domain"] for c in record["candidates"]])
+
+    def test_abmahntext_domain_ausgeschlossen_kein_kandidat(self):
+        self._ausschliessen("max muster", "raus.example")
+        self.clients.pages = {
+            "https://raus.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Max Muster, Berlin</p></body></html>",
+        }
+        record = w.prove_person(
+            self.cfg, self.clients,
+            {"name": "Max Muster", "firma": "",
+             "mails": ["info@belegt.example"], "domains": ["raus.example"]})
+        self.assertEqual(record["domains"], ["belegt.example"])
+        self.assertNotIn("raus.example", [c["domain"] for c in record["candidates"]])
+
+    def test_verdacht_ausgeschlossen_wird_verworfen(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = os.path.join(self.tmp.name, "export")
+        self.cfg["PARTEIEN_EXPORT_DIR"] = d
+        os.makedirs(d, exist_ok=True)
+        con = w.open_state(self.state_dir)
+        try:
+            w._bekannt_speichern(con, "firma beleg", [], ["bekannt-beleg.example"], "sperre")
+        finally:
+            con.close()
+        self._ausschliessen("firma beleg", "verdacht-beleg.example")
+        with open(os.path.join(d, "abmahner-verdacht.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"zeit": "2026-11-14T10:00:00+00:00",
+                                 "email": "info@verdacht-beleg.example",
+                                 "domain": "verdacht-beleg.example", "regel": "firma",
+                                 "partei": "firma beleg"}, ensure_ascii=False) + "\n")
+        self.clients.pages = {
+            "https://verdacht-beleg.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Firma Beleg GmbH, Berlin</p></body></html>",
+        }
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = w.tick(self.cfg, self.clients)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.clients.blocked, [])
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            rows = con.execute("SELECT ergebnis FROM verdacht_geprueft").fetchall()
+        finally:
+            con.close()
+        self.assertEqual(rows, [("verworfen",)])
+
+    def test_export_ohne_ausgeschlossene_domain(self):
+        con = w.open_state(self.state_dir)
+        try:
+            w._bekannt_speichern(con, "max muster",
+                                 ["info@raus.example", "info@gut.example"],
+                                 ["raus.example", "gut.example"], "sperre")
+        finally:
+            con.close()
+        self._ausschliessen("max muster", "raus.example")
+        d = os.path.join(self.tmp.name, "export")
+        self.cfg["PARTEIEN_EXPORT_DIR"] = d
+        self.assertEqual(w._parteien_export(self.cfg), 0)
+        with open(os.path.join(d, "parteien.json"), encoding="utf-8") as fh:
+            payload = json.load(fh)
+        self.assertEqual(payload["parteien"],
+                         [{"partei": "max muster", "mails": ["info@gut.example"],
+                           "domains": ["gut.example"], "quelle": "sperre",
+                           "since": payload["parteien"][0]["since"]}])
+
+    def test_zweitdomain_ausgeschlossen_wird_nicht_gefunden(self):
+        self._ausschliessen("max muster", "z.example")
+        self.clients.pages = {
+            "https://a.example": "<html><body>Start</body></html>",
+            "https://a.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Max Muster, info@z.example</p></body></html>",
+            "https://z.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Max Muster, Berlin</p></body></html>",
+        }
+        zweit, fragen = w._zweitdomains_finden(
+            self.cfg, self.clients,
+            {"name": "Max Muster", "firma": "", "mails": [], "domains": ["a.example"]})
+        self.assertEqual(zweit, [])
+        self.assertEqual(fragen, [])
 
 
 if __name__ == "__main__":

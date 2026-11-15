@@ -1336,9 +1336,9 @@ _WEB_LABEL_RE = re.compile(r"(?i)^(web|internet|www)\b")
 _REGISTER_START_RE = re.compile(r"(?i)^(handelsregister|registereintrag|registergericht|"
                                 r"registernummer|amtsgericht|register|hrb|hra)\b")
 _UST_START_RE = re.compile(r"(?i)^(umsatzsteuer|steuernummer|ust)\b")
-_ROLLE_START_RE = re.compile(r"(?i)^(inhaberin|inhaber|geschäftsführerin|geschäftsführer|"
-                             r"geschaeftsfuehrerin|geschaeftsfuehrer|vorständin|vorstaendin|"
-                             r"vorstand|vertretungsberechtigt|vertreten\s+durch)\b")
+_ROLLE_START_RE = re.compile(r"(?i)^(vertretungsberechtigt\w*|geschäftsführ\w*|"
+                             r"geschaeftsfuehr\w*|inhaber\w*|vorst(?:and|änd|aend)\w*|"
+                             r"vertreten\s+durch\b)")
 _AGENTUR_MARKE_RE = re.compile(
     r"(?<![a-zäöüß0-9])(?:web\s?-?|internet\s?-?|online\s?-?|homepage\s?-?|website\s?-?|webseite\s?-?)?"
     r"(?:design|gestaltung|programmierung|umsetzung|umgesetzt|realisation|realisierung|realisiert"
@@ -1499,17 +1499,49 @@ def _ist_ust_zeile(text):
     return _UST_START_RE.match(_zeilen_anfang(text)) is not None
 
 
+_LAENDER = frozenset({"deutschland", "österreich", "oesterreich", "schweiz",
+                      "germany", "austria", "switzerland", "liechtenstein",
+                      "luxemburg"})
+
+
+def _ist_laender_zeile(text):
+    """Länderzeile: nur Ländername, ohne Satzzeichen am Rand (A1nn)."""
+    s = re.sub(r"^[^a-zäöüß]+|[^a-zäöüß]+$", "",
+               (text or "").strip().lower())
+    return s in _LAENDER
+
+
+def _ist_kontakt_label(text):
+    """Reines Kontakt-Label („Kontakt“, „Kontaktdaten“, auch mit „:“, A1nn)."""
+    s = _ANFANG_STRIP_RE.sub("", (text or "").strip().lower())
+    return s.rstrip(":").strip() in ("kontakt", "kontaktdaten")
+
+
 def _ist_rollen_zeile(text):
     return _ROLLE_START_RE.match(_zeilen_anfang(text)) is not None
 
 
+_LABEL_ARTIKEL = frozenset({"der", "die", "das", "den", "dem", "des",
+                           "ein", "eine", "einer", "einem", "einen", "eines"})
+_LABEL_PERSON = frozenset({"person", "personen", "en"})
+_LABEL_ROLLENSTAEMME = ("vertretungsberechtigt", "geschäftsführ",
+                        "geschaeftsfuehr", "inhaber", "vorstand",
+                        "vorständ", "vorstaend", "vertreten", "durch")
+
+
 def _ist_rollen_label_ohne_namen(text):
-    """Rollenzeile ohne Namen danach („Vertreten durch:“, „Inhaber“)."""
-    match = _ROLLE_START_RE.match(_zeilen_anfang(text))
+    """Rollenzeile ohne Namen danach („Vertreten durch:“, „Inhaber“, A1nn auch mit Artikel/Rolle/Person)."""
+    anfang = _zeilen_anfang(text)
+    match = _ROLLE_START_RE.match(anfang)
     if not match:
         return False
-    rest = _ANFANG_STRIP_RE.sub("", _zeilen_anfang(text)[match.end():])
-    return not rest
+    for wort in _words(anfang[match.end():]):
+        if wort in _LABEL_ARTIKEL or wort in _LABEL_PERSON:
+            continue
+        if wort.startswith(_LABEL_ROLLENSTAEMME):
+            continue
+        return False
+    return True
 
 
 def _hat_agentur_marke(text):
@@ -1535,6 +1567,43 @@ def _hat_agentur_marke(text):
     return not _contains_sequence(worte, ["e", "k"])
 
 
+_AGENTUR_REIN_SPLIT_RE = re.compile(r"\s*(?:&|/|\+|,|:|\bund\b|\bby\b|\bvon\b)\s*")
+_AGENTUR_REIN_STAMM_RE = re.compile(
+    r"^(?:web\s?-?|internet\s?-?|online\s?-?|homepage\s?-?|website\s?-?|webseite\s?-?)?"
+    r"(?:design|gestaltung|programmierung|umsetzung|umgesetzt|realisation|realisierung|realisiert"
+    r"|erstellt|erstellung|entwicklung|entwickelt|agentur|made|powered|webmaster"
+    r"|gestalt\w*|programm\w*|betreu\w*|realisier\w*)$")
+
+
+def _ist_reines_agentur_label(text):
+    """Reines Agentur-Label: alle Teile Stämme oder Verbinder (A1nn)."""
+    low = (text or "").lower()
+    if not low.strip():
+        return False
+    teile = [t for t in _AGENTUR_REIN_SPLIT_RE.split(low) if t.strip()]
+    if not teile:
+        return False
+    geprueft = 0
+    for teil in teile:
+        sauber = re.sub(r"^[^a-zäöüß0-9]+|[^a-zäöüß0-9]+$", "", teil.strip())
+        if not sauber:
+            continue
+        geprueft += 1
+        if not _AGENTUR_REIN_STAMM_RE.match(sauber):
+            return False
+    return geprueft > 0
+
+
+def _hat_agentur_marke_vor_plz(text):
+    """Vor der PLZ verwirft nur reines Label oder Label-Form mit Stamm (A1nn)."""
+    low = (text or "").lower()
+    if not low.strip():
+        return False
+    if _AGENTUR_LABEL_SEP_RE.search(low):
+        return _hat_agentur_marke(text)
+    return _ist_reines_agentur_label(text)
+
+
 def _ist_namens_zeile(text):
     """Reine Namenszeile nach einem Rollen-Label ohne Namen."""
     if not text or ":" in text or re.search(r"[0-9]", text):
@@ -1546,12 +1615,14 @@ def _ist_namens_zeile(text):
 
 
 def _ist_erlaubte_folgezeile(text, nach_rollen_label):
-    """Positivliste nach der PLZ (A1mm)."""
+    """Positivliste nach der PLZ (A1mm, A1nn: Kontakt-Label)."""
     if not (text or "").strip():
         return False
     if _ist_telefon_zeile(text) or _ist_mail_zeile(text) or _ist_web_zeile(text):
         return True
     if _ist_register_zeile(text) or _ist_ust_zeile(text):
+        return True
+    if _ist_kontakt_label(text):
         return True
     if _ist_rollen_zeile(text):
         return True
@@ -1575,8 +1646,8 @@ def _betreiber_span(page_html):
     if plz0 is None:
         return None
     # Dienstleister zwischen h1 und h2: echte „Angaben gemäß …“-Zeile nach
-    # der ersten PLZ startet den Block neu (Befund 5).
-    neu = next((j for j in range(plz0 + 1, len(texte))
+    # der ersten PLZ startet den Block neu (Befund 5), höchstens 15 Zeilen danach (A1nn).
+    neu = next((j for j in range(plz0 + 1, min(plz0 + 16, len(texte)))
                 if "angaben" in (texte[j] or "").lower() and _ist_echte_startzeile(zeilen, j)), None)
     if neu is not None:
         plz = next((j for j in range(neu, len(texte)) if _ist_plz_zeile(texte[j])), None)
@@ -1600,30 +1671,43 @@ def _betreiber_span(page_html):
                     return None
     ende = min(plz + 11, len(texte))
     nach_label = _ist_rollen_label_ohne_namen(texte[plz])
+    namen = 0
     for i in range(plz + 1, ende):
-        if not _ist_erlaubte_folgezeile(texte[i], nach_label):
+        if i == plz + 1 and _ist_laender_zeile(texte[i]):
+            nach_label, namen = False, 0  # Länderzeile nur direkt nach der PLZ
+            continue
+        if not _ist_erlaubte_folgezeile(texte[i], nach_label and namen < 3):
             ende = i
             break
-        nach_label = _ist_rollen_label_ohne_namen(texte[i])
+        if _ist_rollen_label_ohne_namen(texte[i]):
+            nach_label, namen = True, 0
+        elif nach_label and namen < 3 and _ist_namens_zeile(texte[i]):
+            namen += 1  # bis zu 3 Namenszeilen hintereinander
+        else:
+            nach_label, namen = False, 0
     return zeilen, start, plz, ende
 
 
 def _betreiber_block(page_html):
-    """Betreiber-Block als Textzeilen oder None (A1mm).
+    """Betreiber-Block als Textzeilen oder None (A1mm, A1nn).
 
     Nach der PLZ gilt die Positivliste (Telefon, Mail, Web, Register, USt,
-    Rolle am Zeilenanfang, Namenszeile danach), höchstens bis PLZ + 10.
-    Enthält eine Blockzeile eine Agentur-Marke im Label, zählt der Block
-    nicht (None). Ohne PLZ-Zeile kein Block, also kein Beleg.
+    Kontakt-Label, Länderzeile direkt danach, Rolle per Stamm, bis 3 Namen),
+    höchstens bis PLZ + 10. Vor der PLZ verwirft nur ein reines Agentur-Label,
+    ab der PLZ jede Agentur-Marke im Label (None). Ohne PLZ kein Block.
     """
     span = _betreiber_span(page_html)
     if span is None:
         return None
-    zeilen, start, _plz, ende = span
-    block = [t for t, _, _ in zeilen[start:ende]]
-    if any(_hat_agentur_marke(t) for t in block):
-        return None
-    return block
+    zeilen, start, plz, ende = span
+    for i in range(start, ende):
+        t = zeilen[i][0]
+        if i < plz:
+            if _hat_agentur_marke_vor_plz(t):
+                return None
+        elif _hat_agentur_marke(t):
+            return None
+    return [t for t, _, _ in zeilen[start:ende]]
 
 
 def _betreiber_block_html(page_html):
@@ -1631,15 +1715,21 @@ def _betreiber_block_html(page_html):
     span = _betreiber_span(page_html)
     if span is None:
         return None
-    zeilen, start, _plz, ende = span
-    if any(_hat_agentur_marke(t) for t, _, _ in zeilen[start:ende]):
-        return None
+    zeilen, start, plz, ende = span
+    for i in range(start, ende):
+        t = zeilen[i][0]
+        if i < plz:
+            if _hat_agentur_marke_vor_plz(t):
+                return None
+        elif _hat_agentur_marke(t):
+            return None
     return "\n".join(h for _, h, _ in zeilen[start:ende])
 
 
 def _ohne_ust(zeilen):
-    """Blockzeilen ohne USt-Zeilen (USt gehört zum Block, nie zum Merkmal)."""
-    return [z for z in (zeilen or []) if not _ist_ust_zeile(z)]
+    """Blockzeilen ohne USt-, Kontakt- und Länderzeilen (gehören zum Block, nie zum Merkmal)."""
+    return [z for z in (zeilen or [])
+            if not _ist_ust_zeile(z) and not _ist_kontakt_label(z) and not _ist_laender_zeile(z)]
 
 
 def _anschrift_schluessel(text):

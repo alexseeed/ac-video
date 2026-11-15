@@ -1221,7 +1221,8 @@ _ROLLEN = {"geschäftsführer", "geschäftsführerin", "geschäftsführung",
            "inhaber", "inhaberin", "vertreten", "durch", "verantwortlich",
            "verantwortliche", "verantwortlicher", "gf", "ceo", "gründer",
            "gründerin", "vorstand", "visdp", "isdp",
-           "seiteninhaber", "seiteninhaberin"}
+           "seiteninhaber", "seiteninhaberin", "vertretungsberechtigt",
+           "vertretungsberechtigte", "vertretungsberechtigter"}
 
 
 _GENDER_SEP = re.compile(r"(?i)\b("
@@ -1238,7 +1239,9 @@ def _ohne_rollen(worte):
     """Strenger Weg: Rollenwörter fallen weg, „V.i.S.d.P.“ als Buchstabenfolge auch."""
     gefiltert = [wort for i, wort in enumerate(worte)
                  if wort not in _ROLLEN
-                 and not (wort == "in" and i > 0 and worte[i - 1] in _ROLLEN)]
+                 and not (wort == "in" and i > 0 and worte[i - 1] in _ROLLEN)
+                 and not (wort in _LABEL_PERSON and i > 0
+                          and worte[i - 1].startswith("vertretungsberechtigt"))]
     out, i = [], 0
     while i < len(gefiltert):
         rest = gefiltert[i:i + 5]
@@ -1811,7 +1814,9 @@ def _impressum_match_zusatz(page_text, name, firma):
 _ALT_ROLLEN = {"inhaber", "inhaberin", "inh", "geschäftsführer",
                "geschäftsführerin", "gf", "vorstand", "vorständin",
                "seiteninhaber", "seiteninhaberin", "verantwortlich",
-               "verantwortliche", "verantwortlicher", "visdp", "isdp"}
+               "verantwortliche", "verantwortlicher", "visdp", "isdp",
+               "vertretungsberechtigt", "vertretungsberechtigte",
+               "vertretungsberechtigter"}
 
 
 def _alt_rolle_in_stueck(stueck):

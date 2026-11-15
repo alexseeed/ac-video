@@ -1333,9 +1333,10 @@ _ROLLEN_RE = re.compile(r"(?i)vertretungsberechtigt|vertreten\s+durch|inhaberin|
                         r"geschäftsführerin|geschäftsführer|geschaeftsfuehrerin|geschaeftsfuehrer|"
                         r"vorständin|vorstaendin|vorstand")
 _STOPP_STANDARD_RE = re.compile(r"(?i)umsatzsteuer|\bust[.\s/-]*id|registereintrag|handelsregister|"
-                               r"registergericht|streitschlicht|streitbeileg|schlichtung|"
-                               r"os\s?[-–—]?\s?plattform|haftung(?!sbeschr)|datenschutz|"
+                               r"registergericht|\bhrb\b|\bhra\b|streitschlicht|streitbeileg|"
+                               r"schlichtung|os\s?[-–—]?\s?plattform|haftung(?!sbeschr)|datenschutz|"
                                r"bildnachweis|bildquell")
+_REGISTER_RE = re.compile(r"(?i)registereintrag|handelsregister|registergericht|\bhrb\b|\bhra\b")
 _REINE_START_WORTE = frozenset({"angaben", "gem", "gemaess", "gemäß", "tmg", "ddg", "mstv", "ecg"})
 _SCRIPT_STYLE_RE = re.compile(r"(?is)<(script|style).*?</\1>")
 _MAIN_RE = re.compile(r"(?is)<main[^>]*>(.*?)</main>")
@@ -1519,22 +1520,26 @@ def _ist_fett_label(html):
     return not rest.strip()
 
 
-def _ist_standard_abschnitt(text):
-    """Standard-Abschnitt nach dem Betreiber (USt, Register, Haftung …)."""
+def _ist_standard_abschnitt(text, rolle_gesehen=True):
+    """Standard-Abschnitt nach dem Betreiber (USt, Register, Haftung …).
+
+    Registerzeilen zählen erst nach einer Rollenzeile (A1ll-2).
+    """
     low = (text or "").lower()
     if _STOPP_STANDARD_RE.search(low):
-        return True
+        if rolle_gesehen or _STOPP_STANDARD_RE.search(_REGISTER_RE.sub(" ", low)):
+            return True
     return ("verantwortlich" in low
             and any(k in low for k in ("inhalt", "mstv", "rstv", "§ 18", "§18", "§ 55", "§55")))
 
 
-def _ist_stoppzeile(text, html, marken):
+def _ist_stoppzeile(text, html, marken, rolle_gesehen=True):
     """Stoppzeile beendet den Block; Rollenzeilen stoppen nie."""
     if _ROLLEN_RE.search(text or ""):
         return False
     if "h" in marken or _ist_fett_label(html):
         return True
-    if _ist_standard_abschnitt(text):
+    if _ist_standard_abschnitt(text, rolle_gesehen):
         return True
     return _ist_agentur_label(_zeilen_text(html))
 
@@ -1566,10 +1571,13 @@ def _betreiber_span(page_html):
             if plz is None:
                 return None
     ende = min(plz + 11, len(texte))
+    rolle_gesehen = False
     for i in range(plz + 1, ende):
-        if _ist_stoppzeile(texte[i], zeilen[i][1], zeilen[i][2]):
+        if _ist_stoppzeile(texte[i], zeilen[i][1], zeilen[i][2], rolle_gesehen):
             ende = i
             break
+        if _ROLLEN_RE.search(texte[i] or ""):
+            rolle_gesehen = True
     return zeilen, start, plz, ende
 
 

@@ -9362,5 +9362,160 @@ class A1llBetreiberGrenzen(Base):
         self.assertEqual(block[0], "Angaben gemäß § 5 TMG")
 
 
+class A1ll2RegisterVorVertretung(Base):
+    """A1ll-2: Registerzeilen stoppen erst nach der Vertretung (erst rot)."""
+
+    ADRESSE_A = "Musterstraße 12, 12345 Musterstadt"
+
+    def _feeder(self, zeilen):
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        if os.path.exists(feeder):
+            os.remove(feeder)
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        for domain, company, lead in zeilen:
+            con.execute("INSERT INTO candidates VALUES(?,?,?)",
+                        (domain, json.dumps(company), json.dumps(lead)))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+
+    def _prove(self, person, beleg=""):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            record = w.prove_person(self.cfg, self.clients, person, beleg_text=beleg)
+        return record, buf.getvalue()
+
+    def _basis_seite(self, domain, *bloecke):
+        innere = "".join(f"<p>{b}</p>" for b in bloecke)
+        return {f"https://{domain}":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+                f"https://{domain}/impressum":
+                f"<html><body><h1>Impressum</h1>{innere}</body></html>"}
+
+    def test_register_vor_rolle_gehoert_zum_block(self):
+        page = ("<html><body><h1>Impressum</h1>"
+                "<p>Muster GmbH</p>"
+                "<p>Musterweg 5</p>"
+                "<p>12345 Musterstadt</p>"
+                "<p>Handelsregister: HRB 1</p>"
+                "<p>Registergericht: Amtsgericht Musterstadt</p>"
+                "<p>Vertreten durch:</p>"
+                "<p>Max Muster</p>"
+                "<p>Kontakt</p>"
+                "<p>Telefon: 030 1111111</p>"
+                "<p>Umsatzsteuer-ID: DE123456789</p></body></html>")
+        block = w._betreiber_block(page)
+        self.assertIsNotNone(block)
+        text = "\n".join(block)
+        for erwartet in ["Muster GmbH", "Musterweg 5", "12345 Musterstadt",
+                         "Handelsregister: HRB 1",
+                         "Registergericht: Amtsgericht Musterstadt",
+                         "Vertreten durch:", "Max Muster",
+                         "Kontakt", "Telefon: 030 1111111"]:
+            self.assertIn(erwartet, text)
+        self.assertNotIn("Umsatzsteuer-ID", text)
+
+    def test_register_vor_rolle_partei_wird_gesperrt(self):
+        neutral = {"first_name": "Erika", "last_name": "Beispiel"}
+        self._feeder([("muster-a.example",
+                       {"company_name": "Beispiel GmbH",
+                        "imprint_adresse": self.ADRESSE_A}, {}),
+                      ("register-gmbh.example",
+                       {"company_name": "Muster GmbH",
+                        "imprint_geschaeftsfuehrer": "Max Muster",
+                        "imprint_adresse": self.ADRESSE_A},
+                       dict(neutral))])
+        self.clients.pages = {
+            **self._basis_seite("muster-a.example", f"Max Muster, {self.ADRESSE_A}"),
+            "https://register-gmbh.example":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+            "https://register-gmbh.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                "<p>Muster GmbH</p>"
+                "<p>Musterstraße 12</p>"
+                "<p>12345 Musterstadt</p>"
+                "<p>info@muster-a.example</p>"
+                "<p>www.muster-a.example</p>"
+                "<p>Handelsregister: HRB 1</p>"
+                "<p>Registergericht: Amtsgericht Musterstadt</p>"
+                "<p>Vertreten durch:</p>"
+                "<p>Max Muster</p>"
+                "<p>Umsatzsteuer-ID: DE123456789</p></body></html>",
+        }
+        record, _ = self._prove({"name": "Max Muster", "firma": "",
+                                  "mails": ["info@muster-a.example"], "domains": []})
+        self.assertEqual(record["domains"], ["muster-a.example", "register-gmbh.example"])
+
+    def test_register_nach_rolle_beendet_block(self):
+        for name, register in [("label", "<p>Handelsregister: HRB 12345</p>"),
+                               ("kuerzel", "<p>HRB 12345</p>")]:
+            with self.subTest(register=name):
+                page = ("<html><body><h1>Impressum</h1>"
+                        "<p>Muster GmbH</p>"
+                        "<p>Musterweg 5, 12345 Musterstadt</p>"
+                        "<p>Vertreten durch: Max Muster</p>"
+                        f"{register}"
+                        "<p>Umsatzsteuer-ID: DE123456789</p></body></html>")
+                block = w._betreiber_block(page)
+                self.assertIsNotNone(block)
+                text = "\n".join(block)
+                self.assertIn("Vertreten durch: Max Muster", text)
+                self.assertNotIn("HRB 12345", text)
+                self.assertTrue(w._impressum_match_zusatz(page, "Max Muster", ""))
+
+    def test_register_varianten_vor_rolle_kein_stopp(self):
+        for name, zeile in [("eintrag", "Registereintrag: HRB 12345"),
+                            ("gericht", "Registergericht: Amtsgericht Musterstadt"),
+                            ("hrb", "HRB 12345"),
+                            ("hra", "HRA 12345")]:
+            with self.subTest(register=name):
+                page = ("<html><body><h1>Impressum</h1>"
+                        "<p>Muster GmbH</p>"
+                        "<p>Musterweg 5, 12345 Musterstadt</p>"
+                        f"<p>{zeile}</p>"
+                        "<p>Vertreten durch:</p>"
+                        "<p>Max Muster</p>"
+                        "<p>Umsatzsteuer-ID: DE123456789</p></body></html>")
+                block = w._betreiber_block(page)
+                self.assertIsNotNone(block)
+                text = "\n".join(block)
+                self.assertIn("Max Muster", text)
+                self.assertNotIn("Umsatzsteuer-ID", text)
+
+    def test_register_namensvetter_keine_sperre(self):
+        neutral = {"first_name": "Erika", "last_name": "Beispiel"}
+        self._feeder([("muster-a.example",
+                       {"company_name": "Beispiel GmbH",
+                        "imprint_adresse": self.ADRESSE_A}, {}),
+                      ("register-vetter.example",
+                       {"company_name": "Muster GmbH",
+                        "imprint_geschaeftsfuehrer": "Max Muster",
+                        "imprint_adresse": self.ADRESSE_A},
+                       dict(neutral))])
+        self.clients.pages = {
+            **self._basis_seite("muster-a.example", f"Max Muster, {self.ADRESSE_A}"),
+            "https://register-vetter.example":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+            "https://register-vetter.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                "<p>Muster GmbH</p>"
+                "<p>Musterstraße 12</p>"
+                "<p>12345 Musterstadt</p>"
+                "<p>info@muster-a.example</p>"
+                "<p>www.muster-a.example</p>"
+                "<p>Handelsregister: HRB 1</p>"
+                "<p>Registergericht: Amtsgericht Musterstadt</p>"
+                "<p>Vertreten durch:</p>"
+                "<p>Erika Beispiel</p>"
+                "<p>Umsatzsteuer-ID: DE123456789</p></body></html>",
+        }
+        record, _ = self._prove({"name": "Max Muster", "firma": "",
+                                  "mails": ["info@muster-a.example"], "domains": []})
+        self.assertEqual(record["domains"], ["muster-a.example"])
+
+
 if __name__ == "__main__":
     unittest.main()

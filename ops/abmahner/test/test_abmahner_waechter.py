@@ -987,6 +987,11 @@ class A1bPlattform(Base):
 
 
 class A1bFreemail(Base):
+    def test_email_de_ist_freemail(self):
+        # 15.11.: email.de (WEB.DE/1&1) ist öffentlicher Anbieter, nie Domain einer Partei
+        self.assertIn("email.de", w.FREEMAIL)
+        self.assertTrue(w._domain_verworfen(self.cfg, None, "email.de"))
+
     def test_freemail_sucht_keine_kandidaten(self):
         self.set_cursor()
         self.make_ac_db([])
@@ -4789,7 +4794,8 @@ class A1pOrtsname(Base):
 class A1qRechtsberufDomain(Base):
     """Befund 1: Anwalts-Impressum belegt nie (Betreff/Domain sind Platzhalter)."""
 
-    KANZLEI = ("<html><body><h1>Impressum</h1><p>Musterkanzlei Rechtsanwälte PartG mbB, Köln. "
+    KANZLEI = ("<html><body><h1>Impressum</h1><p>Musterkanzlei Rechtsanwälte PartG mbB, "
+             "Musterweg 5, 10117 Grossstadt. "
              "Die Rechtsanwälte sind zugelassen bei der Rechtsanwaltskammer Köln.</p></body></html>")
 
     def test_anwaltsdomain_wird_nie_belegt(self):
@@ -4863,7 +4869,8 @@ class A1qPersonenNachname(Base):
 class A1rMailDomainRolle(Base):
     """Befund Trockenlauf 10: Mail-Domain läuft durch dieselbe Rollenprüfung."""
 
-    KANZLEI = ("<html><body><h1>Impressum</h1><p>Musterkanzlei Rechtsanwälte PartG mbB, Köln. "
+    KANZLEI = ("<html><body><h1>Impressum</h1><p>Musterkanzlei Rechtsanwälte PartG mbB, "
+             "Musterweg 5, 10117 Grossstadt. "
              "Die Rechtsanwälte sind zugelassen bei der Rechtsanwaltskammer Köln.</p></body></html>")
 
     def test_mail_an_rechtsberuf_domain_nicht_belegt(self):
@@ -10615,6 +10622,127 @@ class A1qqVertretungsberechtigtRolle(Base):
                 "zu unserem Kundenservice.</p>"
                 "<p>Vertretungsberechtigt: Max Muster (Inhaber)</p></body></html>")
         self.assertEqual(w._alt_a_regel(page, "Max Muster", ""), "")
+
+
+class A1rrKanzleiSchutzBetreiberBlock(Base):
+    """A1rr: Kanzlei-Schutz nur aus dem Betreiber-Block (erst rot)."""
+
+    IT_FIRMA = (
+        "<html><body><h1>Impressum</h1>"
+        "<p>Betreiber</p>"
+        "<p>Muster Tech UG (haftungsbeschränkt)</p>"
+        "<p>Musterweg 10</p>"
+        "<p>12345 Musterstadt</p>"
+        "<p>Tel.: 030 1111111</p>"
+        "<p>Handelsregister: HRB 12345</p>"
+        "<p>Geschäftsführer Max Muster</p>"
+        "<p>Aktuell aktive Affiliate-Partnerschaft: IT-Recht Kanzlei Musterstadt</p>"
+        "</body></html>")
+
+    KANZLEI = (
+        "<html><body><h1>Impressum</h1>"
+        "<p>Muster Rechtsanwaltsgesellschaft mbH</p>"
+        "<p>Musterplatz 6</p>"
+        "<p>12345 Musterstadt</p>"
+        "<p>Registernummer: HRB 12345</p>"
+        "<p>Geschäftsführerin: Erika Beispiel</p>"
+        "</body></html>")
+
+    ANWALT = (
+        "<html><body><h1>Impressum</h1>"
+        "<p>Rechtsanwalt Max Muster</p>"
+        "<p>Musterweg 1</p>"
+        "<p>12345 Musterstadt</p>"
+        "</body></html>")
+
+    def _haftung_seite(self, hinweis):
+        return (
+            "<html><body><h1>Impressum</h1>"
+            "<p>Muster Waren GmbH</p>"
+            "<p>Musterweg 1</p>"
+            "<p>12345 Musterstadt</p>"
+            "<p>Tel.: 030 1111111</p>"
+            "<p>Geschäftsführer: Max Muster</p>"
+            f"<p>{hinweis}</p>"
+            "</body></html>")
+
+    def _datei(self, data):
+        path = os.path.join(self.tmp.name, "sperre.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        return path
+
+    def test_it_firma_mit_affiliate_kanzlei_kein_recht(self):
+        self.assertFalse(w._rechtsberuf_impressum(self.IT_FIRMA))
+        self.clients.pages = {"https://muster-tech.example/impressum": self.IT_FIRMA}
+        self.assertEqual(w._domain_rolle(self.cfg, self.clients, "muster-tech.example"), "")
+
+    def test_it_firma_sperren_sperrt_mail_und_domain(self):
+        self.clients.pages = {"https://muster-tech.example/impressum": self.IT_FIRMA}
+        path = self._datei([{"partei": "Muster Tech UG", "mails": ["max.muster@muster-tech.example"],
+                              "domains": ["muster-tech.example"], "beleg": "Akt T"}])
+        self.assertEqual(w.sperren(self.cfg, self.clients, path), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["max.muster@muster-tech.example", "muster-tech.example"])
+        self.assertEqual([(p["kind"], p["value"]) for p in self.clients.legal_posts],
+                         [("email", "max.muster@muster-tech.example"),
+                          ("domain", "muster-tech.example")])
+
+    def test_it_firma_crm_sperren_sendet_mail_und_domain(self):
+        self.clients.pages = {"https://muster-tech.example/impressum": self.IT_FIRMA}
+        w._crm_sperren(self.cfg, self.clients, {"date_created": "2026-11-02T10:00:00+01:00"},
+                       {"mails": ["max.muster@muster-tech.example"],
+                        "domains": ["muster-tech.example"]})
+        self.assertEqual(self.clients.legal_posts,
+                         [{"kind": "email", "value": "max.muster@muster-tech.example",
+                           "source": "abmahner-waechter 02.11.2026"},
+                          {"kind": "domain", "value": "muster-tech.example",
+                           "source": "abmahner-waechter 02.11.2026"}])
+
+    def test_echte_kanzlei_rolle_recht(self):
+        self.assertTrue(w._rechtsberuf_impressum(self.KANZLEI))
+        self.clients.pages = {"https://muster-gesellschaft.example/impressum": self.KANZLEI}
+        self.assertEqual(w._domain_rolle(self.cfg, self.clients, "muster-gesellschaft.example"),
+                         "recht")
+
+    def test_echte_kanzlei_sperren_verwirft_domain_und_mail(self):
+        import io
+        from contextlib import redirect_stderr
+        self.clients.pages = {"https://muster-gesellschaft.example/impressum": self.KANZLEI}
+        path = self._datei([{"partei": "Muster RAG", "mails": ["info@muster-gesellschaft.example"],
+                              "domains": ["muster-gesellschaft.example"], "beleg": "Akt K"}])
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.sperren(self.cfg, self.clients, path), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.legal_posts, [])
+        self.assertIn("2", buf.getvalue())
+
+    def test_einzelanwalt_rolle_recht(self):
+        self.assertTrue(w._rechtsberuf_impressum(self.ANWALT))
+        self.clients.pages = {"https://muster-einzel.example/impressum": self.ANWALT}
+        self.assertEqual(w._domain_rolle(self.cfg, self.clients, "muster-einzel.example"), "recht")
+
+    def test_kanzlei_nur_als_hinweis_nach_dem_block_kein_recht(self):
+        hinweise = [
+            "Haftung für Links: Für Inhalte verlinkter Seiten sind ausschließlich deren Rechtsanwälte verantwortlich.",
+            "Partner: Kanzlei Beispiel",
+            "Verantwortlich für den Inhalt: Max Muster, Rechtsanwalt",
+            "Erstellt mit dem Rechtstext-Generator der Kanzlei Beispiel",
+        ]
+        for n, hinweis in enumerate(hinweise):
+            with self.subTest(hinweis=hinweis):
+                domain = f"muster-hinweis-{n}.example"
+                page = self._haftung_seite(hinweis)
+                self.assertFalse(w._rechtsberuf_impressum(page))
+                self.clients.pages = {f"https://{domain}/impressum": page}
+                self.assertEqual(w._domain_rolle(self.cfg, self.clients, domain), "")
+
+    def test_seite_ohne_betreiber_block_kein_recht(self):
+        page = ("<html><body><h1>Impressum</h1>"
+                "<p>Musterkanzlei Rechtsanwälte PartG mbB, Köln.</p>"
+                "</body></html>")
+        self.assertFalse(w._rechtsberuf_impressum(page))
 
 
 if __name__ == "__main__":

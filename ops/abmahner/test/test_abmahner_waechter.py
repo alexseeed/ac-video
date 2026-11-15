@@ -10277,5 +10277,29 @@ class A1nnFeinschliffPositivliste(Base):
         self.assertNotIn("Ferienhof Sonnenschein", text)
 
 
+class A1ooHostingVorPlz(Base):
+    """A1oo: Hosting-Label vor der PLZ verwirft den Block. Nur Platzhalter."""
+
+    def _seite(self, label):
+        return ("<html><body><h1>Impressum</h1>"
+                f"<p>{label}</p>"
+                "<p>Beispiel Web GmbH</p>"
+                "<p>Musterweg 9</p>"
+                "<p>12345 Musterstadt</p></body></html>")
+
+    def test_hosting_label_vor_plz_verwirft(self):
+        for label in ("Webdesign & Hosting", "Design und Hosting", "Hosting",
+                      "Hosting:", "Webhosting", "Webhosting:",
+                      "Hosting & Webdesign"):
+            with self.subTest(label=label):
+                self.assertIsNone(w._betreiber_block(self._seite(label)), label)
+
+    def test_gewerbezeile_und_hostel_verwerfen_nicht(self):
+        for label in ("Fotografie & Webdesign", "Webdesign & Fotografie",
+                      "Hostel Muster"):
+            with self.subTest(label=label):
+                self.assertIsNotNone(w._betreiber_block(self._seite(label)), label)
+
+
 if __name__ == "__main__":
     unittest.main()

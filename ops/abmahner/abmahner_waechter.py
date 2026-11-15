@@ -1572,11 +1572,11 @@ _AGENTUR_REIN_STAMM_RE = re.compile(
     r"^(?:web\s?-?|internet\s?-?|online\s?-?|homepage\s?-?|website\s?-?|webseite\s?-?)?"
     r"(?:design|gestaltung|programmierung|umsetzung|umgesetzt|realisation|realisierung|realisiert"
     r"|erstellt|erstellung|entwicklung|entwickelt|agentur|made|powered|webmaster"
-    r"|gestalt\w*|programm\w*|betreu\w*|realisier\w*)$")
+    r"|gestalt\w*|programm\w*|betreu\w*|realisier\w*|hosting|hoster|host)$")
 
 
 def _ist_reines_agentur_label(text):
-    """Reines Agentur-Label: alle Teile Stämme oder Verbinder (A1nn)."""
+    """Reines Agentur-Label: alle Teile Stämme oder Verbinder (A1nn, A1oo: Hosting)."""
     low = (text or "").lower()
     if not low.strip():
         return False
@@ -1595,12 +1595,12 @@ def _ist_reines_agentur_label(text):
 
 
 def _hat_agentur_marke_vor_plz(text):
-    """Vor der PLZ verwirft nur reines Label oder Label-Form mit Stamm (A1nn)."""
+    """Vor der PLZ verwirft nur reines Label oder Label-Form mit Stamm (A1nn, A1oo: Hosting)."""
     low = (text or "").lower()
     if not low.strip():
         return False
     if _AGENTUR_LABEL_SEP_RE.search(low):
-        return _hat_agentur_marke(text)
+        return _hat_agentur_marke(text) or _ist_reines_agentur_label(text)
     return _ist_reines_agentur_label(text)
 
 

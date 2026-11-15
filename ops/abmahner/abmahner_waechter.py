@@ -76,9 +76,15 @@ FIRMENWORTE = frozenset({"consulting", "marketing", "media", "digital", "agentur
                          "studio", "studios", "recruiting", "personal", "management",
                          "production", "produktion", "verlag", "group", "gruppe", "systems",
                          "it", "gmbh", "ug", "heeg", "alexander"})
+_FIRMENKENNWORTE = frozenset({"consulting", "marketing", "media", "digital", "agentur", "agency",
+                              "design", "webdesign", "services", "service", "solutions", "software",
+                              "studio", "studios", "recruiting", "personal", "management",
+                              "production", "produktion", "verlag", "group", "gruppe", "systems",
+                              "it"})
 LEGAL_FORMS = re.compile(r"\b(gmbh|ug|e\.k\.|ek|haftungsbeschr.nkt|gbr|ohg|kg|ag|gmbh\s*&\s*co\.?\s*kg)\b", re.I)
 RELEVANT_ARTEN = {"abmahnung", "unterlassung_werbung", "schadensersatz_spam"}
 MAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+PLZ_RE = re.compile(r"(?<![0-9])[0-9]{5}(?![0-9])")
 CLAIM_TIMEOUT = timedelta(hours=2)
 PITCHLANE_STALE_AFTER = timedelta(hours=6)
 ALERT_THROTTLE = timedelta(hours=1)
@@ -187,6 +193,16 @@ def open_state(state_dir):
         con.execute("ALTER TABLE domain_owner_cache ADD COLUMN rolle TEXT NOT NULL DEFAULT ''")
     con.execute("CREATE TABLE IF NOT EXISTS known_parties(norm_partei TEXT PRIMARY KEY, mails_json TEXT NOT NULL, domains_json TEXT NOT NULL, quelle TEXT NOT NULL, since TEXT NOT NULL)")
     con.execute("CREATE TABLE IF NOT EXISTS zweitdomain_cache(d TEXT NOT NULL, z TEXT NOT NULL, is_zweit INTEGER NOT NULL, checked_at TEXT NOT NULL, PRIMARY KEY(d,z))")
+    con.execute("CREATE TABLE IF NOT EXISTS verdacht_geprueft(schluessel TEXT PRIMARY KEY, ergebnis TEXT NOT NULL, geprueft_at TEXT NOT NULL, fall_json TEXT)")
+    if "fall_json" not in {row[1] for row in con.execute("PRAGMA table_info(verdacht_geprueft)").fetchall()}:
+        con.execute("ALTER TABLE verdacht_geprueft ADD COLUMN fall_json TEXT")
+    con.execute("""CREATE TABLE IF NOT EXISTS ausgeschlossene_domains(
+        norm_partei TEXT NOT NULL, domain TEXT NOT NULL,
+        grund TEXT NOT NULL DEFAULT '', since TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(norm_partei, domain))""")
+    if con.execute("SELECT value FROM meta WHERE key='a1jj_zweit_cache_streng'").fetchone() is None:
+        con.execute("DELETE FROM zweitdomain_cache")  # lockere Altergebnisse verwerfen
+        con.execute("INSERT INTO meta(key,value) VALUES('a1jj_zweit_cache_streng','1')")
     con.commit()
     return con
 
@@ -738,6 +754,14 @@ def _firma_core(firma):
     return re.sub(r"\s+", " ", re.sub(r"[^a-zäöüß0-9 ]", " ", core)).strip()
 
 
+def _firma_core_feeder(firma):
+    """Feeder-Kern: _firma_core ohne Rest-Rechtsform am Ende (nur Kandidatenabgleich)."""
+    tokens = _firma_core(firma).split()
+    while tokens and tokens[-1] in LEGAL_TOKENS:
+        tokens.pop()  # Rest-Rechtsform (z.B. „e. K.“ → „e k“) hängt am Ende
+    return " ".join(tokens)
+
+
 def _words(text):
     return [w for w in re.split(r"[^a-zäöüß0-9]+", (text or "").lower()) if w]
 
@@ -748,12 +772,67 @@ def _contains_sequence(haystack, needle):
     return any(haystack[i:i + len(needle)] == needle for i in range(len(haystack) - len(needle) + 1))
 
 
+def _firma_kern_trifft(firma, text_words, core=None):
+    """Firmenkern in Wortliste: Folge ab 2 Wörtern, Einwortkern nur mit Rechtsform daneben."""
+    core_words = (core if core is not None else _firma_core(firma)).split()
+    if not core_words:
+        return False
+    if len(core_words) >= 2:
+        return _contains_sequence(text_words, core_words)
+    sole = core_words[0]
+    if len(sole) <= 1:
+        return False  # Einzelbuchstaben sind nie Kernwörter
+    firma_words = _words(firma)
+    erlaubt = {w for w in firma_words if w in LEGAL_TOKENS and len(w) > 1}
+    ek_folge = _contains_sequence(firma_words, ["e", "k"])
+    rueckfall = False
+    if not erlaubt and not ek_folge:
+        erlaubt = {w for w in LEGAL_TOKENS if len(w) > 1}
+        rueckfall = True  # Firma ohne Rechtsform: alle Formen, dazu „e k“ im Text
+    for i, word in enumerate(text_words):
+        if word != sole:
+            continue
+        neighbours = set()
+        if i > 0:
+            neighbours.add(text_words[i - 1])
+        if i + 1 < len(text_words):
+            neighbours.add(text_words[i + 1])
+        if neighbours & erlaubt:
+            return True
+        if (ek_folge or rueckfall) and text_words[i + 1:i + 3] == ["e", "k"]:
+            return True  # „e“/„k“ zählen nur als Folge „e k“ nach dem Kernwort
+    return False
+
+
+def _anschrift_norm(text):
+    """Anschriftvergleich: klein, ohne Satzzeichen, ein Leerzeichen."""
+    return re.sub(r"\s+", " ", re.sub(r"[^a-zäöüß0-9 ]", " ", (text or "").lower())).strip()
+
+
 def _is_platform_host(host):
     host = (host or "").lower()
     return host in PLATFORM_HOSTS or bool(host and PLATFORM_RE.search(host))
 
 
 def _impressum_match(page_text, name, firma):
+    text_words = _words(_strip_tags(page_text))
+    if not text_words:
+        return False
+    if _firma_kern_trifft(firma, text_words):
+        return True
+    wordset = set(text_words)
+    name_tokens = [t for t in _words(name) if t not in TITLE_TOKENS and len(t) > 1]
+    if len(name_tokens) >= 2 and name_tokens[0] in wordset and name_tokens[-1] in wordset:
+        return True
+    return False
+
+
+def _impressum_match_alt(page_text, name, firma):
+    """Impressum-Beleg des alten Wegs: Stand b9ec1fa, eingefroren (A1bb).
+
+    Nur für Parteien ohne belegte Domain. Hier nichts „verbessern“;
+    jede Abweichung bricht die b9ec1fa-Parität des alten Wegs.
+    """
     text_words = _words(_strip_tags(page_text))
     if not text_words:
         return False
@@ -940,16 +1019,22 @@ def _zweit_cache_schreiben(con, d, z, is_zweit):
 
 
 def _ist_zweitdomain(cfg, clients, d, z, name, firma, d_finale, con):
-    """Zweitdomain-Beleg (7-Tage-Cache): Namensmatch oder gleiche Impressum-URL."""
+    """Zweitdomain-Beleg (7-Tage-Cache): streng wie die Zusatzsuche oder gleiche Impressum-URL."""
     conn = con if con is not None else open_state(cfg["STATE_DIR"])
     try:
         cached = _zweit_cache_lesen(conn, d, z)
         if cached is not None:
             return cached
         _, fund = _impressum_seiten_urls(clients, z)
-        if any(_impressum_match(page, name, firma) for _, page in fund):
-            _zweit_cache_schreiben(conn, d, z, True)
-            return True
+        seiten = [page for _, page in fund]
+        if any(_alt_a_regel(seite, name, firma) for seite in seiten):
+            belegt_seiten = _impressum_seiten(clients, d)[1]
+            schluessel = set()
+            for adresse in _feeder_adressen(cfg, {d}):
+                schluessel |= _anschrift_schluessel(adresse)
+            if _zusatz_zweitmerkmal(z, seiten, name, firma, {d}, belegt_seiten, schluessel):
+                _zweit_cache_schreiben(conn, d, z, True)
+                return True
         if d_finale and any(_http_final(clients, url) in d_finale for url, _ in fund):
             _zweit_cache_schreiben(conn, d, z, True)
             return True
@@ -986,6 +1071,7 @@ def _zweitdomains_finden(cfg, clients, record, con=None):
     name, firma = record.get("name") or "", record.get("firma") or ""
     belegt = set(record.get("domains") or [])
     eigene_mails = set(record.get("mails") or [])
+    ausgeschlossen = _ausgeschlossene_menge(cfg, con, _norm_party(record))
     zweit, fragen, gesehen = [], [], set()
     for d in record.get("domains") or []:
         seiten, finale = _zweit_quellseiten(clients, d)
@@ -998,7 +1084,7 @@ def _zweitdomains_finden(cfg, clients, record, con=None):
             if mail not in eigene_mails and mail not in gruppen[z]:
                 gruppen[z].append(mail)
         for z, mails in gruppen.items():
-            if z in gesehen or z in belegt:
+            if z in gesehen or z in belegt or z in ausgeschlossen:
                 continue
             gesehen.add(z)
             if z in FREEMAIL or _is_platform_host(z):
@@ -1057,7 +1143,804 @@ def _nadel_trifft(nadel, text):
     return nadel in text
 
 
-def _feeder_candidates(cfg, name, firma):
+def _feeder_adressen(cfg, domains):
+    """Normalisierte Anschriften mit PLZ belegter Domains aus deren Feeder-Zeilen."""
+    dbs = cfg.get("FEEDER_STATE_DBS") or []
+    if not dbs or not domains:
+        return set()
+    adressen = set()
+    for path in dbs:
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        except sqlite3.Error as err:
+            raise RuntimeError(f"Feeder-DB {path} nicht lesbar: {err}")
+        try:
+            for domain in domains:
+                try:
+                    rows = con.execute("SELECT company_json FROM candidates"
+                                       " WHERE lower(domain) IN (?,?)",
+                                       (domain, "www." + domain)).fetchall()
+                except sqlite3.Error as err:
+                    raise RuntimeError(f"Feeder-DB {path}: {err}")
+                for (blob,) in rows:
+                    try:
+                        data = json.loads(blob or "{}")
+                    except ValueError:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    for key in ("imprint_adresse", "address"):
+                        norm = _anschrift_norm(data.get(key))
+                        if norm and PLZ_RE.search(norm):
+                            adressen.add(norm)
+        finally:
+            con.close()
+    return adressen
+
+
+_PERSON_TRENNER = re.compile(
+    r"(?i)\s*(?:[;/&+|·—•\n\r]+|(?<![a-zäöüß])und(?![a-zäöüß])|(?<=\s)[–-](?=\s))\s*")
+
+
+def _person_worte(text):
+    """Wörter für den Personenabgleich: klein, Bindestrich bleibt im Wort."""
+    normiert = ((text or "").lower().replace("\xad", "")
+                .replace("\u2010", "-").replace("\u2011", "-"))
+    worte = []
+    for stueck in re.split(r"[^a-zäöüß0-9–-]+", normiert):
+        wort = stueck.replace("–", "-").strip("-")
+        if wort:
+            worte.append(wort)
+    return worte
+
+
+_STRICT_TITEL = {t for t in TITLE_TOKENS if len(t) > 1} | {"herrn"}
+_TITEL_PUNKT = re.compile(r"(?i)(?<![a-zäöüß0-9])("
+                          + "|".join(sorted(_STRICT_TITEL, key=len, reverse=True))
+                          + r")\.")
+
+
+def _ohne_titel(worte):
+    """Strenger Weg: nur mehrbuchstabige Titel fallen weg; „LL.M.“ bleibt Titel."""
+    out, i = [], 0
+    while i < len(worte):
+        if worte[i] == "ll" and worte[i + 1:i + 2] == ["m"]:
+            i += 2
+            continue
+        if len(worte[i]) > 1 and worte[i] in _STRICT_TITEL:
+            i += 1
+            continue
+        out.append(worte[i])
+        i += 1
+    return out
+
+
+_ROLLEN = {"geschäftsführer", "geschäftsführerin", "geschäftsführung",
+           "geschäftsführend", "geschäftsführende", "geschäftsführender",
+           "gesellschafter", "gesellschafterin", "vorständin", "inh",
+           "inhaber", "inhaberin", "vertreten", "durch", "verantwortlich",
+           "verantwortliche", "verantwortlicher", "gf", "ceo", "gründer",
+           "gründerin", "vorstand", "visdp", "isdp",
+           "seiteninhaber", "seiteninhaberin"}
+
+
+_GENDER_SEP = re.compile(r"(?i)\b("
+                           + "|".join(sorted(_ROLLEN, key=len, reverse=True))
+                           + r")([:/])(?=in\b)")
+
+
+def _ohne_gender_sep(text):
+    """Gender-: oder / nach Rollenwort wird Leerzeichen, damit kein Split trennt."""
+    return _GENDER_SEP.sub(r"\1 ", text or "")
+
+
+def _ohne_rollen(worte):
+    """Strenger Weg: Rollenwörter fallen weg, „V.i.S.d.P.“ als Buchstabenfolge auch."""
+    gefiltert = [wort for i, wort in enumerate(worte)
+                 if wort not in _ROLLEN
+                 and not (wort == "in" and i > 0 and worte[i - 1] in _ROLLEN)]
+    out, i = [], 0
+    while i < len(gefiltert):
+        rest = gefiltert[i:i + 5]
+        if rest == ["v", "i", "s", "d", "p"]:
+            i += 5
+        elif rest[:4] == ["i", "s", "d", "p"]:
+            i += 4
+        else:
+            out.append(gefiltert[i])
+            i += 1
+    return out
+
+
+def _ohne_titel_rollen(worte):
+    return _ohne_rollen(_ohne_titel(worte))
+
+
+def _name_worte(name):
+    """Namenswörter der Partei ohne Titel und Rollen; „Nach, Vor“ wird zu „Vor Nach“."""
+    text = name or ""
+    if text.count(",") == 1:
+        links, _, rechts = text.partition(",")
+        if links.strip() and rechts.strip():
+            text = rechts + " " + links
+    return _ohne_titel_rollen(_person_worte(text))
+
+
+def _name_bereit(name):
+    """Namenswörter der Partei oder None, wenn zu kurz für den strengen Weg."""
+    n = _name_worte(name)
+    if sum(1 for wort in n if len(wort) > 1) < 2:
+        return None  # Nachname allein reicht nie
+    return n
+
+
+def _gruppe_trifft(gruppe, n):
+    """Eine Personengruppe trifft nur bei genauer Übereinstimmung (Kommaform zählt)."""
+    if "," in gruppe:
+        teile = gruppe.split(",")
+        if len(teile) == 2:
+            links = _ohne_titel_rollen(_person_worte(teile[0]))
+            rechts = _ohne_titel_rollen(_person_worte(teile[1]))
+            if len(links) == 1:
+                return rechts + links == n  # Kommaform ist eine Person
+            return links == n or rechts == n
+        worte = [_ohne_titel_rollen(_person_worte(t)) for t in teile]
+        return any(t == n for i, t in enumerate(worte) if i == 0 or len(worte[i - 1]) != 1)
+    return _ohne_titel_rollen(_person_worte(gruppe)) == n
+
+
+def _person_trifft(feld, name):
+    """Strenger Personenabgleich der Zusatzsuche: ein Segment entspricht genau dem Namen.
+
+    Titel und Rollenwörter fallen weg, Bindestrich-Namen bleiben ein Wort. Auch die
+    Kommaform „Nachname, Vorname …“ trifft nur genau diesen Namen. Im Zweifel kein Treffer.
+    """
+    n = _name_bereit(name)
+    if n is None:
+        return False
+    return any(_gruppe_trifft(gruppe, n)
+               for gruppe in _PERSON_TRENNER.split(_ohne_gender_sep(feld)))
+
+
+_AGENTUR_SEP_RE = re.compile(r":|\bby\b|\bvon\b|\bdurch\b")
+_AGENTUR_PHRASE_RE = re.compile(r"\b(made|powered|website|webseite|homepage|site)\s+by\b")
+_AGENTUR_STAMM_RE = re.compile(
+    r"(?<![a-zäöüß0-9])(?:web\s?-?|internet\s?-?|online\s?-?|homepage\s?-?|website\s?-?|webseite\s?-?)?"
+    r"(?:design|gestaltung|programmierung|umsetzung|umgesetzt|realisation|realisierung|realisiert"
+    r"|erstellt|erstellung|entwicklung|entwickelt|agentur|made|powered)(?![a-zäöüß0-9])")
+_AGENTUR_REST_RE = re.compile(r"^[\s.,;:!?|/()\-–—\"“”„'’]*$")
+_HEAD_OPEN_RE = re.compile(r"(?i)<h[1-6](\s[^>]*)?>")
+_TELEFON_RE = re.compile(r"(?:\+49|0049|0)[\d\s\-/()]{6,}\d")
+_AZ_RE = re.compile(r"(?i)\b(az|aktenzeichen)\.?[\d\s/\-.]*\d")
+_HAUSNR_PLZ_RE = re.compile(r"(\d+)\s?([a-z]?)[\s,;:|·\-–—/]*(\d{5})(?![0-9])")
+_SATZZEICHEN_RE = re.compile(r"[.,;:!?()\[\]{}<>\"'“”„‚‘»«–—/\n]+")
+_PLZ_ORT_RE = re.compile(r"(\d{5})\s+([a-zäöüß][a-zäöüß\-]*)")
+_BETREIBER_TRENN_RE = re.compile(r"(?i)(<br[^>]*>|</?(?:p|div|li|h1|h2|h3|h4|h5|h6|tr|td|th|dt|dd|section|address|nav)[^>]*>)")
+_H_CLOSE_RE = re.compile(r"(?i)</h[1-6]\s*>")
+_LI_OPEN_RE = re.compile(r"(?i)<li(\s[^>]*)?>")
+_LI_CLOSE_RE = re.compile(r"(?i)</li\s*>")
+_NAV_OPEN_RE = re.compile(r"(?i)<nav(\s[^>]*)?>")
+_NAV_CLOSE_RE = re.compile(r"(?i)</nav\s*>")
+_MENUE_A_RE = re.compile(r"(?is)^\s*<a(?:\s[^>]*)?>.*?</a\s*>\s*$")
+_MENUE_A_TAG_RE = re.compile(r"(?i)<a(?:\s|>)")
+_REINE_START_WORTE = frozenset({"angaben", "gem", "gemaess", "gemäß", "tmg", "ddg", "mstv", "ecg"})
+_SCRIPT_STYLE_RE = re.compile(r"(?is)<(script|style).*?</\1>")
+_MAIN_RE = re.compile(r"(?is)<main[^>]*>(.*?)</main>")
+_BODY_RE = re.compile(r"(?is)<body[^>]*>(.*?)</body>")
+_NAV_HF_RE = re.compile(r"(?is)<(?:nav|header|footer)[^>]*>.*?</(?:nav|header|footer)>")
+_PLZ4_ORT_RE = re.compile(r"(?<![0-9])[0-9]{4}(?![0-9])\s+[A-Za-zÄÖÜäöüß][A-Za-zäöüß\-]*")
+_ANFANG_STRIP_RE = re.compile(r"^[\s.,;:!?|/()\[\]{}\-–—\"“”„'’‹›«»·•*+©]+")
+_TELEFON_LABEL_RE = re.compile(r"(?i)^(telefon|tel|fon|mobil|fax)\b")
+_MAIL_LABEL_RE = re.compile(r"(?i)^(e\s?-?\s?mail|mail)\b")
+_WEB_LABEL_RE = re.compile(r"(?i)^(web|internet|www)\b")
+_REGISTER_START_RE = re.compile(r"(?i)^(handelsregister|registereintrag|registergericht|"
+                                r"registernummer|amtsgericht|register|hrb|hra)\b")
+_UST_START_RE = re.compile(r"(?i)^(umsatzsteuer|steuernummer|ust)\b")
+_ROLLE_START_RE = re.compile(r"(?i)^(vertretungsberechtigt\w*|geschäftsführ\w*|"
+                             r"geschaeftsfuehr\w*|inhaber\w*|vorst(?:and|änd|aend)\w*|"
+                             r"vertreten\s+durch\b)")
+_AGENTUR_MARKE_RE = re.compile(
+    r"(?<![a-zäöüß0-9])(?:web\s?-?|internet\s?-?|online\s?-?|homepage\s?-?|website\s?-?|webseite\s?-?)?"
+    r"(?:design|gestaltung|programmierung|umsetzung|umgesetzt|realisation|realisierung|realisiert"
+    r"|erstellt|erstellung|entwicklung|entwickelt|agentur|made|powered|webmaster"
+    r"|gestalt|programm|betreu|realisier)")
+_AGENTUR_LABEL_SEP_RE = re.compile(r":|\bby\b|\bvon\b")
+
+
+def _ist_agentur_label(text):
+    """Agentur-Label: Marke am Ende des Label-Teils (vor „:“, „by“, „von“, „durch“).
+
+    Firmennamen mit Rechtsform („Webdesign Muster e.K.“) und Sachüberschriften
+    ohne Label-Form („Umsetzung der Informationspflichten“) zählen nie.
+    """
+    text = (text or "").lower()
+    if not text.strip():
+        return False
+    if _AGENTUR_PHRASE_RE.search(text):
+        return True  # „Website by …“ ist immer ein Nachweis
+    label = _AGENTUR_SEP_RE.split(text, maxsplit=1)[0]
+    for treffer in _AGENTUR_STAMM_RE.finditer(label):
+        if _AGENTUR_REST_RE.match(label[treffer.end():]):
+            worte = _words(label)
+            if any(len(wort) > 1 and wort in LEGAL_TOKENS for wort in worte):
+                return False  # Firmenname mit Rechtsform
+            if _contains_sequence(worte, ["e", "k"]):
+                return False
+            return True
+    return False
+
+
+def _betreiber_zeilen(page_html):
+    """[(Text, HTML, Marken)] des Hauptinhalts: <main>, sonst <body> ohne nav/header/footer.
+
+    Marken: „h“ = in h1–h6, „li“ = in <li>, „nav“ = in <nav>.
+    """
+    import html as _html
+    roh = _SCRIPT_STYLE_RE.sub(" ", page_html or "")
+    treffer = _MAIN_RE.search(roh)
+    if treffer:
+        inhalt = treffer.group(1)
+    else:
+        body = _BODY_RE.search(roh)
+        inhalt = body.group(1) if body else roh
+        inhalt = _NAV_HF_RE.sub(" ", inhalt)
+    out = []
+    h_offen = li_offen = nav_offen = False
+    for pos, stueck in enumerate(_BETREIBER_TRENN_RE.split(inhalt)):
+        if pos % 2 == 1:  # Trenn-Tag: nur Marken pflegen
+            tag = stueck or ""
+            if _HEAD_OPEN_RE.match(tag):
+                h_offen = True
+            elif _H_CLOSE_RE.match(tag):
+                h_offen = False
+            elif _LI_OPEN_RE.match(tag):
+                li_offen = True
+            elif _LI_CLOSE_RE.match(tag):
+                li_offen = False
+            elif _NAV_OPEN_RE.match(tag):
+                nav_offen = True
+            elif _NAV_CLOSE_RE.match(tag):
+                nav_offen = False
+            continue
+        for zeile_html in re.split(r"\r?\n", stueck or ""):
+            text = re.sub(r"\s+", " ", _html.unescape(
+                re.sub(r"<[^>]+>", " ", zeile_html or ""))).strip()
+            if not text:
+                # Leerzeilen-Ersatz wie &nbsp; bleibt als Stoppzeile sichtbar;
+                # wirklich leere Tags (<p></p>) fallen weg.
+                if not re.sub(r"<[^>]+>", "", zeile_html or "").strip():
+                    continue
+                text = ""
+            marken = set()
+            if h_offen:
+                marken.add("h")
+            if li_offen:
+                marken.add("li")
+            if nav_offen:
+                marken.add("nav")
+            out.append((text, zeile_html or "", marken))
+    return out
+
+
+def _ist_block_start(text):
+    low = (text or "").lower()
+    if "impressum" in low or "anbieterkennzeichnung" in low:
+        return True
+    if "angaben" in low and ("gem" in low or "§" in low):
+        return ("§" in low or " 5" in low or "tmg" in low or "ddg" in low
+                or "mstv" in low or "ecg" in low)
+    return False
+
+
+def _ist_plz_zeile(text):
+    if PLZ_RE.search(text or ""):
+        return True
+    if "©" in (text or "") or "copyright" in (text or "").lower():
+        return False  # Jahreszahl im Footer ist keine AT/CH-PLZ
+    match = _PLZ4_ORT_RE.search(text or "")
+    if not match:
+        return False
+    ort = match.group(0).split(None, 1)[1] if " " in match.group(0).strip() else ""
+    return len(ort.strip(" -–—.,;:!?")) > 1
+
+
+def _ist_reine_startzeile(text):
+    """Start-Marker als alleiniger Zeilentext („Impressum:“, „Angaben gemäß § 5 TMG“)."""
+    reiter = re.sub(r"^[^a-zäöüß0-9§]+|[^a-zäöüß0-9§]+$", "", (text or "").strip().lower())
+    if reiter in ("impressum", "anbieterkennzeichnung"):
+        return True
+    if not reiter.startswith("angaben") or not _ist_block_start(reiter):
+        return False
+    return set(re.findall(r"[a-zäöüß]+", reiter)) <= _REINE_START_WORTE
+
+
+def _ist_menue_link(html, marken):
+    """Menü-Link: Zeile ist ein <a> oder steht in <li>/<nav>."""
+    if "li" in marken or "nav" in marken:
+        return True
+    h = html or ""
+    return len(_MENUE_A_TAG_RE.findall(h)) == 1 and _MENUE_A_RE.match(h) is not None
+
+
+def _zeilen_anfang(text):
+    """Zeilenanfang kleingeschrieben, ohne führende Satzzeichen und Leerraum."""
+    return _ANFANG_STRIP_RE.sub("", (text or "").strip().lower())
+
+
+def _ist_telefon_zeile(text):
+    anfang = _zeilen_anfang(text)
+    if _TELEFON_LABEL_RE.match(anfang):
+        return True
+    if anfang[:1].isdigit() or anfang.startswith("("):
+        return _TELEFON_RE.search(text or "") is not None
+    return False
+
+
+def _ist_mail_zeile(text):
+    anfang = _zeilen_anfang(text)
+    if _MAIL_LABEL_RE.match(anfang):
+        return True
+    erster = anfang.split(None, 1)[0] if anfang.split() else ""
+    return "@" in erster and "." in erster.split("@", 1)[1]
+
+
+def _ist_web_zeile(text):
+    anfang = _zeilen_anfang(text)
+    if _WEB_LABEL_RE.match(anfang):
+        return True
+    return anfang.startswith(("http://", "https://", "www."))
+
+
+def _ist_register_zeile(text):
+    return _REGISTER_START_RE.match(_zeilen_anfang(text)) is not None
+
+
+def _ist_ust_zeile(text):
+    return _UST_START_RE.match(_zeilen_anfang(text)) is not None
+
+
+_LAENDER = frozenset({"deutschland", "österreich", "oesterreich", "schweiz",
+                      "germany", "austria", "switzerland", "liechtenstein",
+                      "luxemburg"})
+
+
+def _ist_laender_zeile(text):
+    """Länderzeile: nur Ländername, ohne Satzzeichen am Rand (A1nn)."""
+    s = re.sub(r"^[^a-zäöüß]+|[^a-zäöüß]+$", "",
+               (text or "").strip().lower())
+    return s in _LAENDER
+
+
+def _ist_kontakt_label(text):
+    """Reines Kontakt-Label („Kontakt“, „Kontaktdaten“, auch mit „:“, A1nn)."""
+    s = _ANFANG_STRIP_RE.sub("", (text or "").strip().lower())
+    return s.rstrip(":").strip() in ("kontakt", "kontaktdaten")
+
+
+def _ist_rollen_zeile(text):
+    return _ROLLE_START_RE.match(_zeilen_anfang(text)) is not None
+
+
+_LABEL_ARTIKEL = frozenset({"der", "die", "das", "den", "dem", "des",
+                           "ein", "eine", "einer", "einem", "einen", "eines"})
+_LABEL_PERSON = frozenset({"person", "personen", "en"})
+_LABEL_ROLLENSTAEMME = ("vertretungsberechtigt", "geschäftsführ",
+                        "geschaeftsfuehr", "inhaber", "vorstand",
+                        "vorständ", "vorstaend", "vertreten", "durch")
+
+
+def _ist_rollen_label_ohne_namen(text):
+    """Rollenzeile ohne Namen danach („Vertreten durch:“, „Inhaber“, A1nn auch mit Artikel/Rolle/Person)."""
+    anfang = _zeilen_anfang(text)
+    match = _ROLLE_START_RE.match(anfang)
+    if not match:
+        return False
+    for wort in _words(anfang[match.end():]):
+        if wort in _LABEL_ARTIKEL or wort in _LABEL_PERSON:
+            continue
+        if wort.startswith(_LABEL_ROLLENSTAEMME):
+            continue
+        return False
+    return True
+
+
+def _hat_agentur_marke(text):
+    """Agentur-Marke im Label-Teil vor dem ersten „:“, „von“ oder „by“.
+
+    Alte Stämme (endverankert, mit Rechtsform-Ausschluss) oder neue Stämme
+    per Suche im Label. Ohne Label-Form (kein Trenner) nur die alte Prüfung,
+    damit Sachüberschriften wie „Umsetzung der Informationspflichten“ nie zählen.
+    """
+    low = (text or "").lower()
+    if not low.strip():
+        return False
+    if _ist_agentur_label(low):
+        return True
+    if not _AGENTUR_LABEL_SEP_RE.search(low):
+        return False
+    label = _AGENTUR_LABEL_SEP_RE.split(low, maxsplit=1)[0]
+    if not _AGENTUR_MARKE_RE.search(label):
+        return False
+    worte = _words(label)
+    if any(len(wort) > 1 and wort in LEGAL_TOKENS for wort in worte):
+        return False
+    return not _contains_sequence(worte, ["e", "k"])
+
+
+_AGENTUR_REIN_SPLIT_RE = re.compile(r"\s*(?:&|/|\+|,|:|\bund\b|\bby\b|\bvon\b)\s*")
+_AGENTUR_REIN_STAMM_RE = re.compile(
+    r"^(?:web\s?-?|internet\s?-?|online\s?-?|homepage\s?-?|website\s?-?|webseite\s?-?)?"
+    r"(?:design|gestaltung|programmierung|umsetzung|umgesetzt|realisation|realisierung|realisiert"
+    r"|erstellt|erstellung|entwicklung|entwickelt|agentur|made|powered|webmaster"
+    r"|gestalt\w*|programm\w*|betreu\w*|realisier\w*|hosting|hoster|host)$")
+
+
+def _ist_reines_agentur_label(text):
+    """Reines Agentur-Label: alle Teile Stämme oder Verbinder (A1nn, A1oo: Hosting)."""
+    low = (text or "").lower()
+    if not low.strip():
+        return False
+    teile = [t for t in _AGENTUR_REIN_SPLIT_RE.split(low) if t.strip()]
+    if not teile:
+        return False
+    geprueft = 0
+    for teil in teile:
+        sauber = re.sub(r"^[^a-zäöüß0-9]+|[^a-zäöüß0-9]+$", "", teil.strip())
+        if not sauber:
+            continue
+        geprueft += 1
+        if not _AGENTUR_REIN_STAMM_RE.match(sauber):
+            return False
+    return geprueft > 0
+
+
+def _hat_agentur_marke_vor_plz(text):
+    """Vor der PLZ verwirft nur reines Label oder Label-Form mit Stamm (A1nn, A1oo: Hosting)."""
+    low = (text or "").lower()
+    if not low.strip():
+        return False
+    if _AGENTUR_LABEL_SEP_RE.search(low):
+        return _hat_agentur_marke(text) or _ist_reines_agentur_label(text)
+    return _ist_reines_agentur_label(text)
+
+
+def _ist_namens_zeile(text):
+    """Reine Namenszeile nach einem Rollen-Label ohne Namen."""
+    if not text or ":" in text or re.search(r"[0-9]", text):
+        return False
+    worte = _words(text)
+    if not 2 <= len(worte) <= 5:
+        return False
+    return not _hat_agentur_marke(text)
+
+
+def _ist_erlaubte_folgezeile(text, nach_rollen_label):
+    """Positivliste nach der PLZ (A1mm, A1nn: Kontakt-Label)."""
+    if not (text or "").strip():
+        return False
+    if _ist_telefon_zeile(text) or _ist_mail_zeile(text) or _ist_web_zeile(text):
+        return True
+    if _ist_register_zeile(text) or _ist_ust_zeile(text):
+        return True
+    if _ist_kontakt_label(text):
+        return True
+    if _ist_rollen_zeile(text):
+        return True
+    return bool(nach_rollen_label) and _ist_namens_zeile(text)
+
+
+def _ist_echte_startzeile(zeilen, i):
+    text, html, marken = zeilen[i]
+    return (_ist_block_start(text)
+            and ("h" in marken or _ist_reine_startzeile(text))
+            and not _ist_menue_link(html, marken))
+
+
+def _betreiber_span(page_html):
+    """(Zeilen, Start, PLZ-Index, Ende-exklusiv) oder None ohne PLZ-Zeile."""
+    zeilen = _betreiber_zeilen(page_html)
+    if not zeilen:
+        return None
+    texte = [t for t, _, _ in zeilen]
+    plz0 = next((i for i, t in enumerate(texte) if _ist_plz_zeile(t)), None)
+    if plz0 is None:
+        return None
+    # Dienstleister zwischen h1 und h2: echte „Angaben gemäß …“-Zeile nach
+    # der ersten PLZ startet den Block neu (Befund 5), höchstens 15 Zeilen danach (A1nn).
+    neu = next((j for j in range(plz0 + 1, min(plz0 + 16, len(texte)))
+                if "angaben" in (texte[j] or "").lower() and _ist_echte_startzeile(zeilen, j)), None)
+    if neu is not None:
+        plz = next((j for j in range(neu, len(texte)) if _ist_plz_zeile(texte[j])), None)
+        if plz is None:
+            return None
+        start = neu
+    else:
+        echte = [i for i in range(plz0) if _ist_echte_startzeile(zeilen, i)]
+        if echte:
+            start, plz = echte[-1], plz0
+        else:
+            erste = next((i for i, t in enumerate(texte)
+                          if _ist_block_start(t)
+                          and not _ist_menue_link(zeilen[i][1], zeilen[i][2])), None)
+            if erste is None:
+                start, plz = 0, plz0
+            else:
+                start = erste
+                plz = next((j for j in range(start, len(texte)) if _ist_plz_zeile(texte[j])), None)
+                if plz is None:
+                    return None
+    ende = min(plz + 11, len(texte))
+    nach_label = _ist_rollen_label_ohne_namen(texte[plz])
+    namen = 0
+    for i in range(plz + 1, ende):
+        if i == plz + 1 and _ist_laender_zeile(texte[i]):
+            nach_label, namen = False, 0  # Länderzeile nur direkt nach der PLZ
+            continue
+        if not _ist_erlaubte_folgezeile(texte[i], nach_label and namen < 3):
+            ende = i
+            break
+        if _ist_rollen_label_ohne_namen(texte[i]):
+            nach_label, namen = True, 0
+        elif nach_label and namen < 3 and _ist_namens_zeile(texte[i]):
+            namen += 1  # bis zu 3 Namenszeilen hintereinander
+        else:
+            nach_label, namen = False, 0
+    return zeilen, start, plz, ende
+
+
+def _betreiber_block(page_html):
+    """Betreiber-Block als Textzeilen oder None (A1mm, A1nn).
+
+    Nach der PLZ gilt die Positivliste (Telefon, Mail, Web, Register, USt,
+    Kontakt-Label, Länderzeile direkt danach, Rolle per Stamm, bis 3 Namen),
+    höchstens bis PLZ + 10. Vor der PLZ verwirft nur ein reines Agentur-Label,
+    ab der PLZ jede Agentur-Marke im Label (None). Ohne PLZ kein Block.
+    """
+    span = _betreiber_span(page_html)
+    if span is None:
+        return None
+    zeilen, start, plz, ende = span
+    for i in range(start, ende):
+        t = zeilen[i][0]
+        if i < plz:
+            if _hat_agentur_marke_vor_plz(t):
+                return None
+        elif _hat_agentur_marke(t):
+            return None
+    return [t for t, _, _ in zeilen[start:ende]]
+
+
+def _betreiber_block_html(page_html):
+    """HTML der Block-Zeilen für Mail-/Link-Merkmale oder None."""
+    span = _betreiber_span(page_html)
+    if span is None:
+        return None
+    zeilen, start, plz, ende = span
+    for i in range(start, ende):
+        t = zeilen[i][0]
+        if i < plz:
+            if _hat_agentur_marke_vor_plz(t):
+                return None
+        elif _hat_agentur_marke(t):
+            return None
+    return "\n".join(h for _, h, _ in zeilen[start:ende])
+
+
+def _ohne_ust(zeilen):
+    """Blockzeilen ohne USt-, Kontakt- und Länderzeilen (gehören zum Block, nie zum Merkmal)."""
+    return [z for z in (zeilen or [])
+            if not _ist_ust_zeile(z) and not _ist_kontakt_label(z) and not _ist_laender_zeile(z)]
+
+
+def _anschrift_schluessel(text):
+    """Anschrift-Schlüssel „straße … nummer plz“ aus Text (alle Straßenwörter)."""
+    roh = _strip_tags(text) if "<" in (text or "") else (text or "")
+    roh = (roh or "").lower()
+    roh = re.sub(r"(?<=[a-zäöüß])\.(?=\s*\d)", "", roh)  # „Musterstr. 9“ wie „Musterstr 9“
+    out = set()
+    for treffer in _HAUSNR_PLZ_RE.finditer(roh):
+        nummer = treffer.group(1) + treffer.group(2)
+        stueck = _SATZZEICHEN_RE.split(roh[:treffer.start()])[-1]
+        worte = [wort for wort in stueck.split() if wort]
+        if not worte:
+            continue
+        out.add(f"{' '.join(worte)} {nummer} {treffer.group(3)}")
+    return out
+
+
+def _plz_ort_schluessel(text):
+    """PLZ-Ort-Schlüssel „plz ort“ aus Text."""
+    roh = _strip_tags(text) if "<" in (text or "") else (text or "")
+    return {f"{plz} {ort}" for plz, ort in _PLZ_ORT_RE.findall(_anschrift_norm(roh))
+            if len(ort) > 1}
+
+
+def _telefon_norm(roh):
+    """Telefon: nur Ziffern, +49/0049 → 0, mindestens 8 Ziffern."""
+    text = (roh or "").strip()
+    if text.startswith("+49"):
+        text = "0" + text[3:]
+    elif text.startswith("0049"):
+        text = "0" + text[4:]
+    ziffern = re.sub(r"\D", "", text)
+    return ziffern if len(ziffern) >= 8 else ""
+
+
+def _telefone_im_text(text):
+    roh = _strip_tags(text) if "<" in (text or "") else (text or "")
+    roh = _AZ_RE.sub(" ", roh or "")  # Aktenzeichen („Az. 0815/2026“) ist kein Telefon
+    return {norm for norm in (_telefon_norm(m.group(0)) for m in _TELEFON_RE.finditer(roh or ""))
+            if norm}
+
+
+def _mail_domains(text):
+    out = set()
+    for mail in _mails_im_text(text):
+        dom = _norm_domain(mail.rsplit("@", 1)[1])
+        if dom:
+            out.add(dom)
+    return out
+
+
+def _link_hosts(html_text):
+    return {host for host in (_host_of(m) for m in
+                              re.findall(r"""href=["']([^"']+)["']""", html_text or "", re.I))
+            if host}
+
+
+def _impressum_match_zusatz(page_text, name, firma):
+    """Impressum-Beleg der Zusatzsuche: Firmenkern oder Name je Satzteil exakt (nur Betreiber-Block)."""
+    block = _betreiber_block(page_text)
+    if not block:
+        return False
+    text = "\n".join(_ohne_ust(block))
+    if _firma_kern_trifft(firma, _words(text)):
+        return True
+    n = _name_bereit(name)
+    if n is None:
+        return False
+    for zeile in text.split("\n"):
+        satz = re.sub(r"(?<!\w)([A-Za-zÄÖÜäöüß])\.", r"\1", zeile)
+        satz = _TITEL_PUNKT.sub(r"\1 ", _ohne_gender_sep(satz))
+        if any(_gruppe_trifft(g, n) for stueck in re.split(r"[.:;]", satz)
+               for g in _PERSON_TRENNER.split(stueck)):
+            return True
+    return False
+
+
+_ALT_ROLLEN = {"inhaber", "inhaberin", "inh", "geschäftsführer",
+               "geschäftsführerin", "gf", "vorstand", "vorständin",
+               "seiteninhaber", "seiteninhaberin", "verantwortlich",
+               "verantwortliche", "verantwortlicher", "visdp", "isdp"}
+
+
+def _alt_rolle_in_stueck(stueck):
+    """Alter Weg: eine der Pflicht-Rollen steht im selben Satzteil."""
+    worte = _person_worte(stueck)
+    if any(wort in _ALT_ROLLEN for wort in worte):
+        return True
+    if _contains_sequence(worte, ["vertreten", "durch"]):
+        return True
+    return any(worte[i:i + 5] == ["v", "i", "s", "d", "p"]
+               or worte[i:i + 4] == ["i", "s", "d", "p"]
+               for i in range(len(worte)))
+
+
+def _alt_rolle_name_trifft(seite, name):
+    """Alter Weg a): exakter Name mit Rolle im selben Satzteil."""
+    if _name_bereit(name) is None:
+        return False
+    roh = re.sub(r"(?is)<(script|style).*?</\1>", " ", seite or "")
+    for zeile in re.split(r"<[^>]*>|\n", roh):
+        satz = re.sub(r"(?<!\w)([A-Za-zÄÖÜäöüß])\.", r"\1", _strip_tags(zeile))
+        satz = re.sub(r"(?i)\b(inh|gf)\.", r"\1 ", satz)  # „Inh.“/„Gf.“ klebt nicht
+        satz = _TITEL_PUNKT.sub(r"\1 ", _ohne_gender_sep(satz))
+        # kein „:“ als Trenner: der Doppelpunkt leitet den Namen ein („Rolle: Name“)
+        for stueck in re.split(r"[.;]", satz):
+            if _alt_rolle_in_stueck(stueck) and _person_trifft(stueck, name):
+                return True
+    return False
+
+
+def _alt_a_regel(seite, name, firma):
+    """Alter Weg a): „firma“/„person“ nur aus dem Betreiber-Block, sonst „“."""
+    block = _betreiber_block(seite)
+    if not block:
+        return ""
+    text = "\n".join(_ohne_ust(block))
+    if _firma_kern_trifft(firma, _words(text)):
+        return "firma"
+    if _alt_rolle_name_trifft(text, name):
+        return "person"
+    span = _betreiber_span(seite)
+    if span is None:
+        return ""
+    zeilen, start, plz, ende = span
+    if _ist_echte_startzeile(zeilen, start):  # A1pp Form A: Name in erster Zeile
+        for i in range(start + 1, plz):
+            erste = zeilen[i][0]
+            if not (erste or "").strip():
+                continue
+            worte = _person_worte(erste)
+            if (_person_trifft(erste, name)
+                    and _ohne_rollen(worte) == worte):  # nur Satzzeichen und Titel
+                return "person"
+            break  # nur die erste Zeile zählt, c/o danach ist egal
+    for i in range(start, ende):  # A1pp Form B: Name nach Rollen-Label
+        if not _ist_rollen_label_ohne_namen(zeilen[i][0]):
+            continue
+        for k in range(1, 4):
+            j = i + k
+            if j >= ende or not _ist_namens_zeile(zeilen[j][0]):
+                break
+            if _person_trifft(zeilen[j][0], name):
+                return "person"
+    return ""
+
+
+def _block_merkmale(seite, name, firma, mit_rolle):
+    """(Anschrift, Telefone, Mail-Domains, Links) aus dem Treffer-Block oder leer."""
+    block = _betreiber_block(seite)
+    if not block:
+        return set(), set(), set(), set()
+    if mit_rolle:
+        if not _alt_a_regel(seite, name, firma):
+            return set(), set(), set(), set()
+    elif not _impressum_match_zusatz(seite, name, firma):
+        return set(), set(), set(), set()
+    text = "\n".join(_ohne_ust(block))
+    html = _betreiber_block_html(seite) or text
+    return (_anschrift_schluessel(text), _telefone_im_text(text),
+            _mail_domains(html), _link_hosts(html))
+
+
+def _alt_merkmale(seiten, name, firma):
+    """(Anschrift, PLZ-Ort, Telefone) aus den Treffer-Blöcken der Seiten."""
+    anschrift, plz_ort, telefone = set(), set(), set()
+    for seite in seiten:
+        if not _alt_a_regel(seite, name, firma):
+            continue
+        block = _betreiber_block(seite)
+        if not block:
+            continue
+        text = "\n".join(_ohne_ust(block))
+        anschrift |= _anschrift_schluessel(text)
+        plz_ort |= _plz_ort_schluessel(text)
+        telefone |= _telefone_im_text(text)
+    return anschrift, plz_ort, telefone
+
+
+def _hat_alt_verdacht(con, norm):
+    """True, wenn für die Partei ein Alt-Verdacht in der Wiedervorlage liegt."""
+    entflohen = norm.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return con.execute("SELECT 1 FROM verdacht_geprueft WHERE schluessel LIKE ? ESCAPE '\\'",
+                       (entflohen + "||%",)).fetchone() is not None
+
+
+def _alt_verdacht_merken(cfg, con, norm, partei, domain, regel):
+    """Alter Weg ohne b): Verdacht mit Rohdaten als kein_beleg (A1y-Wiedervorlage)."""
+    conn = con if con is not None else open_state(cfg["STATE_DIR"])
+    try:
+        schluessel = f"{norm}||{domain}"
+        if conn.execute("SELECT 1 FROM verdacht_geprueft WHERE schluessel=?",
+                        (schluessel,)).fetchone():
+            return
+        roh = _verdacht_fall_json(partei, "", domain, regel, _iso(_now()),
+                                  _verdacht_snapshot(conn, norm))
+        conn.execute("INSERT INTO verdacht_geprueft(schluessel,ergebnis,geprueft_at,fall_json)"
+                     " VALUES(?,?,?,?)", (schluessel, "kein_beleg", _iso(_now()), roh))
+        conn.commit()
+    finally:
+        if con is None:
+            conn.close()
+
+
+def _feeder_candidates_alt(cfg, name, firma):
+    """Feeder-Kandidaten des alten Wegs: Stand b9ec1fa, eingefroren (A1bb).
+
+    Nur für Parteien ohne belegte Domain. Hier nichts „verbessern“;
+    jede Abweichung bricht die b9ec1fa-Parität des alten Wegs.
+    """
     dbs = cfg.get("FEEDER_STATE_DBS") or []
     if not dbs:
         return []
@@ -1111,6 +1994,95 @@ def _feeder_candidates(cfg, name, firma):
     return found
 
 
+def _feeder_candidates(cfg, name, firma, domains=None):
+    if not domains:
+        return _feeder_candidates_alt(cfg, name, firma)  # alter Weg: Stand b9ec1fa
+    dbs = cfg.get("FEEDER_STATE_DBS") or []
+    if not dbs:
+        return []
+    fkern = _firma_core_feeder(firma)
+    nadeln = []
+    for kandidat in [(name or "").strip().lower(), fkern]:
+        if kandidat and kandidat not in nadeln:
+            nadeln.append(kandidat)
+    for wort in _words(f"{name} {fkern}"):
+        if len(wort) >= 2 and wort not in nadeln:
+            nadeln.append(wort)
+    if not nadeln:
+        return []
+    name_tokens = [t for t in _words(name) if t not in TITLE_TOKENS and len(t) > 1]
+    nach = name_tokens[-1] if name_tokens else None
+    kernworte = {w for w in fkern.split() if len(w) > 1 and w not in LEGAL_TOKENS}
+    belegt_adressen = _feeder_adressen(cfg, domains) if domains else set()
+    found, gesehen = [], set()
+    for path in dbs:
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        except sqlite3.Error as err:
+            raise RuntimeError(f"Feeder-DB {path} nicht lesbar: {err}")
+        try:
+            for nadel in nadeln:
+                muster = "%" + nadel.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+                try:
+                    rows = con.execute("SELECT domain, company_json, lead_json FROM candidates"
+                                       " WHERE company_json LIKE ? ESCAPE '\\' OR lead_json LIKE ? ESCAPE '\\'"
+                                       " LIMIT 200", (muster, muster)).fetchall()
+                except sqlite3.Error as err:
+                    raise RuntimeError(f"Feeder-DB {path}: {err}")
+                for domain, company_json, lead_json in rows:
+                    norm = _norm_domain(domain or "")
+                    if not _domain_usable(norm, cfg) or norm in gesehen:
+                        continue
+                    try:
+                        company = json.loads(company_json or "{}")
+                    except ValueError:
+                        company = {}
+                    try:
+                        lead = json.loads(lead_json or "{}")
+                    except ValueError:
+                        lead = {}
+                    if not isinstance(company, dict):
+                        company = {}
+                    if not isinstance(lead, dict):
+                        lead = {}
+                    vorname = str(lead.get("first_name") or "")
+                    nachname = str(lead.get("last_name") or "")
+                    gf = str(company.get("imprint_geschaeftsfuehrer") or "")
+                    rv = str(company.get("imprint_rechtlicher_verantwortlicher") or "")
+                    firma_c = str(company.get("company_name") or "")
+                    firma_l = str(lead.get("company_name") or "")
+                    treffer = False
+                    if _person_trifft(f"{vorname} {nachname}", name):
+                        treffer = True  # a) Lead-Name
+                    if not treffer:
+                        for text in (gf, rv):
+                            if _person_trifft(text, name):
+                                treffer = True  # a) Geschäftsführer/Verantwortlicher
+                                break
+                    if not treffer and fkern:
+                        for text in (firma_c, firma_l, rv):
+                            if _firma_kern_trifft(firma, _words(text), fkern):
+                                treffer = True  # b) Firmenkern
+                                break
+                    if not treffer and belegt_adressen:
+                        eigen = {_anschrift_norm(company.get(k)) for k in ("imprint_adresse", "address")}
+                        eigen = {a for a in eigen if a and PLZ_RE.search(a)}
+                        if eigen & belegt_adressen:
+                            alle = set(_words(" ".join(
+                                [vorname, nachname, gf, rv, firma_c, firma_l])))
+                            if (nach and nach in alle) or (kernworte & alle):
+                                treffer = True  # c) Anschrift plus Nachname/Firmenwort
+                    if not treffer:
+                        continue
+                    gesehen.add(norm)
+                    found.append((norm, "Feeder-DB"))
+                    if len(found) >= 10:
+                        return found
+        finally:
+            con.close()
+    return found
+
+
 def _instantly_candidates(clients, name, firma, cfg=None):
     found = []
     for query in dict.fromkeys(q for q in (firma, name) if q):
@@ -1153,16 +2125,19 @@ def _bekannt_schluessel(zeilen):
             continue
         kandidaten = _bekannt_tokens(norm)
         if kandidaten:
-            schluessel.append((kandidaten, mails, domains))
+            schluessel.append((kandidaten, mails, domains, norm))
     return schluessel
 
 
 def _bekannt_treffer(tokens, zeilen):
-    """Genau eine bekannte Partei: voller Schlüssel enthalten (a) oder Nachname (+Vorname) eindeutig (b)."""
+    """Genau eine bekannte Partei: voller Schlüssel enthalten (a) oder Nachname (+Vorname) eindeutig (b).
+
+    Treffer als [(mails_json, domains_json, norm_partei)] für den Ausschluss-Filter.
+    """
     if not tokens:
         return []
     schluessel = _bekannt_schluessel(zeilen)
-    voll = list(dict.fromkeys((m, d) for k, m, d in schluessel
+    voll = list(dict.fromkeys((m, d, n) for k, m, d, n in schluessel
                               if _contains_sequence(tokens, k)))
     if len(voll) == 1:
         return voll
@@ -1171,15 +2146,44 @@ def _bekannt_treffer(tokens, zeilen):
     nachname = tokens[-1]
     vorname = tokens[-2] if len(tokens) > 1 else None
     parteien, kandidat = set(), None
-    for k, m, d in schluessel:
+    for k, m, d, n in schluessel:
         if nachname not in k:
             continue
-        parteien.add((m, d))
+        parteien.add((m, d, n))
         if vorname is None or len(vorname) == 1 or vorname in k:
-            kandidat = (m, d)
+            kandidat = (m, d, n)
     if len(parteien) == 1 and kandidat is not None:
         return [kandidat]
     return []
+
+
+def _ausgeschlossen_fuer(conn, norm):
+    """Ausgeschlossene Domains einer Partei (normiert, leere Menge ohne Norm)."""
+    if not norm:
+        return set()
+    return {_norm_domain(row[0]) for row in conn.execute(
+        "SELECT domain FROM ausgeschlossene_domains WHERE norm_partei=?", (norm,)).fetchall()}
+
+
+def _ausgeschlossene_menge(cfg, con, norm):
+    """Wie _ausgeschlossen_fuer, öffnet den State bei con=None selbst."""
+    if con is not None:
+        return _ausgeschlossen_fuer(con, norm)
+    conn = open_state(cfg["STATE_DIR"])
+    try:
+        return _ausgeschlossen_fuer(conn, norm)
+    finally:
+        conn.close()
+
+
+def _ohne_ausgeschlossene(mails, domains, raus):
+    """Mails/Domains ohne ausgeschlossene (Mails auf solchen Domains entfallen)."""
+    if not raus:
+        return list(mails or []), list(domains or [])
+    domains = [d for d in (domains or []) if _norm_domain(d) not in raus]
+    mails = [m for m in (mails or [])
+             if "@" not in str(m) or _norm_domain(str(m).rsplit("@", 1)[1]) not in raus]
+    return mails, domains
 
 
 def _bekannte_werte(cfg, name, firma, con=None, clients=None):
@@ -1189,10 +2193,13 @@ def _bekannte_werte(cfg, name, firma, con=None, clients=None):
         zeilen = conn.execute("SELECT norm_partei, mails_json, domains_json FROM known_parties").fetchall()
         mails, domains, gefunden = [], [], False
         for text in (firma, name):
-            for treffer_m, treffer_d in _bekannt_treffer(_bekannt_tokens(text), zeilen):
+            for treffer_m, treffer_d, treffer_n in _bekannt_treffer(_bekannt_tokens(text), zeilen):
                 gefunden = True
-                mails += json.loads(treffer_m)
-                domains += json.loads(treffer_d)
+                treffer_mails, treffer_domains = _ohne_ausgeschlossene(
+                    json.loads(treffer_m), json.loads(treffer_d),
+                    _ausgeschlossen_fuer(conn, treffer_n))
+                mails += treffer_mails
+                domains += treffer_domains
         mails = _clean_mails(mails, cfg, clients, conn)
         domains = [d for d in dict.fromkeys(_norm_domain(d) for d in domains)
                    if not _domain_verworfen(cfg, clients, d, conn)]
@@ -1206,6 +2213,7 @@ def _bekannt_speichern(con, norm, mails, domains, quelle):
     """Merkt belegte Werte; wiederholte Sperren vereinen sich."""
     if not norm or norm == "unbekannt":
         return
+    mails, domains = _ohne_ausgeschlossene(mails, domains, _ausgeschlossen_fuer(con, norm))
     row = con.execute("SELECT mails_json, domains_json FROM known_parties WHERE norm_partei=?",
                       (norm,)).fetchone()
     alte_m, alte_d = (json.loads(row[0]), json.loads(row[1])) if row else ([], [])
@@ -1221,17 +2229,98 @@ def _bekannt_speichern(con, norm, mails, domains, quelle):
     con.commit()
 
 
-def prove_person(cfg, clients, person, con=None):
+def _zusatz_zweitmerkmal(kandidat, seiten, name, firma, belegt, belegt_seiten, feeder_a):
+    """Zweites Merkmal a–e der Zusatzsuche: True heißt sperren (nur Betreiber-Blöcke)."""
+    kand_a, kand_t, kand_m, kand_l = set(), set(), set(), set()
+    for page in seiten:
+        a, t, m, l = _block_merkmale(page, name, firma, False)
+        kand_a |= a
+        kand_t |= t
+        kand_m |= m
+        kand_l |= l
+    bel_a, bel_t, bel_m, bel_l = set(), set(), set(), set()
+    for page in belegt_seiten:
+        a, t, m, l = _block_merkmale(page, name, firma, False)
+        bel_a |= a
+        bel_t |= t
+        bel_m |= m
+        bel_l |= l
+    if kand_a & (bel_a | feeder_a):  # a) gleiche Anschrift
+        return True
+    if kand_t & bel_t:  # b) gleiche Telefonnummer
+        return True
+    if kand_m & set(belegt) or kandidat in bel_m:  # c) gleiche Mail-Domain
+        return True
+    if any(h == d or h.endswith("." + d) for h in kand_l for d in belegt):  # d) Link
+        return True
+    if any(h == kandidat or h.endswith("." + kandidat) for h in bel_l):
+        return True
+    if firma and _firma_core(firma).strip():  # e) Firmenkern in beiden Betreiber-Blöcken
+        def _kern_in_block(p):
+            block = _betreiber_block(p)
+            return bool(block) and _firma_kern_trifft(firma, _words("\n".join(_ohne_ust(block))))
+        if any(_kern_in_block(p) for p in seiten) and any(_kern_in_block(p) for p in belegt_seiten):
+            return True
+    return False
+
+
+def _ab_partei(stueck, worte):
+    """Stück ab dem ersten Parteiwort (Kanzlei-Anschrift davor zählt nicht)."""
+    low = (stueck or "").lower()
+    pos = None
+    for wort in worte or []:
+        if len(wort) <= 1:
+            continue
+        match = re.search(r"(?<![a-zäöüß0-9])" + re.escape(wort) + r"(?![a-zäöüß0-9])", low)
+        if match and (pos is None or match.start() < pos):
+            pos = match.start()
+    return stueck[pos:] if pos is not None else stueck
+
+
+def _beleg_merkmale(beleg_text, name, firma):
+    """(Anschrift-Schlüssel, Telefone) nur aus Beleg-Zeilen mit Name oder Firma.
+
+    Kanzlei-Briefkopf, eigene Anschrift und Aktenzeichen zählen nicht. Im
+    Treffer-Satz zählt nur das Stück ab dem Parteinamen (A1kk B7).
+    """
+    n = [wort for wort in _name_worte(name) if len(wort) > 1]
+    fkern = _firma_core_feeder(firma) if firma else ""
+    kernworte = (_firma_core(firma).split() + fkern.split()) if firma else []
+    anschrift, telefone = set(), set()
+    # Satzende nur vor Großbuchstaben und nie nach Initialen („e.K.“, „Max M. Muster“).
+    for stueck in re.split(r"\n|(?<!\b[A-ZÄÖÜ])[.!?]+(?=\s+[A-ZÄÖÜ])", beleg_text or ""):
+        worte = _words(stueck)
+        if not worte:
+            continue
+        if any(marke in stueck.lower() for marke in WIR_MARKEN):
+            continue
+        if firma and (_firma_kern_trifft(firma, worte)
+                      or (fkern and _firma_kern_trifft(firma, worte, fkern))):
+            relevant = _ab_partei(stueck, kernworte)
+        elif n and all(wort in set(_person_worte(stueck)) for wort in n):
+            relevant = _ab_partei(stueck, n)
+        else:
+            continue
+        anschrift |= _anschrift_schluessel(relevant)
+        anschrift |= _plz_ort_schluessel(relevant)
+        telefone |= _telefone_im_text(relevant)
+    return anschrift, telefone
+
+
+def prove_person(cfg, clients, person, con=None, beleg_text="", dry_run=False):
     """Belegte Mails/Domains einer Gemini-Person plus Kandidaten-Nachweis."""
     name, firma = person.get("name") or "", person.get("firma") or ""
     if (not name.strip() and not firma.strip()) or _ist_wir(name, firma):
         return {"name": name, "firma": firma, "mails": [], "domains": [],
                 "candidates": [], "bekannt": False}
+    norm_partei = _norm_party(person)
+    ausgeschlossen = _ausgeschlossene_menge(cfg, con, norm_partei)
     mails = _clean_mails(person.get("mails"), cfg, clients, con)
     bekannt_mails, bekannt_domains, bekannt = _bekannte_werte(cfg, name, firma, con, clients)
     if bekannt:
         mails = sorted(set(mails) | set(bekannt_mails))
-        domains = set(bekannt_domains)
+        _, domains = _ohne_ausgeschlossene([], bekannt_domains, ausgeschlossen)
+        domains = set(domains)
         for mail in mails:
             dom = _norm_domain(mail.rsplit("@", 1)[1])
             if not _domain_verworfen(cfg, clients, dom, con):
@@ -1249,7 +2338,8 @@ def prove_person(cfg, clients, person, con=None):
     candidates = []
     for raw in person.get("domains") or []:
         norm = _norm_domain(raw)
-        if _domain_usable(norm, cfg) and norm not in domains and not _is_platform_host(norm):
+        if (_domain_usable(norm, cfg) and norm not in domains
+                and norm not in ausgeschlossen and not _is_platform_host(norm)):
             candidates.append((norm, "Abmahntext"))
     if not domains:
         gesammelt, gesehen_cap = [], {d for d, _ in candidates}
@@ -1257,7 +2347,7 @@ def prove_person(cfg, clients, person, con=None):
             for dom, src in paare:
                 if len(gesammelt) >= 10:
                     break
-                if dom in gesehen_cap or dom in domains:
+                if dom in gesehen_cap or dom in domains or dom in ausgeschlossen:
                     continue
                 gesehen_cap.add(dom)
                 gesammelt.append((dom, src))
@@ -1276,7 +2366,27 @@ def prove_person(cfg, clients, person, con=None):
                         paare.append((norm, "Websuche"))
                 nimm(paare)
         candidates += gesammelt
+        alt_weg, zusatz_domains = True, set()
+    else:
+        gesehen_cap = {d for d, _ in candidates} | set(domains)
+        extra = []
+        try:
+            zusatz = _feeder_candidates(cfg, name, firma, domains)
+        except Exception as err:
+            print(f"abmahner-waechter: Feeder-Zusatzsuche übersprungen: {err}", file=sys.stderr)
+            zusatz = []
+        for dom, src in zusatz:
+            if (len(extra) >= 10 or dom in gesehen_cap
+                    or dom in ausgeschlossen or _is_platform_host(dom)):
+                continue
+            gesehen_cap.add(dom)
+            extra.append((dom, src))  # A1x: nur Feeder, kein CRM/Instantly/Web
+        candidates += extra
+        alt_weg, zusatz_domains = False, {d for d, _ in extra}
     seen, checked = set(), []
+    belegt = set(domains)
+    belegt_cache = None  # (Impressum-Seiten, Feeder-Anschriften) je Partei, einmal abgerufen
+    alt = []  # alter Weg: [(domain, quelle, seiten, regel, anschrift, telefone)]
     for domain, quelle in candidates:
         if domain in seen or domain in domains or _is_platform_host(domain):
             continue
@@ -1284,11 +2394,61 @@ def prove_person(cfg, clients, person, con=None):
         if _domain_verworfen(cfg, clients, domain, con):
             continue  # eigene oder Rechtsberufs-Domain: nie Beleg, nie Frage
         _, seiten = _impressum_seiten(clients, domain)
-        ok = any(_impressum_match(page, name, firma) for page in seiten)
+        if alt_weg:
+            regel = ""
+            for seite in seiten:
+                regel = _alt_a_regel(seite, name, firma)
+                if regel:
+                    break
+            anschrift, plz, telefone = _alt_merkmale(seiten, name, firma) \
+                if regel else (set(), set(), set())
+            alt.append((domain, quelle, seiten, regel, anschrift, plz, telefone))
+            continue
+        elif domain in zusatz_domains:
+            treffer = any(_impressum_match_zusatz(page, name, firma) for page in seiten)
+            art = "Zusatz"
+        else:  # Abmahntext-Domain: streng mit zweitem Merkmal wie die Zusatzsuche
+            treffer = any(_alt_a_regel(seite, name, firma) for seite in seiten)
+            art = "Abmahntext"
+        if not treffer:
+            ok = False
+        else:
+            if belegt_cache is None:
+                gefundene = []
+                for stamm in sorted(belegt):
+                    gefundene += _impressum_seiten(clients, stamm)[1]
+                schluessel = set()
+                for adresse in _feeder_adressen(cfg, belegt):
+                    schluessel |= _anschrift_schluessel(adresse)
+                belegt_cache = (gefundene, schluessel)
+            ok = _zusatz_zweitmerkmal(domain, seiten, name, firma, belegt, *belegt_cache)
+            if not ok:
+                print(f"abmahner-waechter: {art}-Verdacht ohne zweites Merkmal: "
+                      f"{_norm_party({'name': name, 'firma': firma})} {domain}",
+                      file=sys.stderr)
         sinnvoll = ok or any(_impressum_sinnvoll(page, name, firma) for page in seiten)
         checked.append({"domain": domain, "quelle": quelle, "belegt": ok, "sinnvoll": sinnvoll})
         if ok:
             domains.add(domain)
+    if alt_weg:
+        beleg_a, beleg_t = _beleg_merkmale(beleg_text, name, firma)
+        for i, (domain, quelle, seiten, regel, anschrift, plz, telefone) in enumerate(alt):
+            ok = bool(regel) and bool(
+                (anschrift & beleg_a) or (plz & beleg_a) or (telefone & beleg_t)
+                or (not beleg_a and any((anschrift & a) or (telefone & t)
+                                        for j, (_, _, _, r, a, _p, t) in enumerate(alt)
+                                        if j != i and r)))
+            if regel and not ok:
+                print("abmahner-waechter: Alt-Verdacht ohne zweites Merkmal: "
+                      f"{norm_partei} {domain}", file=sys.stderr)
+                if not dry_run:
+                    _alt_verdacht_merken(cfg, con, norm_partei, _party(person),
+                                         domain, regel)
+            sinnvoll = ok or any(_impressum_sinnvoll(page, name, firma) for page in seiten)
+            checked.append({"domain": domain, "quelle": quelle,
+                            "belegt": ok, "sinnvoll": sinnvoll})
+            if ok:
+                domains.add(domain)
     return {"name": name, "firma": firma, "mails": mails,
             "domains": sorted(domains), "candidates": checked, "bekannt": False}
 
@@ -1931,7 +3091,7 @@ def _auto_schluessel(activity):
 def _nachname_im_betreff(tokens, zeilen):
     """True, wenn ein Betreff-Wort genau ein bekannter Personen-Nachname ist (≥4, eindeutig)."""
     stop = FIRMENWORTE | set(_bekannt_tokens("Heeg Consulting GmbH"))
-    schluessel = [(k, m, d) for k, m, d in _bekannt_schluessel(zeilen)
+    schluessel = [(k, m, d) for k, m, d, _n in _bekannt_schluessel(zeilen)
                   if len(k) >= 2 and not (set(k) & LEGAL_TOKENS) and k[-1] not in FIRMENWORTE]
     for wort in set(tokens):
         if len(wort) < 4 or wort in stop:
@@ -2173,7 +3333,8 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
         findings.append({**base, "status": "rueckfall" if anlass else "ignoriert",
                          "mails": [], "domains": []})
         return "rueckfall" if anlass else "ignoriert"
-    records = [prove_person(cfg, clients, p, con) for p in persons]
+    records = [prove_person(cfg, clients, p, con, beleg_text=text, dry_run=dry_run)
+               for p in persons]
     proven = [r for r in records if r["mails"] or r["domains"]]
     offen = [r for r in records if not (r["mails"] or r["domains"])]
     if proven and not _auto_schluessel(activity):
@@ -2257,11 +3418,13 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
         if not offen:
             return "eindeutig"
     fraglich = [r for r in offen if not r.get("bekannt")]
-    if (fraglich and not dry_run
+    zu_fragen = [r for r in fraglich
+                 if not (proven and _hat_alt_verdacht(con, _norm_party(r)))]
+    if (zu_fragen and not dry_run
             and not _bekannte_partei_im_betreff(cfg, activity.get("subject"), con)):
-        keys = [f"unklar:{_norm_party(r)}" for r in fraglich]
+        keys = [f"unklar:{_norm_party(r)}" for r in zu_fragen]
         if any(_frage_faellig(con, key) for key in keys):
-            _frage_stellen(con, clients, keys, _unklar_text(cfg, fraglich))
+            _frage_stellen(con, clients, keys, _unklar_text(cfg, zu_fragen))
     if fraglich:
         findings.append({**base, "status": "unklar",
                          "parteien": [_party(r) for r in fraglich],
@@ -2563,6 +3726,320 @@ def totmann(cfg, clients):
         con.close()
 
 
+def _parteien_export(cfg, dry_run=False):
+    """Schreibt known_parties atomar nach PARTEIEN_EXPORT_DIR/parteien.json."""
+    if dry_run:
+        return 0
+    export_dir = (cfg.get("PARTEIEN_EXPORT_DIR") or "").strip()
+    if not export_dir:
+        return 0
+    try:
+        con = open_state(cfg["STATE_DIR"])
+        try:
+            rows = con.execute("SELECT norm_partei, mails_json, domains_json, quelle, since"
+                               " FROM known_parties ORDER BY norm_partei").fetchall()
+            gefiltert = []
+            for norm, mails_j, domains_j, quelle, since in rows:
+                mails, domains = _ohne_ausgeschlossene(
+                    json.loads(mails_j), json.loads(domains_j),
+                    _ausgeschlossen_fuer(con, norm))
+                gefiltert.append({"partei": norm, "mails": mails, "domains": domains,
+                                  "quelle": quelle, "since": since})
+        finally:
+            con.close()
+        payload = {"stand": _iso(_now()), "parteien": gefiltert}
+        if not os.path.exists(export_dir):
+            os.makedirs(export_dir, mode=0o755)
+            os.chmod(export_dir, 0o755)
+        path = os.path.join(export_dir, "parteien.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=1)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        return 0
+    except Exception as err:
+        print(f"abmahner-waechter: Parteien-Export scheiterte: {err}", file=sys.stderr)
+        try:
+            tmp_path = os.path.join(export_dir, "parteien.json.tmp")
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError as cleanup_err:
+            print(f"abmahner-waechter: Export-Tmp blieb liegen: {cleanup_err}",
+                  file=sys.stderr)
+        return 1
+
+
+VERDACHT_MAX = 50
+VERDACHT_REGELN = frozenset({"person", "firma", "anschrift"})
+VERDACHT_WIEDER_TAGE = 7
+
+
+def _verdacht_log_key(norm, email_n, domain_n):
+    digest = hashlib.sha256(email_n.encode()).hexdigest()[:12] if email_n else "-"
+    return f"{norm}|{digest}|{domain_n}"
+
+
+def _verdacht_snapshot(con, norm):
+    row = con.execute("SELECT domains_json FROM known_parties WHERE norm_partei=?", (norm,)).fetchone()
+    return json.loads(row[0]) if row else []
+
+
+def _verdacht_fall_json(partei, email, domain, regel, zeit, domains, wieder=None):
+    """Rohdaten plus Prüfsignale (domains: bekannte Domains beim Check für b, wieder: letzte Wiedervorlage)."""
+    return json.dumps({"partei": partei, "email": email, "domain": domain, "regel": regel,
+                       "zeit": zeit, "domains": list(domains or []), "wieder": wieder},
+                      ensure_ascii=False)
+
+
+def _verdacht_faellig(con, ergebnis, geprueft_at, fall):
+    """Wiedervorlage: nur kein_beleg/unbekannte_partei mit Rohdaten, höchstens eine je Tag;
+    fällig bei Alter ab 7 Tagen (a) oder bekannter Partei/neuen Domains (b)."""
+    if ergebnis not in ("kein_beleg", "unbekannte_partei") or not isinstance(fall, dict):
+        return False
+    wieder = _parse_time(fall.get("wieder"))
+    if wieder is not None and wieder.date() == _now().date():
+        return False
+    stamp = _parse_time(geprueft_at)
+    if stamp is None or _now() - stamp >= timedelta(days=VERDACHT_WIEDER_TAGE):
+        return True
+    norm = _norm_party({"firma": fall.get("partei") or ""})
+    row = con.execute("SELECT domains_json FROM known_parties WHERE norm_partei=?", (norm,)).fetchone()
+    if ergebnis == "unbekannte_partei":
+        return row is not None
+    if row is None:
+        return False
+    alt = set(fall.get("domains") or [])
+    return any(d not in alt for d in json.loads(row[0]))
+
+
+def _verdacht_fehler(con, schluessel, log_key, err):
+    """Zählt einen Verdachts-Fehlversuch; True, sobald er als `fehler` gilt (3. Versuch)."""
+    key = f"verdacht:{schluessel}"
+    count = _failure_count(con, key) + 1
+    _failure_bump(con, key, count, _error_step(err))
+    print(f"abmahner-waechter: Verdacht {log_key} Fehler ({count}): {err}", file=sys.stderr)
+    return count >= 3
+
+
+def _ist_firmenname(text):
+    """Firma anhand Rechtsform oder Firmenwort (Verdacht regel=anschrift)."""
+    worte = _words(text)
+    if any(len(wort) > 1 and wort in LEGAL_TOKENS for wort in worte):
+        return True
+    if _contains_sequence(worte, ["e", "k"]):
+        return True
+    return any(wort in _FIRMENKENNWORTE for wort in worte)
+
+
+def _verdacht_belegt(cfg, clients, con, norm, roh, bekannte_domains, domain, regel):
+    """Strenger Verdachts-Beleg: Name mit Rolle bzw. Firmenkern plus zweites Merkmal."""
+    _, seiten = _impressum_seiten(clients, domain)
+    roh = roh or norm
+    if regel == "person":
+        name, firma = roh, ""
+    elif regel == "firma":
+        name, firma = "", roh
+    elif _ist_firmenname(roh):
+        name, firma = "", roh
+    else:  # anschrift mit Person: Rollenprüfung
+        name, firma = roh, ""
+    if not any(_alt_a_regel(seite, name, firma) for seite in seiten):
+        return False
+    _, ohne_raus = _ohne_ausgeschlossene([], bekannte_domains or [],
+                                         _ausgeschlossen_fuer(con, norm))
+    belegt = {_norm_domain(d) for d in ohne_raus} - {"", domain}
+    if not belegt:
+        return False
+    belegt_seiten = []
+    for stamm in sorted(belegt):
+        belegt_seiten += _impressum_seiten(clients, stamm)[1]
+    feeder_a = set()
+    for adresse in _feeder_adressen(cfg, belegt):
+        feeder_a |= _anschrift_schluessel(adresse)
+    return _zusatz_zweitmerkmal(domain, seiten, name, firma, belegt, belegt_seiten, feeder_a)
+
+
+def _verdacht_pruefen(cfg, clients, con, norm, email_raw, domain_raw, regel, zeit, roh=""):
+    row = con.execute("SELECT mails_json, domains_json FROM known_parties"
+                      " WHERE norm_partei=?", (norm,)).fetchone()
+    if not row:
+        return "unbekannte_partei", None
+    bekannte_d = json.loads(row[1])
+    d1 = _norm_domain(domain_raw)
+    if d1 in FREEMAIL:
+        d1 = ""
+    d2 = _norm_domain(email_raw)
+    if d2 in FREEMAIL:
+        d2 = ""
+    domain = d1 or d2 or ""
+    if (not domain or _is_platform_host(domain)
+            or _domain_verworfen(cfg, clients, domain, con)
+            or domain in _ausgeschlossen_fuer(con, norm)):
+        return "verworfen", None
+    if not _verdacht_belegt(cfg, clients, con, norm, roh or norm, bekannte_d, domain, regel):
+        return "kein_beleg", None
+    mails = []
+    if email_raw:
+        for mail in _clean_mails([email_raw], cfg, clients, con):
+            mail_dom = _norm_domain(mail.rsplit("@", 1)[1])
+            if mail_dom in FREEMAIL:
+                if regel == "person":
+                    mails = [mail]
+            elif mail_dom == domain or mail_dom in bekannte_d:
+                mails = [mail]
+    return "gesperrt", ([*mails], [domain], zeit)
+
+
+def _verdacht_tick(cfg, clients, dry_run=False):
+    if dry_run:
+        return 0
+    export_dir = (cfg.get("PARTEIEN_EXPORT_DIR") or "").strip()
+    if not export_dir:
+        return 0
+    path = os.path.join(export_dir, "abmahner-verdacht.jsonl")
+    if not os.path.exists(path):
+        return 0
+    if str(cfg.get("VERDACHT_VERARBEITEN") or "") != "1":  # Hotfix 2, 15.11.: Verdacht nur mit Schalter
+        print(f"abmahner-waechter: Verdacht pausiert, {os.path.getsize(path)} Byte warten", file=sys.stderr)
+        return 0
+    con = open_state(cfg["STATE_DIR"])
+    try:
+        try:
+            offset = int(_meta_get(con, "verdacht_offset") or 0)
+        except ValueError:
+            offset = 0
+        if os.path.getsize(path) < offset:
+            offset = 0
+        neu, kaputt, geprüft = offset, 0, 0
+        sperre_da = False
+        fehler_stop = False
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            while geprüft < VERDACHT_MAX:
+                start = fh.tell()
+                raw = fh.readline()
+                if not raw:
+                    neu = start
+                    break
+                end = fh.tell()
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    kaputt += 1
+                    neu = end
+                    continue
+                if not text.strip():
+                    neu = end
+                    continue
+                try:
+                    fall = json.loads(text)
+                except ValueError:
+                    kaputt += 1
+                    neu = end
+                    continue
+                if not isinstance(fall, dict) or fall.get("regel") not in VERDACHT_REGELN:
+                    kaputt += 1
+                    neu = end
+                    continue
+                partei_raw = str(fall.get("partei") or "")
+                email_raw = str(fall.get("email") or "")
+                domain_raw = str(fall.get("domain") or "")
+                norm = _norm_party({"firma": partei_raw})
+                email_n = email_raw.strip().lower()
+                domain_n = _norm_domain(domain_raw)
+                schluessel = f"{norm}|{email_n}|{domain_n}"
+                log_key = _verdacht_log_key(norm, email_n, domain_n)
+                if con.execute("SELECT 1 FROM verdacht_geprueft WHERE schluessel=?",
+                               (schluessel,)).fetchone():
+                    neu = end
+                    continue
+                zeit = str(fall.get("zeit") or _iso(_now()))
+                roh = _verdacht_fall_json(partei_raw, email_raw, domain_raw, fall["regel"],
+                                          zeit, _verdacht_snapshot(con, norm))
+                try:
+                    ergebnis, sperr = _verdacht_pruefen(cfg, clients, con, norm, email_raw,
+                                                       domain_raw, fall["regel"], zeit, partei_raw)
+                except Exception as err:
+                    if _verdacht_fehler(con, schluessel, log_key, err):
+                        con.execute("INSERT INTO verdacht_geprueft(schluessel,ergebnis,geprueft_at,fall_json)"
+                                    " VALUES(?,?,?,?)", (schluessel, "fehler", _iso(_now()), roh))
+                        con.commit()
+                        print(f"abmahner-waechter: Verdacht {log_key} fehler", file=sys.stderr)
+                        neu = end
+                        geprüft += 1
+                        continue
+                    neu = start
+                    fehler_stop = True
+                    break
+                con.execute("INSERT INTO verdacht_geprueft(schluessel,ergebnis,geprueft_at,fall_json)"
+                            " VALUES(?,?,?,?)", (schluessel, ergebnis, _iso(_now()), roh))
+                con.commit()
+                print(f"abmahner-waechter: Verdacht {log_key} {ergebnis}", file=sys.stderr)
+                if ergebnis == "gesperrt":
+                    mails, domains, beleg = sperr
+                    _pending_put(con, "pending_blocks", norm, mails, domains, beleg,
+                                 f"verdacht:{schluessel}")
+                    sperre_da = True
+                neu = end
+                geprüft += 1
+        _meta_set(con, "verdacht_offset", str(neu))
+        if not fehler_stop:
+            alte = con.execute("SELECT schluessel, ergebnis, geprueft_at, fall_json FROM verdacht_geprueft"
+                               " WHERE ergebnis IN ('kein_beleg','unbekannte_partei')"
+                               " ORDER BY geprueft_at, schluessel").fetchall()
+            for schluessel, alt_ergebnis, geprueft_at, fall_json in alte:
+                if geprüft >= VERDACHT_MAX:
+                    break
+                try:
+                    fall = json.loads(fall_json) if fall_json else None
+                except ValueError:
+                    fall = None  # kaputte Rohdaten: wie Altzeilen ohne Rohdaten überspringen
+                if not _verdacht_faellig(con, alt_ergebnis, geprueft_at, fall):
+                    continue
+                norm = _norm_party({"firma": fall.get("partei") or ""})
+                email_raw = str(fall.get("email") or "")
+                domain_raw = str(fall.get("domain") or "")
+                log_key = _verdacht_log_key(norm, email_raw.strip().lower(), _norm_domain(domain_raw))
+                zeit = str(fall.get("zeit") or _iso(_now()))
+                try:
+                    ergebnis, sperr = _verdacht_pruefen(cfg, clients, con, norm, email_raw,
+                                                       domain_raw, fall.get("regel"), zeit,
+                                                       str(fall.get("partei") or ""))
+                except Exception as err:
+                    if _verdacht_fehler(con, schluessel, log_key, err):
+                        con.execute("UPDATE verdacht_geprueft SET ergebnis='fehler', geprueft_at=?"
+                                    " WHERE schluessel=?", (_iso(_now()), schluessel))
+                        con.commit()
+                        print(f"abmahner-waechter: Verdacht {log_key} fehler", file=sys.stderr)
+                    geprüft += 1  # auch Fehlversuche zählen in den Deckel
+                    continue
+                roh = _verdacht_fall_json(str(fall.get("partei") or ""), email_raw, domain_raw,
+                                          fall.get("regel"), zeit, _verdacht_snapshot(con, norm),
+                                          _iso(_now()))
+                con.execute("UPDATE verdacht_geprueft SET ergebnis=?, geprueft_at=?, fall_json=?"
+                            " WHERE schluessel=?", (ergebnis, _iso(_now()), roh, schluessel))
+                con.commit()
+                print(f"abmahner-waechter: Verdacht {log_key} {ergebnis}", file=sys.stderr)
+                if ergebnis == "gesperrt":
+                    mails, domains, beleg = sperr
+                    _pending_put(con, "pending_blocks", norm, mails, domains, beleg,
+                                 f"verdacht:{schluessel}")
+                    sperre_da = True
+                geprüft += 1
+        if kaputt:
+            print(f"abmahner-waechter: {kaputt} kaputte Verdachtszeilen übersprungen",
+                  file=sys.stderr)
+        if sperre_da:
+            _drain_pending_blocks(cfg, clients, con)
+            _drain_pending_video(cfg, clients, con, {})
+        return 0
+    finally:
+        con.close()
+
+
 def tick(cfg, clients, dry_run=False, since=None):
     if not dry_run:
         con = open_state(cfg["STATE_DIR"])
@@ -2577,11 +4054,21 @@ def tick(cfg, clients, dry_run=False, since=None):
         print(f"Abmahner-Wächter: run abgebrochen: {err}", file=sys.stderr)
         rc1 = 1
     try:
+        rc_v = _verdacht_tick(cfg, clients, dry_run)
+    except Exception as err:
+        print(f"Abmahner-Wächter: verdacht abgebrochen: {err}", file=sys.stderr)
+        rc_v = 1
+    try:
+        rc_e = _parteien_export(cfg, dry_run)
+    except Exception as err:
+        print(f"Abmahner-Wächter: export abgebrochen: {err}", file=sys.stderr)
+        rc_e = 1
+    try:
         rc2 = verify(cfg, clients)
     except Exception as err:  # traceback nie still: ins Journal, Fehler zählt über rc2
         print(f"Abmahner-Wächter: verify abgebrochen: {err}", file=sys.stderr)
         rc2 = 1
-    return 0 if rc1 == 0 and rc2 == 0 else 1
+    return 0 if rc1 == 0 and rc_v == 0 and rc_e == 0 and rc2 == 0 else 1
 
 
 def _parse_run_flags(argv):

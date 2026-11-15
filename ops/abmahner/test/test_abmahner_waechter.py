@@ -212,6 +212,7 @@ class Base(unittest.TestCase):
             "AC_VIDEO_GIF_DIR": self.gif_dir,
             "AC_VIDEO_PUBLIC_BASE": "https://videos.example",
             "FEEDER_STATE_DBS": [],
+            "ALT_KANDIDATEN_SPERREN": "1",  # bisheriges Verhalten; Hotfix-Standard prüft HotfixAltKandidaten
             "AGENCY_PY_CMD": None,
             "STATE_DIR": self.state_dir,
             "OPS_ALERT_BIN": "/usr/local/sbin/ops-alert",
@@ -5622,3 +5623,49 @@ class A1wVerdacht(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HotfixAltKandidaten(Base):
+    """Hotfix 15.11.: ohne ALT_KANDIDATEN_SPERREN sperren abgeleitete Kandidaten nicht automatisch."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg.pop("ALT_KANDIDATEN_SPERREN", None)
+
+    def test_feeder_kandidat_sperrt_nicht_ohne_schalter(self):
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        con.execute("INSERT INTO candidates VALUES(?,?,?)", ("feeder-firma.example",
+            json.dumps({"company_name": "Feeder Firma GmbH", "imprint_geschaeftsfuehrer": "Fritz Feeder"}),
+            json.dumps({"email_final": "info@feeder-firma.example"})))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+        self.set_cursor()
+        self.clients.activities = [act("h1", "2026-11-02T10:00:00+01:00", "Abmahnung", "Feeder Firma mahnt ab")]
+        self.make_ac_db([])
+        self.clients.gemini = {"h1": gemini_fall("abmahnung", person("abmahner", firma="Feeder Firma GmbH"))}
+        self.clients.pages = {
+            "https://feeder-firma.example": "<html><body>Start</body></html>",
+            "https://feeder-firma.example/impressum": "<html><body><h1>Impressum</h1><p>Feeder Firma GmbH</p></body></html>",
+        }
+        self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["domains"], [])
+        self.assertNotEqual(finding["status"], "eindeutig")
+
+    def test_abmahntext_domain_sperrt_weiter_ohne_schalter(self):
+        self.set_cursor()
+        self.clients.activities = [act("h2", "2026-11-02T10:00:00+01:00", "Abmahnung", "Textfirma mahnt ab")]
+        self.make_ac_db([])
+        self.clients.gemini = {"h2": gemini_fall("abmahnung", person(
+            "abmahner", firma="Textfirma GmbH", domains=["textfirma.example"]))}
+        self.clients.pages = {
+            "https://textfirma.example": "<html><body>Start</body></html>",
+            "https://textfirma.example/impressum": "<html><body><h1>Impressum</h1><p>Textfirma GmbH</p></body></html>",
+        }
+        self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
+        finding = self.dryrun_report()["activities"][0]
+        self.assertEqual(finding["status"], "eindeutig")
+        self.assertEqual(finding["domains"], ["textfirma.example"])

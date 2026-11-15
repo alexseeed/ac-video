@@ -1288,8 +1288,10 @@ def prove_person(cfg, clients, person, con=None):
         ok = any(_impressum_match(page, name, firma) for page in seiten)
         sinnvoll = ok or any(_impressum_sinnvoll(page, name, firma) for page in seiten)
         checked.append({"domain": domain, "quelle": quelle, "belegt": ok, "sinnvoll": sinnvoll})
-        if ok:
+        if ok and (quelle == "Abmahntext" or str(cfg.get("ALT_KANDIDATEN_SPERREN") or "") == "1"):
             domains.add(domain)
+        elif ok:  # Hotfix 15.11.: abgeleitete Kandidaten (CRM/Feeder/Instantly/Websuche) sperren nur mit ALT_KANDIDATEN_SPERREN=1
+            print(f"abmahner-waechter: Alt-Kandidat nur Verdacht: {domain} ({quelle})", file=sys.stderr)
     return {"name": name, "firma": firma, "mails": mails,
             "domains": sorted(domains), "candidates": checked, "bekannt": False}
 

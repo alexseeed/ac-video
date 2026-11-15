@@ -1264,7 +1264,8 @@ def _gruppe_trifft(gruppe, n):
             if len(links) == 1:
                 return rechts + links == n  # Kommaform ist eine Person
             return links == n or rechts == n
-        return any(_ohne_titel_rollen(_person_worte(teil)) == n for teil in teile)
+        worte = [_ohne_titel_rollen(_person_worte(t)) for t in teile]
+        return any(t == n for i, t in enumerate(worte) if i == 0 or len(worte[i - 1]) != 1)
     return _ohne_titel_rollen(_person_worte(gruppe)) == n
 
 
@@ -1291,7 +1292,7 @@ def _impressum_match_zusatz(page_text, name, firma):
     roh = re.sub(r"(?is)<(script|style).*?</\1>", " ", page_text or "")
     for zeile in re.split(r"<[^>]*>|\n", roh):
         satz = re.sub(r"(?<!\w)([A-Za-zÄÖÜäöüß])\.", r"\1", _strip_tags(zeile))
-        satz = _TITEL_PUNKT.sub(r"\1", _ohne_gender_sep(satz))
+        satz = _TITEL_PUNKT.sub(r"\1 ", _ohne_gender_sep(satz))
         if any(_gruppe_trifft(g, n) for stueck in re.split(r"[.:;]", satz)
                for g in _PERSON_TRENNER.split(stueck)):
             return True

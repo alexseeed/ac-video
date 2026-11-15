@@ -3681,16 +3681,19 @@ class A1mWirNiemalsAbmahner(Base):
     LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
 
     def test_wir_marken_gelten_als_wir(self):
-        for text in ("Heeg Consulting GmbH", "Agentur Consulting GmbH",
-                     "Agentur-Consulting", "Alexander Heeg",
-                     "Melina Schneider", "Alla Ghazaryan"):
-            with self.subTest(text=text):
-                fall = gemini_fall("abmahnung", person(
-                    "abmahner", firma=text, mails=["x@belegbar.example"]))
-                self.assertEqual(w._relevant_persons(fall), [])
-                fall = gemini_fall("abmahnung", person(
-                    "abmahner", name=text, mails=["x@belegbar.example"]))
-                self.assertEqual(w._relevant_persons(fall), [])
+        marken = ("heeg", "agentur consulting", "inhaber muster",
+                  "mitarbeiterin beispiel", "mitarbeiter beispiel")
+        with patch("abmahner_waechter.WIR_MARKEN", marken):
+            for text in ("Heeg Consulting GmbH", "Agentur Consulting GmbH",
+                         "Agentur-Consulting", "Inhaber Muster",
+                         "Mitarbeiterin Beispiel", "Mitarbeiter Beispiel"):
+                with self.subTest(text=text):
+                    fall = gemini_fall("abmahnung", person(
+                        "abmahner", firma=text, mails=["x@belegbar.example"]))
+                    self.assertEqual(w._relevant_persons(fall), [])
+                    fall = gemini_fall("abmahnung", person(
+                        "abmahner", name=text, mails=["x@belegbar.example"]))
+                    self.assertEqual(w._relevant_persons(fall), [])
 
     def test_ohne_name_und_firma_verworfen(self):
         fall = gemini_fall("abmahnung", person(
@@ -3736,7 +3739,7 @@ class A1mWirNiemalsAbmahner(Base):
 
 class A1mEigeneDomains(Base):
     KAK_IMPRESSUM = ("<html><body><h1>Impressum</h1>"
-                     "<p>Heeg Consulting GmbH, Berlin. Geschäftsführer: Alexander Heeg.</p>"
+                     "<p>Heeg Consulting GmbH, Berlin. Geschäftsführer: Inhaber Muster.</p>"
                      "</body></html>")
 
     def test_own_domains_env_schliesst_aus(self):
@@ -3831,12 +3834,14 @@ class A1mAbmahntextNurKandidaten(Base):
     def test_wir_person_belegt_auch_mit_passendem_impressum_nichts(self):
         self.clients.pages = {
             "https://belegbar.example/impressum":
-                "<html><body><h1>Impressum</h1><p>Melina Schneider, Berlin</p></body></html>",
+                "<html><body><h1>Impressum</h1><p>Mitarbeiterin Beispiel, Berlin</p></body></html>",
         }
-        record = w.prove_person(
-            self.cfg, self.clients,
-            {"name": "Melina Schneider", "firma": "",
-             "mails": [], "domains": ["belegbar.example"]})
+        with patch("abmahner_waechter.WIR_MARKEN",
+                   ("heeg", "agentur consulting", "mitarbeiterin beispiel")):
+            record = w.prove_person(
+                self.cfg, self.clients,
+                {"name": "Mitarbeiterin Beispiel", "firma": "",
+                 "mails": [], "domains": ["belegbar.example"]})
         self.assertEqual(record["mails"], [])
         self.assertEqual(record["domains"], [])
         self.assertEqual(record["candidates"], [])
@@ -4592,7 +4597,7 @@ def a1p_bekannte():
                 "domains": [f"{slug}.example"], "beleg": "Akt P"}
     return [
         eintrag("N. Muster", "muster-beispiel"),
-        eintrag("Noah Schulz", "schulz-beispiel"),
+        eintrag("Max Schulz", "schulz-beispiel"),
         eintrag("N. Meier", "meier-beispiel"),
         eintrag("N. Neu", "neu-beispiel"),
         eintrag("N. Schmidt", "schmidt-beispiel"),
@@ -4600,7 +4605,7 @@ def a1p_bekannte():
         eintrag("N. Fischer", "fischer-beispiel"),
         eintrag("N. Wagner", "wagner-beispiel"),
         eintrag("N. Becker", "becker-beispiel"),
-        eintrag("Kay M. Platzwortbb", "platzwortbb-beispiel"),
+        eintrag("Erika P. Platzwortbb", "platzwortbb-beispiel"),
         eintrag("Anna Weber", "weber-a-beispiel"),
         eintrag("Tom Weber", "weber-b-beispiel"),
     ]
@@ -4628,8 +4633,8 @@ class A1pBekannterNachname(Base):
         betreffe = ([self.TEMPLATE.format(n, 20001 + i) for i, n in enumerate(stille)]
                     + [self.TEMPLATE.format("Neu", 20009),
                        self.TEMPLATE.format("Weber", 20010),
-                       "XY-07174, Heeg Consulting GmbH ./. Schulz, Noah Unterlassung u.a.",
-                       "Unser Zeichen: XY-20012 | Name Zedent: Dr. Kay Platzwortbb | Frist 20.11.2026"])
+                       "XY-00000, Heeg Consulting GmbH ./. Schulz, Max Unterlassung u.a.",
+                       "Unser Zeichen: XY-00001 | Name Zedent: Dr. Erika Platzwortbb | Frist 20.11.2026"])
         self.clients.activities = [
             act(f"p1-{i}", f"2026-11-02T{10 + i}:00:00+01:00", betreff,
                 "Anbei die Abmahnung zur Prüfung.")
@@ -6933,6 +6938,120 @@ class A1eeReviewA1dd(Base):
             with self.subTest(titel=titel):
                 self.assertTrue(w._impressum_match_zusatz(
                     self._seite(f"Muster, {titel} Max"), "Max Muster", ""))
+
+
+class A1ffLetztePunkte(Base):
+    """A1ff: Komma-Dreiteilung und Titel-Punkt (erst rot)."""
+
+    def _seite(self, satz):
+        return f"<html><body><p>{satz}</p></body></html>"
+
+    def test_drei_kommateile_kein_vorname_treffer(self):
+        self.assertFalse(w._person_trifft(
+            "Beispiel, Max Muster, Geschäftsführer", "Max Muster"))
+        self.assertFalse(w._impressum_match_zusatz(
+            self._seite("Beispiel, Max Muster, Geschäftsführer"),
+            "Max Muster", ""))
+        self.assertFalse(w._person_trifft(
+            "Beispiel, Max Muster, Schmidt, Erika", "Max Muster"))
+        self.assertFalse(w._impressum_match_zusatz(
+            self._seite("Beispiel, Max Muster, Schmidt, Erika"),
+            "Max Muster", ""))
+
+    def test_titel_punkt_klebt_nicht(self):
+        for titel in ("Dipl.-Ing.", "Dr.-Ing.", "Prof.Dr.", "Dr.med."):
+            with self.subTest(titel=titel):
+                self.assertTrue(w._impressum_match_zusatz(
+                    self._seite(f"Geschäftsführer: {titel} Max Muster"),
+                    "Max Muster", ""))
+
+
+class A1ffGrundwahrheitFuzz(Base):
+    """A1ff: Fuzz gegen Grundwahrheit (Vorlage, Seed 7, 60000 Fälle)."""
+
+    def test_keine_fehlsperren(self):
+        import collections
+        import random
+        import re
+        import time
+        TRENN = re.compile(r"(?i)\s*(?:[;/&+|·—•\n\r]+|(?<![a-zäöüß])und(?![a-zäöüß])|"
+                           r"(?<=\s)[–-](?=\s))\s*")
+
+        def norm_worte(t):
+            return w._ohne_titel_rollen(w._person_worte(t))
+
+        def ref_gruppe(g, n):
+            if "," in g:
+                teile = g.split(",")
+                if len(teile) == 2:
+                    l, r = norm_worte(teile[0]), norm_worte(teile[1])
+                    if len(l) == 1 and r:
+                        return r + l == n
+                return any(norm_worte(t) == n for t in teile)
+            return norm_worte(g) == n
+
+        def ref_feld(feld, name):
+            n = w._name_bereit(name)
+            if n is None:
+                return False
+            return any(ref_gruppe(g, n) for g in TRENN.split(feld or ""))
+
+        def ref_imp(page, name):
+            n = w._name_bereit(name)
+            if n is None:
+                return False
+            roh = re.sub(r"(?is)<(script|style).*?</\1>", " ", page or "")
+            for zeile in re.split(r"<[^>]*>|\n", roh):
+                satz = re.sub(r"(?<!\w)([A-Za-zÄÖÜäöüß])\.", r"\1",
+                              w._strip_tags(zeile))
+                satz = w._TITEL_PUNKT.sub(r"\1 ", satz)
+                for stueck in re.split(r"[.:;]", satz):
+                    if any(ref_gruppe(g, n) for g in TRENN.split(stueck)):
+                        return True
+            return False
+
+        rnd = random.Random(7)
+        vor = ["Max", "Erika", "Hans", "Peter", "Klaus", "Werner"]
+        nach = ["Muster", "Beispiel", "Peter", "Werner", "Muster-Beispiel",
+                "von Muster"]
+        tit = ["", "", "", "Dr. ", "Prof. Dr. ", "Herr ", "Frau ", "Herrn "]
+        rol = ["", "", "", "Geschäftsführer: ", "Inhaber ", "GF ",
+               "Gesellschafter ", "vertreten durch "]
+        sep = [", ", "; ", " / ", " & ", " und ", " – ", " - ", " | ", " · ",
+               " — ", " • ", "\n", " "]
+
+        def person():
+            v = rnd.choice(vor) + (" " + rnd.choice(vor) if rnd.random() < .25 else "")
+            nn = rnd.choice(nach)
+            if rnd.random() < .3:
+                return rnd.choice(tit) + nn + ", " + v
+            return rnd.choice(rol) + rnd.choice(tit) + v + " " + nn
+
+        namen = ["Max Muster", "Hans Peter", "Peter Muster", "Klaus Werner",
+                 "Max von Muster", "Muster, Max", "Max Muster-Beispiel"]
+        anzahl, fehl, ueber = 60000, 0, collections.Counter()
+        erstes = None
+        start = time.monotonic()
+        for _ in range(anzahl):
+            feld = rnd.choice(sep).join(
+                person() for _ in range(rnd.randint(1, 3)))
+            name = rnd.choice(namen)
+            page = f"<html><body><p>{feld}</p></body></html>"
+            for art, code, ref in (
+                    ("feld", w._person_trifft(feld, name), ref_feld(feld, name)),
+                    ("imp", w._impressum_match_zusatz(page, name, ""),
+                     ref_imp(page, name))):
+                if code and not ref:
+                    fehl += 1
+                    if erstes is None:
+                        erstes = (art, feld, name)
+                elif ref and not code:
+                    ueber[art] += 1
+        dauer = time.monotonic() - start
+        print(f"\nA1ff-Fuzz: {anzahl} Fälle, Fehlsperren {fehl}, "
+              f"übersehen {dict(ueber)}, {dauer:.1f}s")
+        self.assertEqual(fehl, 0, f"erste Fehlsperre: {erstes}")
+        self.assertLess(dauer, 30, f"Fuzz dauerte {dauer:.1f}s")
 
 
 if __name__ == "__main__":

@@ -8802,14 +8802,14 @@ class A1kkBetreiberBlock(Base):
         # Block endet erst bei der echten PLZ, nicht bei der Jahreszahl.
         self.assertIn("12345 Musterstadt", "\n".join(block))
 
-    # Löffler-Muster
-    def test_loeffler_neun_domains_werden_gesperrt(self):
+    # Muster neun Domains
+    def test_neun_domains_werden_gesperrt(self):
         for adresse in ["Musterweg 9, 12345 Musterstadt",
                         "Musterstr. 9, 12345 Musterstadt",
                         "Musterweg 9 | 12345 Musterstadt",
                         "Max-Planck-Str. 9, 12345 Musterstadt"]:
             with self.subTest(adresse=adresse):
-                domains = [f"loeffler-{i}.example" for i in range(9)]
+                domains = [f"neun-{i}.example" for i in range(9)]
                 self._feeder([(d, {"company_name": "Beispiel GmbH",
                                     "imprint_geschaeftsfuehrer": "Max Muster"}, {})
                               for d in domains])
@@ -9963,8 +9963,8 @@ class A1mmPositivliste(Base):
                                 beleg="Wir vertreten Herrn Max Muster, Musterweg 1, 12345 Orta.")
         self.assertEqual(record["domains"], [])
 
-    def test_loeffler_neun_mit_und_ohne_beleg_anschrift(self):
-        domains = [f"mm-loeffler-{i}.example" for i in range(9)]
+    def test_neun_mit_und_ohne_beleg_anschrift(self):
+        domains = [f"mm-neun-{i}.example" for i in range(9)]
         for beleg in ("Max Muster mahnt ab.",
                       "Wir vertreten Herrn Max Muster, Musterweg 9, 12345 Musterstadt."):
             with self.subTest(beleg=beleg[:20]):
@@ -9981,7 +9981,7 @@ class A1mmPositivliste(Base):
                                           "mails": [], "domains": []}, beleg=beleg)
                 self.assertEqual(sorted(record["domains"]), sorted(domains))
 
-    def test_kreuzquadrat_register_und_name_im_block(self):
+    def test_register_vor_vertretung_name_im_block(self):
         page = ("<html><body><h1>Impressum</h1>"
                 "<p>Muster GmbH</p>"
                 "<p>Musterweg 5, 12345 Musterstadt</p>"
@@ -10094,7 +10094,7 @@ class A1nnFeinschliffPositivliste(Base):
         innere = "".join(f"<p>{b}</p>" for b in bloecke)
         return f"<html><body><h1>Impressum</h1>{innere}</body></html>"
 
-    def test_loeffler_neun_mit_gewerbezeile(self):
+    def test_neun_mit_gewerbezeile(self):
         for gi, gewerbe in enumerate(("Fotografie & Webdesign", "Webdesign & Fotografie")):
             with self.subTest(gewerbe=gewerbe):
                 domains = [f"nn-loeff-{gi}-{i}.example" for i in range(9)]
@@ -10116,7 +10116,7 @@ class A1nnFeinschliffPositivliste(Base):
                                          beleg="Max Muster mahnt ab.")
                 self.assertEqual(sorted(record["domains"]), sorted(domains))
 
-    def test_kreuzquadrat_sperrt(self):
+    def test_register_vor_vertretung_sperrt(self):
         page = ("<html><body><h1>Impressum</h1>"
                 "<p>Muster GmbH</p>"
                 "<p>Musterweg 5, 12345 Musterstadt</p>"
@@ -10133,7 +10133,7 @@ class A1nnFeinschliffPositivliste(Base):
             self.assertIn(erwartet, text)
         self.assertTrue(w._impressum_match_zusatz(page, "Max Muster", ""))
 
-    def test_denique_sperrt(self):
+    def test_laenderzeile_vertretungsberechtigte_sperrt(self):
         page = ("<html><body><h1>Impressum</h1>"
                 "<p>Muster GmbH</p>"
                 "<p>Musterstrasse 3</p>"
@@ -10154,7 +10154,7 @@ class A1nnFeinschliffPositivliste(Base):
         # Länderzeile gehört zum Block, nie zum Merkmal.
         self.assertNotIn("Schweiz", "\n".join(w._ohne_ust(block)))
 
-    def test_diginauten_beide_namen(self):
+    def test_zwei_geschaeftsfuehrer_beide_namen(self):
         page = ("<html><body><h1>Impressum</h1>"
                 "<p>Muster GmbH</p>"
                 "<p>Musterweg 5, 12345 Musterstadt</p>"
@@ -10170,7 +10170,7 @@ class A1nnFeinschliffPositivliste(Base):
         self.assertTrue(w._impressum_match_zusatz(page, "Max Muster", ""))
         self.assertTrue(w._impressum_match_zusatz(page, "Moritz Muster", ""))
 
-    def test_danwin_sperrt(self):
+    def test_name_mail_telefon_sperrt(self):
         page = self._seite("Max Muster", "Musterweg 9", "12345 Musterstadt",
                            "info@muster.example", "Tel. 030 1234567")
         block = w._betreiber_block(page)

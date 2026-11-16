@@ -10745,5 +10745,138 @@ class A1rrKanzleiSchutzBetreiberBlock(Base):
         self.assertFalse(w._rechtsberuf_impressum(page))
 
 
+class A1ssNamensvetterVerdacht(Base):
+    """A1ss: Namensvetter im Verdachtsweg, Regel person. Nur Platzhalter."""
+
+    PARTEI = "Max Muster"
+    ZEIT = "2026-11-14T10:00:00+00:00"
+    BELEGT = "muster-a.example"
+    KANDIDAT = "muster-b.example"
+
+    def _export_dir(self):
+        d = os.path.join(self.tmp.name, "export")
+        self.cfg["PARTEIEN_EXPORT_DIR"] = d
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _seed(self, norm, domains):
+        con = w.open_state(self.state_dir)
+        try:
+            w._bekannt_speichern(con, norm, [], list(domains), "sperre")
+        finally:
+            con.close()
+
+    def _seiten(self, domain, *bloecke):
+        innere = "".join(f"<p>{b}</p>" for b in bloecke)
+        return {f"https://{domain}":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+                f"https://{domain}/impressum":
+                f"<html><body><h1>Impressum</h1>{innere}</body></html>"}
+
+    def _schreib(self, d, partei, email, domain, regel):
+        with open(os.path.join(d, "abmahner-verdacht.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"zeit": self.ZEIT, "email": email,
+                                 "domain": domain, "regel": regel, "partei": partei}) + "\n")
+
+    def _tick(self):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = w.tick(self.cfg, self.clients)
+        return code, buf.getvalue()
+
+    def _zeilen(self):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT schluessel, ergebnis FROM verdacht_geprueft").fetchall()
+        finally:
+            con.close()
+
+    def _pending(self):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return con.execute("SELECT partei FROM pending_blocks").fetchall()
+        finally:
+            con.close()
+
+    def _block_belegt(self):
+        return ["Muster Web GmbH & Co. KG", "Musterweg 9", "01234 Ortsa",
+                "Tel. 0351 1111111", "USt-IdNr. DE111111111",
+                "Geschäftsführer: Max Muster", "E-Mail: info@muster-a.example"]
+
+    def _block_kandidat(self, strasse="Andere Straße 40", plz_ort="59999 Ortsb"):
+        return ["Angaben gemäß § 5 TMG", "Max Muster", "Musterbüro B",
+                strasse, plz_ort, "Telefon: 02985 2222",
+                "USt-IdNr. DE222222222", "E-Mail: info@muster-b.example"]
+
+    def _pages(self, strasse="Andere Straße 40", plz_ort="59999 Ortsb"):
+        return {**self._seiten(self.BELEGT, *self._block_belegt()),
+                **self._seiten(self.KANDIDAT, *self._block_kandidat(strasse, plz_ort))}
+
+    def _pruefen(self):
+        norm = w._norm_party({"firma": self.PARTEI})
+        con = w.open_state(self.state_dir)
+        try:
+            return w._verdacht_pruefen(
+                self.cfg, self.clients, con, norm, f"info@{self.KANDIDAT}",
+                self.KANDIDAT, "person", self.ZEIT, self.PARTEI)
+        finally:
+            con.close()
+
+    def test_namensvetter_kein_beleg_pending_leer(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed(w._norm_party({"firma": self.PARTEI}), [self.BELEGT])
+        self._schreib(d, self.PARTEI, f"info@{self.KANDIDAT}", self.KANDIDAT, "person")
+        self.clients.pages = self._pages()
+        impressum = self.clients.pages[f"https://{self.KANDIDAT}/impressum"]
+        self.assertEqual(w._alt_a_regel(impressum, self.PARTEI, ""), "person")
+        ergebnis, sperr = self._pruefen()
+        self.assertEqual(ergebnis, "kein_beleg")
+        self.assertIsNone(sperr)
+        code, _ = self._tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["kein_beleg"])
+        self.assertEqual(self._pending(), [])
+        self.assertEqual(self.clients.blocked, [])
+
+    def test_gegenprobe_gleiche_anschrift_gesperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        d = self._export_dir()
+        self._seed(w._norm_party({"firma": self.PARTEI}), [self.BELEGT])
+        self._schreib(d, self.PARTEI, f"info@{self.KANDIDAT}", self.KANDIDAT, "person")
+        self.clients.pages = self._pages("Musterweg 9", "01234 Ortsa")
+        ergebnis, _ = self._pruefen()
+        self.assertEqual(ergebnis, "gesperrt")
+        code, _ = self._tick()
+        self.assertEqual(code, 0)
+        self.assertEqual([r[1] for r in self._zeilen()], ["gesperrt"])
+        self.assertEqual(set(self.clients.blocked),
+                         {self.KANDIDAT, f"info@{self.KANDIDAT}"})
+
+    def test_feeder_kandidatenzeile_fragt_nicht_nach(self):
+        # A1ss.3: ohne neuen Produktcode prüfbar – eine Feeder-Zeile des
+        # Kandidaten mit der belegten Anschrift löst keine Sperre aus.
+        # (Einen Fuzz-Weg gibt es im Wächter-Code nicht.)
+        feeder = os.path.join(self.tmp.name, "feeder.sqlite")
+        con = sqlite3.connect(feeder)
+        con.execute("CREATE TABLE candidates(domain TEXT, company_json TEXT, lead_json TEXT)")
+        con.execute("INSERT INTO candidates VALUES(?,?,?)", (
+            self.KANDIDAT,
+            json.dumps({"company_name": "Musterbüro B",
+                        "imprint_adresse": "Musterweg 9, 01234 Ortsa"}),
+            json.dumps({})))
+        con.commit()
+        con.close()
+        self.cfg["FEEDER_STATE_DBS"] = [feeder]
+        self._seed(w._norm_party({"firma": self.PARTEI}), [self.BELEGT])
+        self.clients.pages = self._pages()
+        ergebnis, _ = self._pruefen()
+        self.assertEqual(ergebnis, "kein_beleg")
+
+
 if __name__ == "__main__":
     unittest.main()

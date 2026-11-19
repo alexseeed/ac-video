@@ -121,6 +121,8 @@ HTTP_FETCH_BUDGET = 25  # Gesamtfrist je Impressum-Abruf (http_get/http_head) in
 HTTP_FETCH_MAX_BYTES = 800000  # höchstens 800 KB je Impressum-Abruf, Rest wird abgeschnitten
 HTTP_JSON_MAX_BYTES = 20000000  # höchstens 20 MB je _http_json-Versuch
 HTTP_JSON_BUDGET_EXTRA = 10  # Gesamtfrist je _http_json-Versuch = timeout + 10 s
+ATTACHMENT_MAX_PDFS = 5  # höchstens 5 PDFs je Aktivität
+ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024  # je höchstens 5 MB
 
 
 def _now():
@@ -247,7 +249,7 @@ class StepError(RuntimeError):
         self.step = step
 
 
-def _read_bounded(resp, deadline, limit):
+def _read_bounded(resp, deadline, limit, block=1):
     """Höchstens limit Bytes in kleinen Blöcken; TimeoutError bei Fristablauf.
 
     Kleine Blöcke, damit ein langsam tröpfelnder Server den Abruf nicht über
@@ -257,10 +259,10 @@ def _read_bounded(resp, deadline, limit):
     while len(out) < limit:
         if time.monotonic() >= deadline:
             raise TimeoutError("Gesamtfrist überschritten")
-        block = resp.read(1)
-        if not block:
+        chunk = resp.read(min(block, limit - len(out)))
+        if not chunk:
             break
-        out += block
+        out += chunk
     return bytes(out)
 
 
@@ -390,6 +392,24 @@ class Clients:
                 break
             skip += len(seite)
         return out
+
+    def crm_attachment(self, activity_id, index):
+        """PDF-Anhang als Bytes; Vorlage CRM_ATTACHMENT_URL mit {activity_id}/{index}."""
+        template = (self.cfg.get("CRM_ATTACHMENT_URL") or "").strip()
+        if "{activity_id}" not in template or "{index}" not in template:
+            raise StepError("crm", "CRM-Anhang: Vorlage fehlt")
+        url = template.replace("{activity_id}", urllib.parse.quote(str(activity_id), safe=""))
+        url = url.replace("{index}", str(index))
+        token = base64.b64encode((self.cfg["CRM_API_KEY"] + ":").encode()).decode()
+        req = urllib.request.Request(url, headers={"Authorization": f"Basic {token}"})
+        deadline = time.monotonic() + 30
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return _read_bounded(resp, deadline, ATTACHMENT_MAX_BYTES + 1, 65536)
+        except StepError:
+            raise
+        except Exception as err:
+            raise StepError("crm", f"CRM-Anhang scheiterte: {err}") from err
 
     def gemini_classify(self, text):
         person = {"type": "OBJECT", "properties": {
@@ -664,8 +684,7 @@ class Clients:
 
 
 def activity_text(activity):
-    """Betreff, Text, Notiz, Anhang-Dateinamen. shortcut: PDF-Anhänge werden nicht
-    ausgelesen (kein pdftotext auf dem Server), nachrüsten wenn Abmahner nur im PDF stehen."""
+    """Betreff, Text, Notiz, Anhang-Dateinamen (ohne PDF-Inhalt; dafür _voll_text)."""
     parts = [str(activity.get("subject") or ""), str(activity.get("body_text") or ""),
              str(activity.get("body") or ""), str(activity.get("note") or ""),
              str(activity.get("text") or "")]
@@ -673,6 +692,72 @@ def activity_text(activity):
         if isinstance(att, dict) and att.get("filename"):
             parts.append(str(att["filename"]))
     return "\n".join(p for p in parts if p)
+
+
+def _pdftotext(pdf_bytes):
+    """PDF-Text per pdftotext; "" mit Journalzeile ohne das Werkzeug."""
+    try:
+        proc = subprocess.run(["pdftotext", "-layout", "-", "-"],
+                              input=bytes(pdf_bytes), capture_output=True, timeout=60)
+    except FileNotFoundError:
+        print("abmahner-waechter: Anhang ohne Text: pdftotext fehlt", file=sys.stderr)
+        return ""
+    except Exception as err:
+        print(f"abmahner-waechter: Anhang ohne Text: pdftotext: {err}", file=sys.stderr)
+        return ""
+    if proc.returncode != 0:
+        print("abmahner-waechter: Anhang ohne Text: pdftotext scheiterte", file=sys.stderr)
+        return ""
+    return (proc.stdout or b"").decode("utf-8", "replace")
+
+
+def _anhang_texte(cfg, clients, activity):
+    """PDF-Anhangtexte (höchstens 5, je 5 MB); Fehler heißt ohne Anhang weiter."""
+    anhaenge = activity.get("attachments") or []
+    pdf_idx = [i for i, att in enumerate(anhaenge)
+               if isinstance(att, dict)
+               and (str(att.get("filename") or "").lower().endswith(".pdf")
+                    or "pdf" in str(att.get("content_type") or "").lower())][:ATTACHMENT_MAX_PDFS]
+    if not pdf_idx:
+        return ""
+    vorlage = (cfg.get("CRM_ATTACHMENT_URL") or "").strip()
+    if "{activity_id}" not in vorlage or "{index}" not in vorlage:
+        print("abmahner-waechter: Anhang übersprungen: CRM_ATTACHMENT_URL fehlt",
+              file=sys.stderr)
+        return ""
+    hole = getattr(clients, "crm_attachment", None)
+    if not callable(hole):
+        print("abmahner-waechter: Anhang übersprungen: kein Abrufweg", file=sys.stderr)
+        return ""
+    act_id = activity.get("id")
+    if not act_id:
+        print("abmahner-waechter: Anhang übersprungen: ohne Aktivitäts-ID", file=sys.stderr)
+        return ""
+    texte = []
+    for idx in pdf_idx:
+        try:
+            data = hole(act_id, idx)
+        except Exception as err:
+            print(f"abmahner-waechter: Anhang {idx} von {act_id} übersprungen: {err}",
+                  file=sys.stderr)
+            continue
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            continue
+        if len(data) > ATTACHMENT_MAX_BYTES:
+            print(f"abmahner-waechter: Anhang {idx} von {act_id} übersprungen: größer als 5 MB",
+                  file=sys.stderr)
+            continue
+        text = _pdftotext(bytes(data))
+        if text.strip():
+            texte.append(text.strip())
+    return "\n".join(texte)
+
+
+def _voll_text(cfg, clients, activity):
+    """Aktivitätstext plus PDF-Anhangtexte."""
+    base = activity_text(activity)
+    pdf = _anhang_texte(cfg, clients, activity)
+    return base + ("\n" + pdf if pdf else "")
 
 
 def _norm_domain(value):
@@ -967,6 +1052,14 @@ def _domain_verworfen(cfg, clients, domain, con=None):
 
 
 MAIL_FIND_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+SCHREIBEN_AN_DIE_RE = re.compile(
+    r"an\s+die\s+E-?Mail-Adresse\s+([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", re.I)
+SCHREIBEN_AN_MEINE_RE = re.compile(
+    r"an\s+meine\b.{0,80}?E-?Mail-Adresse\b.{0,80}?"
+    r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", re.I | re.S)
+SCHREIBEN_SIGNATUR_RE = re.compile(
+    r"([A-ZÄÖÜ][^,]{1,80}?)\s*,\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"
+    r"\s*,\s*([^,]{2,80}?)\s*,\s*(\d{5})\s*,\s*([A-Za-zÄÖÜäöüß][A-Za-zäöüß.\- ]{1,40})")
 ZWEIT_MAX = 5
 
 
@@ -1103,10 +1196,10 @@ def _zweitdomains_finden(cfg, clients, record, con=None):
     return zweit, fragen
 
 
-def _zweit_frage_text(cfg, partei, z):
+def _zweit_frage_text(cfg, partei, z, activity_id=None):
     return (f"Auf der Website von {partei} steht auch {z}. "
             f"Gehört diese Website ebenfalls zu {partei}? "
-            f"Bitte antworte im Chat mit Ja oder Nein: {_kanzlei_link(cfg)}")
+            f"Bitte antworte im Chat mit Ja oder Nein: {_kanzlei_link(cfg, activity_id)}")
 
 
 def _crm_such_anfrage(query):
@@ -1738,6 +1831,44 @@ def _ohne_ust(zeilen):
             if not _ist_ust_zeile(z) and not _ist_kontakt_label(z) and not _ist_laender_zeile(z)]
 
 
+def _block_firma_ort(seiten):
+    """(Firma, Ort) aus dem ersten Betreiber-Block oder ("","")."""
+    for seite in seiten:
+        block = _betreiber_block(seite)
+        if not block:
+            continue
+        firma = ""
+        for zeile in block:
+            s = (zeile or "").strip()
+            if not s:
+                continue
+            low = s.lower()
+            if "impressum" in low or "anbieterkennzeichnung" in low:
+                continue
+            if low.startswith("angaben") and _ist_block_start(s):
+                continue
+            if _ist_plz_zeile(s):
+                break
+            if _ist_telefon_zeile(s) or _ist_mail_zeile(s) or _ist_web_zeile(s) \
+                    or _ist_register_zeile(s) or _ist_ust_zeile(s) or _ist_kontakt_label(s):
+                continue
+            if any(ch.isdigit() for ch in s) and not LEGAL_FORMS.search(s):
+                continue  # Straße ohne Rechtsform: keine Firma
+            firma = s[:60]
+            break
+        ort = ""
+        for zeile in block:
+            treffer = re.search(r"\d{5}\s+([A-Za-zÄÖÜäöüß][A-Za-zäöüß.\- ]{0,30})",
+                                zeile or "")
+            if treffer:
+                ort = treffer.group(1).strip().rstrip(",;.").split(",")[0].strip()
+                ort = " ".join(ort.split()[:3])[:30]
+                break
+        if firma or ort:
+            return firma, ort
+    return "", ""
+
+
 def _anschrift_schluessel(text):
     """Anschrift-Schlüssel „straße … nummer plz“ aus Text (alle Straßenwörter)."""
     roh = _strip_tags(text) if "<" in (text or "") else (text or "")
@@ -2315,6 +2446,33 @@ def _beleg_merkmale(beleg_text, name, firma):
     return anschrift, telefone
 
 
+def _such_anfrage(name, firma, beleg_text="", cfg=None):
+    """Websuch-Anfrage: Name plus Firma, PLZ/Ort und Mail-Domain aus dem Schreiben."""
+    teile = []
+    n, f = (name or "").strip(), (firma or "").strip()
+    if n and f:
+        if f.lower() in n.lower():
+            teile.append(n)
+        elif n.lower() in f.lower():
+            teile.append(f)
+        else:
+            teile.extend([n, f])
+    elif f:
+        teile.append(f)
+    elif n:
+        teile.append(n)
+    for schluessel in sorted(_plz_ort_schluessel(beleg_text))[:2]:
+        if schluessel and schluessel not in teile:
+            teile.append(schluessel)
+    for mail in _mails_im_text(beleg_text):
+        dom = _norm_domain(mail.rsplit("@", 1)[1])
+        if dom and dom not in FREEMAIL and not _excluded_domain(dom, cfg) \
+                and dom not in teile:
+            teile.append(dom)
+            break
+    return " ".join(teile)
+
+
 def prove_person(cfg, clients, person, con=None, beleg_text="", dry_run=False):
     """Belegte Mails/Domains einer Gemini-Person plus Kandidaten-Nachweis."""
     name, firma = person.get("name") or "", person.get("firma") or ""
@@ -2365,7 +2523,7 @@ def prove_person(cfg, clients, person, con=None, beleg_text="", dry_run=False):
         if len(gesammelt) < 10:
             nimm([(d, q) for d, q in _instantly_candidates(clients, name, firma, cfg) if not _is_platform_host(d)])
         if len(gesammelt) < 10:
-            query = firma or name
+            query = _such_anfrage(name, firma, beleg_text, cfg)
             if query:
                 paare = []
                 for raw in clients.gemini_ground_domains(query) or []:
@@ -2428,6 +2586,7 @@ def prove_person(cfg, clients, person, con=None, beleg_text="", dry_run=False):
                 schluessel = set()
                 for adresse in _feeder_adressen(cfg, belegt):
                     schluessel |= _anschrift_schluessel(adresse)
+                schluessel |= _beleg_merkmale(beleg_text, name, firma)[0]
                 belegt_cache = (gefundene, schluessel)
             ok = _zusatz_zweitmerkmal(domain, seiten, name, firma, belegt, *belegt_cache)
             if not ok:
@@ -2453,8 +2612,9 @@ def prove_person(cfg, clients, person, con=None, beleg_text="", dry_run=False):
                     _alt_verdacht_merken(cfg, con, norm_partei, _party(person),
                                          domain, regel)
             sinnvoll = ok or any(_impressum_sinnvoll(page, name, firma) for page in seiten)
-            checked.append({"domain": domain, "quelle": quelle,
-                            "belegt": ok, "sinnvoll": sinnvoll})
+            firma_b, ort_b = _block_firma_ort(seiten) if sinnvoll else ("", "")
+            checked.append({"domain": domain, "quelle": quelle, "belegt": ok,
+                            "sinnvoll": sinnvoll, "firma": firma_b, "ort": ort_b})
             if ok:
                 domains.add(domain)
     return {"name": name, "firma": firma, "mails": mails,
@@ -3013,21 +3173,45 @@ def _error_step(err):
     return "unbekannt"
 
 
-def _kanzlei_link(cfg):
-    return cfg["KANZLEI_LEAD_URL"]
+def _kanzlei_link(cfg, activity_id=None):
+    base = cfg["KANZLEI_LEAD_URL"]
+    if activity_id:
+        return f"{base}#activity-{activity_id}"
+    return base
 
 
-def _unklar_text(cfg, records):
+def _kandidat_label(domain, kandidat):
+    """Domain mit Firma und Ort aus dem Betreiber-Block, soweit bekannt."""
+    firma = ((kandidat or {}).get("firma") or "").strip()
+    ort = ((kandidat or {}).get("ort") or "").strip()
+    if firma and ort:
+        return f"{domain} ({firma}, {ort})"
+    if firma:
+        return f"{domain} ({firma})"
+    if ort:
+        return f"{domain} ({ort})"
+    return domain
+
+
+def _unklar_text(cfg, records, activity_id=None):
     parteien = ", ".join(_party(r) for r in records) or "Unbekannt"
-    domains = list(dict.fromkeys(c["domain"] for r in records for c in (r.get("candidates") or [])
-                                 if c.get("sinnvoll")))[:3]
+    labels = []
+    for r in records:
+        for c in (r.get("candidates") or []):
+            if c.get("sinnvoll") and c["domain"] not in [d for d, _ in labels]:
+                labels.append((c["domain"], _kandidat_label(c["domain"], c)))
+                if len(labels) >= 3:
+                    break
+        if len(labels) >= 3:
+            break
+    texte = [label for _, label in labels]
     kopf = f"Neue Abmahnung von {parteien}: Ich finde keine eindeutige Website. "
-    link = _kanzlei_link(cfg)
-    if len(domains) == 1:
-        return kopf + (f"Bitte prüfe, ob {domains[0]} zu {parteien} gehört, "
+    link = _kanzlei_link(cfg, activity_id)
+    if len(texte) == 1:
+        return kopf + (f"Bitte prüfe, ob {texte[0]} zu {parteien} gehört, "
                        f"und antworte im Chat mit Ja oder Nein: {link}")
-    if domains:
-        return kopf + (f"Bitte prüfe, ob eine dieser Websites: {', '.join(domains)} "
+    if texte:
+        return kopf + (f"Bitte prüfe, ob eine dieser Websites: {', '.join(texte)} "
                        f"zu {parteien} gehört, und antworte im Chat mit Ja oder Nein: {link}")
     return kopf + f"Bitte nenne mir die Website von {parteien}: {link}"
 
@@ -3038,7 +3222,8 @@ def _gift_text(cfg, activity):
     betreff = str(activity.get("subject") or "").strip()[:60]
     wann = f"vom {datum} („{betreff}“)" if betreff else f"vom {datum}"
     return (f"Eine Nachricht der Kanzlei {wann} konnte ich nicht auswerten. "
-            f"Bitte prüfe, ob darin eine neue Abmahnung steht: {_kanzlei_link(cfg)}")
+            f"Bitte prüfe, ob darin eine neue Abmahnung steht: "
+            f"{_kanzlei_link(cfg, activity.get('id'))}")
 
 
 _STICHWORTE_GEMEINSAM = ["abmahn", "spam", "zustellung einer nachricht",
@@ -3076,6 +3261,43 @@ def _firma_im_betreff(subject):
     return ""
 
 
+BETREFF_PARTEI_RE = re.compile(
+    r"^[^,]+,\s*Heeg\s+Consulting\s+GmbH\s*\./\.\s*([^,]+?),\s*(.+)$", re.I)
+BETREFF_REST_STOPP = frozenset({"unterlassung", "u", "a", "ua", "u.a", "wg", "wegen",
+                                "forderung"})
+
+
+def _partei_aus_betreff(subject):
+    """Gegner aus Kanzlei-Betreff „AZ, Heeg Consulting GmbH ./. Nach, Vor Rest“."""
+    treffer = BETREFF_PARTEI_RE.match(_betreff_kern(subject))
+    if not treffer:
+        return ""
+    nachname = treffer.group(1).strip()
+    rest = treffer.group(2).strip()
+    if len(nachname) < 2 or any(ch.isdigit() for ch in nachname):
+        return ""
+    low = nachname.lower()
+    if low.startswith(("von ", "van ", "de ", "der ")):
+        pass
+    elif not nachname[:1].isupper():
+        return ""
+    vornamen = []
+    for wort in rest.split():
+        sauber = wort.strip(".,;:!?()\"'“”„").lower()
+        if not sauber:
+            continue
+        if sauber in BETREFF_REST_STOPP or sauber.startswith("unterlass") \
+                or sauber.startswith("forderung"):
+            break
+        vornamen.append(wort.strip(".,;:!?()\"'“”„"))
+    if not 1 <= len(vornamen) <= 3:
+        return ""
+    for wort in vornamen:
+        if len(wort) < 2 or not wort[:1].isupper() or any(ch.isdigit() for ch in wort):
+            return ""
+    return f"{' '.join(vornamen)} {nachname}"
+
+
 def _betreff_firma_anwenden(subject, persons):
     """Betreff-Firmenname ersetzt Geminis Kurzform derselben Firma (Beleg und Schlüssel)."""
     firma = _firma_im_betreff(subject)
@@ -3086,6 +3308,115 @@ def _betreff_firma_anwenden(subject, persons):
         kurz = set(_firma_core(person.get("firma")).split())
         if kurz and kurz <= voll:
             person["firma"] = firma
+
+
+def _schreiben_mails(text):
+    """Belegte Mails aus dem Schreiben als [(mail, name|None)]."""
+    gefunden = []
+    for muster in (SCHREIBEN_AN_DIE_RE, SCHREIBEN_AN_MEINE_RE):
+        for mail in muster.findall(text or ""):
+            mail = mail.lower()
+            if mail not in [m for m, _ in gefunden]:
+                gefunden.append((mail, None))
+    for name, mail, strasse, _plz, _ort in SCHREIBEN_SIGNATUR_RE.findall(text or ""):
+        mail = mail.lower()
+        if not any(ch.isdigit() for ch in strasse):
+            continue  # Straße ohne Hausnummer: keine Unterschrift
+        worte = [t for t in _words(name) if len(t) > 1 and t not in TITLE_TOKENS]
+        if len(worte) < 2:
+            continue  # Name zu kurz
+        if mail not in [m for m, _ in gefunden]:
+            gefunden.append((mail, name.strip()))
+    return gefunden
+
+
+def _schreiben_mails_anwenden(text, persons):
+    """Schreiben-Mails an die Partei hängen (Unterschrift nur bei Namensmatch)."""
+    belege = _schreiben_mails(text)
+    if not belege or not persons:
+        return
+    for mail, name in belege:
+        if name:
+            schluessel = _bekannt_tokens(name)
+            ziele = [p for p in persons
+                     if schluessel and schluessel == _bekannt_tokens(p.get("name") or "")]
+            if not ziele and len(persons) == 1:
+                ziele = persons
+        else:
+            ziele = persons if len(persons) == 1 else []
+        for ziel in ziele:
+            if mail not in (ziel.get("mails") or []):
+                ziel.setdefault("mails", []).append(mail)
+
+
+MANDANT_RE = re.compile(r"(?im)^[^\n]*\bMandant\s*:\s*([^\n]+)")
+MANDANT_AUFTRAG_RE = re.compile(
+    r"(?i)im\s+Auftrag\s+und\s+Namen\s+unseres\s+Mandanten\s*,\s*([^\n]+)")
+MANDANT_VERTRETUNG_RE = re.compile(
+    r"(?i)Rechtsanwaltliche\s+Vertretung\s*:\s*(.+?)\s*\./\.")
+
+
+def _mandant_sauber(roh):
+    """Mandantenname aus dem Textfund oder "" (zu kurz, Kanzlei, wir)."""
+    s = (roh or "").strip().rstrip(".").strip()
+    if " ./. " in s:
+        s = s.split(" ./. ", 1)[0].strip()
+    if s.count(",") > 1:
+        s = s.split(",", 1)[0].strip()
+    s = s.rstrip(".").strip()
+    if not s or len(s) > 80:
+        return ""
+    if RECHTSBERUF_RE.search(_falte(s)) or _ist_wir(s, s):
+        return ""
+    if len([t for t in _words(s) if len(t) > 1 and t not in TITLE_TOKENS]) < 2 \
+            and not LEGAL_FORMS.search(s):
+        return ""
+    return s
+
+
+def _mandant_aus_text(text):
+    """Mandant aus Mandant:/Auftrag/Vertretung oder ""."""
+    for muster in (MANDANT_VERTRETUNG_RE, MANDANT_AUFTRAG_RE, MANDANT_RE):
+        treffer = muster.search(text or "")
+        if treffer:
+            sauber = _mandant_sauber(treffer.group(1))
+            if sauber:
+                return sauber
+    return ""
+
+
+def _ist_kanzlei_person(person):
+    """True, wenn die Auswertungs-Partei eine Kanzlei ist (nie sperren/fragen)."""
+    name = person.get("name") or ""
+    firma = person.get("firma") or ""
+    gefaltet = _falte(f"{name} {firma}")
+    if RECHTSBERUF_RE.search(gefaltet) or "rechtsanwaltsgesellschaft" in gefaltet:
+        return True
+    for feld in (name.strip().lower(), firma.strip().lower()):
+        if feld.startswith("datenschutz ") or feld.startswith("datenschutz:"):
+            return True
+    for raw in list(person.get("mails") or []) + list(person.get("domains") or []):
+        dom = _norm_domain(raw.rsplit("@", 1)[1] if "@" in str(raw) else raw)
+        if dom and any(dom == d or dom.endswith("." + d) for d in EXCLUDED_DOMAINS):
+            return True
+    return False
+
+
+def _kanzlei_ersetzen(persons, text):
+    """Kanzlei-Parteien durch den Mandanten ersetzen, sonst streichen."""
+    out = []
+    for p in persons:
+        if not _ist_kanzlei_person(p):
+            out.append(p)
+            continue
+        mandant = _mandant_aus_text(text)
+        if not mandant:
+            continue
+        if LEGAL_FORMS.search(mandant):
+            out.append({"name": "", "firma": mandant, "mails": [], "domains": []})
+        else:
+            out.append({"name": mandant, "firma": "", "mails": [], "domains": []})
+    return out
 
 
 def _auto_schluessel(activity):
@@ -3126,9 +3457,9 @@ def _bekannte_partei_im_betreff(cfg, betreff, con=None):
     return bool(_bekannt_treffer(tokens, zeilen)) or _nachname_im_betreff(tokens, zeilen)
 
 
-def _rueckfall_anlass(activity, cfg=None, con=None):
+def _rueckfall_anlass(activity, cfg=None, con=None, voll_text=None):
     """Frage nur bei Stichwort, ohne Stoppwort und ohne bekannte Partei."""
-    if not _zwei_schluessel(activity_text(activity)):
+    if not _zwei_schluessel(voll_text if voll_text is not None else activity_text(activity)):
         return False
     betreff = _falte(str(activity.get("subject") or ""))
     if RUECKFALL_STOPP_RE.search(betreff):
@@ -3141,7 +3472,8 @@ def _rueckfall_text(cfg, activity):
     datum = dt.strftime("%d.%m.%Y") if dt else str(activity.get("date_created") or "?")
     betreff = str(activity.get("subject") or "").strip()
     return (f"In einer Nachricht der Kanzlei vom {datum} („{betreff}“) könnte eine Abmahnung stehen, "
-            f"ich finde aber keinen Abmahner. Bitte prüfe sie und nenne mir Name und Website: {_kanzlei_link(cfg)}")
+            f"ich finde aber keinen Abmahner. Bitte prüfe sie und nenne mir Name und Website: "
+            f"{_kanzlei_link(cfg, activity.get('id'))}")
 
 
 def _sperre_fehlt_text(partei):
@@ -3313,7 +3645,7 @@ def _drain_unklar_fragen(clients, con):
 def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     """Eine Aktivität einordnen, belegen und handeln; liefert den Status."""
     ctx = {} if ctx is None else ctx
-    text = activity_text(activity)
+    text = _voll_text(cfg, clients, activity)
     result = clients.gemini_classify(text)
     if not isinstance(result, dict) or not isinstance(result.get("faelle"), list):
         raise RuntimeError("Gemini-Antwort ungültig")
@@ -3321,8 +3653,14 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
             "date": activity.get("date_created")}
     persons = _relevant_persons(result)
     _betreff_firma_anwenden(activity.get("subject"), persons)
+    persons = _kanzlei_ersetzen(persons, text)
     if not persons:
-        anlass = _rueckfall_anlass(activity, cfg, con)
+        partei = _partei_aus_betreff(activity.get("subject"))
+        if partei:
+            persons = [{"name": partei, "firma": "", "mails": [], "domains": []}]
+    _schreiben_mails_anwenden(text, persons)
+    if not persons:
+        anlass = _rueckfall_anlass(activity, cfg, con, text)
         if anlass and not dry_run:
             key = f"rueckfall:{activity.get('id')}"
             if not _alerted(con, key):
@@ -3371,7 +3709,9 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
                 for z, _ in fragen:
                     key = f"zweit:{norm}:{z}"
                     if _frage_faellig(con, key):
-                        _frage_stellen(con, clients, [key], _zweit_frage_text(cfg, partei, z))
+                        _frage_stellen(con, clients, [key],
+                                       _zweit_frage_text(cfg, partei, z,
+                                                         activity.get("id")))
         if not dry_run:
             stamp = _iso(_now())
             for record in proven:
@@ -3432,7 +3772,8 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
             and not _bekannte_partei_im_betreff(cfg, activity.get("subject"), con)):
         keys = [f"unklar:{_norm_party(r)}" for r in zu_fragen]
         if any(_frage_faellig(con, key) for key in keys):
-            _frage_stellen(con, clients, keys, _unklar_text(cfg, zu_fragen))
+            _frage_stellen(con, clients, keys,
+                           _unklar_text(cfg, zu_fragen, activity.get("id")))
     if fraglich:
         findings.append({**base, "status": "unklar",
                          "parteien": [_party(r) for r in fraglich],

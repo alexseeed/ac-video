@@ -40,6 +40,7 @@ OWN_DOMAINS = ("agentur-consulting.de", "kunden-auf-knopfdruck.de")
 OWN_PREFIXES = ("agenturconsulting-", "heeg")
 OWN_IMPRESSUM_MARKEN = ("heeg consulting", "agentur consulting")
 DOMAIN_OWNER_TTL = timedelta(days=7)
+SENDER_STAND_TTL = timedelta(hours=24)
 EXCLUDED_DOMAINS = {"cyfire.de", "palebridge.com", "clpr.eu", "anwalt-kg.de",
                     "gr-anwalt.de", "rashp.de", "kanzlei51.de", "rechtsanwalt.co.at",
                     "meinanwalt.nrw", "inkasso.media", "debtist.de", "mediafinanz.de",
@@ -566,6 +567,37 @@ class Clients:
             return treffer if isinstance(treffer, list) else []
         return []
 
+    def instantly_accounts(self):
+        """Sendekonten-Mails, paginiert über starting_after (nur email-Feld weiter)."""
+        out = []
+        starting_after = None
+        for _ in range(5000):
+            url = "https://api.instantly.ai/api/v2/accounts?limit=100"
+            if starting_after:
+                url += "&starting_after=" + urllib.parse.quote(starting_after)
+            status, data = _http_step("instantly", "GET", url,
+                                      {"Authorization": f"Bearer {self.cfg['INSTANTLY_API_KEY']}"})
+            if status != 200:
+                raise StepError("instantly", f"Instantly-Konten: HTTP {status}")
+            if isinstance(data, list):
+                konten, naechster = data, None
+            else:
+                konten = (data or {}).get("items") or (data or {}).get("data") or \
+                    (data or {}).get("accounts") or []
+                naechster = (data or {}).get("next_starting_after")
+            if not konten:
+                break
+            for konto in konten:
+                mail = konto.get("email") if isinstance(konto, dict) else None
+                if mail:
+                    out.append(str(mail))
+            if not naechster:
+                break
+            starting_after = naechster
+        else:
+            raise StepError("instantly", "Instantly-Konten: zu viele Seiten")
+        return out
+
     def pitchlane_campaigns(self):
         status, data = _http_step("pitchlane_search", "GET", "https://api.pitchlane.com/api/public/v1/campaigns",
                                   {"x-api-key": self.cfg["PITCHLANE_API_KEY"]})
@@ -789,14 +821,72 @@ def _own_set(cfg):
     return eigene
 
 
-def _own_domain(domain, cfg=None):
+def _sender_env(cfg):
+    """OWN_SENDER_DOMAINS aus der Env als Domain-Menge."""
+    extra = (cfg or {}).get("OWN_SENDER_DOMAINS") or ""
+    if not isinstance(extra, str):
+        return set()
+    return {_norm_domain(t) for t in extra.split(",")} - {""}
+
+
+def _sender_stand(cfg, clients, con):
+    """(Sende-Domains, hat_Stand) aus Instantly-Konten, höchstens 1×/24h neu.
+
+    Fehler: gespeicherten Stand nutzen mit Journalzeile, kein Abbruch; der
+    Zeitstempel gilt auch dann, damit ein Ausfall nicht je Domain neu abruft.
+    """
+    if con is None:
+        return set(), False
+    try:
+        daten = json.loads(_meta_get(con, "own_sender_domains") or "null")
+        stand = {d for d in daten if isinstance(d, str)} if isinstance(daten, list) else set()
+        hat = isinstance(daten, list)
+    except ValueError:
+        stand, hat = set(), False
+    stamp = _parse_time(_meta_get(con, "own_sender_domains_at"))
+    if stamp is not None and _now() - stamp < SENDER_STAND_TTL:
+        return stand, hat
+    hole = getattr(clients, "instantly_accounts", None) if clients is not None else None
+    if not callable(hole):
+        return stand, hat
+    try:
+        konten = hole()
+    except Exception:
+        _meta_set(con, "own_sender_domains_at", _iso(_now()))
+        if hat:
+            print("abmahner-waechter: Sendedomains-Abruf scheiterte, gespeicherter Stand genutzt",
+                  file=sys.stderr)
+        else:
+            print("abmahner-waechter: Sendedomains-Abruf scheiterte, nur feste Listen",
+                  file=sys.stderr)
+        return stand, hat
+    neu = set()
+    for konto in konten or []:
+        mail = konto.get("email") if isinstance(konto, dict) else konto
+        dom = _norm_domain(str(mail or ""))
+        if dom:
+            neu.add(dom)
+    _meta_set(con, "own_sender_domains", json.dumps(sorted(neu)))
+    _meta_set(con, "own_sender_domains_at", _iso(_now()))
+    return neu, True
+
+
+def _own_domain(domain, cfg=None, clients=None, con=None):
     eigene = _own_set(cfg)
-    return domain in eigene or domain.startswith(OWN_PREFIXES) or \
-        any(domain == d or domain.endswith("." + d) for d in eigene)
+    if domain in eigene or domain.startswith(OWN_PREFIXES) or \
+            any(domain == d or domain.endswith("." + d) for d in eigene):
+        return True
+    sender = _sender_env(cfg)
+    if domain in sender or any(domain.endswith("." + s) for s in sender):
+        return True
+    if con is None:
+        return False
+    stand, _ = _sender_stand(cfg, clients, con)
+    return domain in stand or any(domain.endswith("." + s) for s in stand)
 
 
-def _excluded_domain(domain, cfg=None):
-    if domain in EXCLUDED_DOMAINS or _own_domain(domain, cfg):
+def _excluded_domain(domain, cfg=None, clients=None, con=None):
+    if domain in EXCLUDED_DOMAINS or _own_domain(domain, cfg, clients, con):
         return True
     if EXCLUDED_RE.search(domain):
         return True
@@ -1011,10 +1101,10 @@ def _rechtsberuf_impressum(page_text):
 
 def _domain_rolle(cfg, clients, domain, con=None):
     """Domain-Rolle per Liste oder Impressum ('eigen'/'recht'/''), 7 Tage gecacht."""
-    if _own_domain(domain, cfg):
-        return "eigen"
     conn = con if con is not None else open_state(cfg["STATE_DIR"])
     try:
+        if _own_domain(domain, cfg, clients, conn):
+            return "eigen"
         row = conn.execute("SELECT is_own, rolle, checked_at FROM domain_owner_cache WHERE domain=?",
                            (domain,)).fetchone()
         if row:
@@ -1044,7 +1134,7 @@ def _domain_verworfen(cfg, clients, domain, con=None):
     """True, wenn die Domain nie Beleg sein darf (Liste/Label/Impressum-Rolle)."""
     if not domain or domain in FREEMAIL:
         return True
-    if _excluded_domain(domain, cfg):
+    if _excluded_domain(domain, cfg, clients, con):
         return True
     if clients is None:
         return False
@@ -3310,23 +3400,24 @@ def _betreff_firma_anwenden(subject, persons):
             person["firma"] = firma
 
 
-def _eigene_absender_domain(domain, cfg=None):
-    """True für unsere Sende-Domains (Heuristik + OWN_SENDER_DOMAINS)."""
+def _eigene_absender_domain(domain, cfg=None, clients=None, con=None):
+    """True für unsere Sende-Domains (Stand, feste Listen, sonst Heuristik)."""
     d = (domain or "").strip().lower()
     if not d:
         return False
+    feste = _own_set(cfg) | _sender_env(cfg)
+    if d in feste or any(d.endswith("." + s) for s in feste):
+        return True
+    stand, hat = _sender_stand(cfg, clients, con)
+    if d in stand or any(d.endswith("." + s) for s in stand):
+        return True
+    if hat:
+        return False  # mit Instantly-Stand keine Heuristik mehr
     norm = re.sub(r"[^a-z0-9]+", " ", d)
     # shortcut: Heuristik statt vollständiger Absenderliste (wächst laufend);
     # bei Treffer auf Gegner-Domain Exact-Liste OWN_SENDER_DOMAINS pflegen.
-    if "heeg" in norm.split() or "agentur consulting" in norm \
-            or "agenturconsulting" in norm.replace(" ", ""):
-        return True
-    extra = (cfg or {}).get("OWN_SENDER_DOMAINS") or ""
-    if isinstance(extra, str):
-        sender = {_norm_domain(t) for t in extra.split(",")} - {""}
-        if d in sender or any(d.endswith("." + s) for s in sender):
-            return True
-    return False
+    return "heeg" in norm.split() or "agentur consulting" in norm \
+        or "agenturconsulting" in norm.replace(" ", "")
 
 
 def _absender_im_satz(text, pos):
@@ -3336,7 +3427,7 @@ def _absender_im_satz(text, pos):
     return "absender" in seg or "von der adresse" in seg or "von:" in seg
 
 
-def _schreiben_mails(text, cfg=None):
+def _schreiben_mails(text, cfg=None, clients=None, con=None):
     """Belegte Mails aus dem Schreiben als [(mail, name|None)] (ohne Absenderadressen)."""
     text = text or ""
     gefunden = []
@@ -3347,7 +3438,7 @@ def _schreiben_mails(text, cfg=None):
             return
         if _absender_im_satz(text, pos):
             return  # Absenderadresse im selben Satz genannt: nie Beleg
-        if _eigene_absender_domain(mail.rsplit("@", 1)[1], cfg):
+        if _eigene_absender_domain(mail.rsplit("@", 1)[1], cfg, clients, con):
             return
         gefunden.append((mail, name))
 
@@ -3367,9 +3458,9 @@ def _schreiben_mails(text, cfg=None):
     return gefunden
 
 
-def _schreiben_mails_anwenden(text, persons, cfg=None):
+def _schreiben_mails_anwenden(text, persons, cfg=None, clients=None, con=None):
     """Schreiben-Mails an die Partei hängen (Unterschrift nur bei Namensmatch)."""
-    belege = _schreiben_mails(text, cfg)
+    belege = _schreiben_mails(text, cfg, clients, con)
     if not belege or not persons:
         return
     for mail, name in belege:
@@ -3695,7 +3786,7 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
         partei = _partei_aus_betreff(activity.get("subject"))
         if partei:
             persons = [{"name": partei, "firma": "", "mails": [], "domains": []}]
-    _schreiben_mails_anwenden(text, persons, cfg)
+    _schreiben_mails_anwenden(text, persons, cfg, clients, con)
     if not persons:
         anlass = _rueckfall_anlass(activity, cfg, con, text)
         if anlass and not dry_run:
@@ -3832,6 +3923,7 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
 def run(cfg, clients, dry_run=False, since=None):
     con = open_state(cfg["STATE_DIR"])
     try:
+        _sender_stand(cfg, clients, con)  # Sendedomains: höchstens 1×/24h aus Instantly
         if not dry_run:
             _drain_pending_blocks(cfg, clients, con)
             _drain_pending_video(cfg, clients, con, {})

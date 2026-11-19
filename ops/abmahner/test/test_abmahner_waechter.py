@@ -1700,6 +1700,7 @@ class A1eNetz(Base):
         envelope = {"candidates": [{"content": {"parts": [{"text": json.dumps(faelle)}]}}]}
         quelle = "abmahner-waechter 02.11.2026"
         antworten = [
+            _Resp(200, {"items": []}),  # A1tt-3: Instantly-Sendekonten (Stand)
             _Resp(200, {"data": [activity], "has_more": False}),
             TimeoutError("timed out"),
             _Resp(200, envelope),
@@ -1728,9 +1729,9 @@ class A1eNetz(Base):
         self.assertEqual(code, 0)
         self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
         self.assertEqual(sleeps, [2])
-        self.assertEqual(fake.call_count, 16)
+        self.assertEqual(fake.call_count, 17)
         self.assertEqual([c.kwargs["timeout"] for c in fake.call_args_list],
-                         [30, 120, 120, 25, 25, 25, 25, 30, 30, 30, 30, 120, 120, 120, 120, 30])
+                         [30, 30, 120, 120, 25, 25, 25, 25, 30, 30, 30, 30, 120, 120, 120, 120, 30])
         gets = [c.args[0].full_url for c in fake.call_args_list
                 if "/legal_block/?" in c.args[0].full_url]
         self.assertEqual(gets, [
@@ -11432,6 +11433,152 @@ class A1tt2SchreibenBelege(Base):
         self.assertEqual(sorted(self.clients.blocked),
                          ["max@muster.example", "muster.example"])
         self.assertEqual(self.clients.alerts, [])
+
+
+class A1tt3Sendedomains(Base):
+    """A1tt-3: eigene Sendedomains aus Instantly-Konten, 24h-Stand. Nur Platzhalter."""
+
+    def _konten_fake(self, konten, fail=None):
+        aufrufe = []
+
+        def hole():
+            aufrufe.append(1)
+            if fail:
+                raise w.StepError("instantly", fail)
+            return json.loads(json.dumps(konten))
+
+        self.clients.instantly_accounts = hole
+        return aufrufe
+
+    def test_stand_schliesst_sender_aus(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        aufrufe = self._konten_fake(["a@send-eins.example", "b@send-zwei.example"])
+        con = w.open_state(self.state_dir)
+        try:
+            text = "Sie schrieben an die E-Mail-Adresse leo@send-zwei.example."
+            self.assertEqual(w._schreiben_mails(text, self.cfg, self.clients, con), [])
+            self.assertTrue(w._own_domain("send-eins.example", self.cfg, self.clients, con))
+        finally:
+            con.close()
+        self.assertEqual(len(aufrufe), 1)
+        self.assertEqual(json.loads(self.meta("own_sender_domains")),
+                         ["send-eins.example", "send-zwei.example"])
+        self.assertIsNotNone(self.meta("own_sender_domains_at"))
+
+    def test_konten_als_dicts_mit_email_feld(self):
+        aufrufe = self._konten_fake([{"email": "a@send-eins.example"},
+                                     {"email": None}, {"x": 1},
+                                     "b@send-zwei.example", "keine-mail"])
+        con = w.open_state(self.state_dir)
+        try:
+            stand, hat = w._sender_stand(self.cfg, self.clients, con)
+        finally:
+            con.close()
+        self.assertTrue(hat)
+        self.assertEqual(stand, {"send-eins.example", "send-zwei.example"})
+        self.assertEqual(len(aufrufe), 1)
+
+    def test_zweiter_lauf_ohne_neuabruf(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        aufrufe = self._konten_fake(["a@send-eins.example"])
+        self.clients.activities = [
+            act("s1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Max Muster", "Max Muster mahnt ab.")]
+        self.clients.gemini = {"s1": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster",
+                                mails=["max@muster.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(aufrufe), 1)
+        self.clients.activities.append(
+            act("s2", "2026-11-03T10:00:00+01:00",
+                "Abmahnung: Erik Beispiel", "Erik Beispiel mahnt ab."))
+        self.clients.gemini["s2"] = gemini_fall(
+            "abmahnung", person("abmahner", name="Erik Beispiel",
+                                mails=["erik@beispiel.example"]))
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(aufrufe), 1)
+
+    def test_nach_24_stunden_neuabruf(self):
+        aufrufe = self._konten_fake(["a@send-eins.example"])
+        con = w.open_state(self.state_dir)
+        try:
+            w._sender_stand(self.cfg, self.clients, con)
+            w._sender_stand(self.cfg, self.clients, con)
+            self.assertEqual(len(aufrufe), 1)
+            spaet = w._now() + timedelta(hours=25)
+            with patch("abmahner_waechter._now", return_value=spaet):
+                w._sender_stand(self.cfg, self.clients, con)
+            self.assertEqual(len(aufrufe), 2)
+        finally:
+            con.close()
+
+    def test_fehler_mit_stand_nutzt_stand_mit_journalzeile(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_meta("own_sender_domains", json.dumps(["send-eins.example"]))
+        self.set_meta("own_sender_domains_at", "2020-01-01T00:00:00+00:00")
+        aufrufe = self._konten_fake([], fail="Instantly-Konten down")
+        con = w.open_state(self.state_dir)
+        buf = io.StringIO()
+        try:
+            with redirect_stderr(buf):
+                stand, hat = w._sender_stand(self.cfg, self.clients, con)
+                self.assertEqual(stand, {"send-eins.example"})
+                self.assertTrue(hat)
+                self.assertTrue(w._own_domain("send-eins.example", self.cfg, self.clients, con))
+                text = "Sie schrieben an die E-Mail-Adresse a@send-eins.example."
+                self.assertEqual(w._schreiben_mails(text, self.cfg, self.clients, con), [])
+        finally:
+            con.close()
+        self.assertEqual(len(aufrufe), 1)
+        zeilen = [z for z in buf.getvalue().splitlines() if "Sendedomains" in z]
+        self.assertEqual(len(zeilen), 1)
+
+    def test_heuristik_gilt_nur_ohne_stand(self):
+        aufrufe = self._konten_fake(["a@send-eins.example"])
+        con = w.open_state(self.state_dir)
+        try:
+            self.assertTrue(w._eigene_absender_domain("heeg-baeckerei.example", self.cfg))
+            w._sender_stand(self.cfg, self.clients, con)
+            self.assertFalse(w._eigene_absender_domain(
+                "heeg-baeckerei.example", self.cfg, self.clients, con))
+            self.assertTrue(w._eigene_absender_domain(
+                "send-eins.example", self.cfg, self.clients, con))
+            cfg = dict(self.cfg, OWN_SENDER_DOMAINS="versand-beispiel.example")
+            self.assertTrue(w._eigene_absender_domain(
+                "versand-beispiel.example", cfg, self.clients, con))
+            self.assertTrue(w._eigene_absender_domain(
+                "kunden-auf-knopfdruck.de", self.cfg, self.clients, con))
+        finally:
+            con.close()
+        self.assertEqual(len(aufrufe), 1)
+
+    def test_instantly_konten_http_vertrag(self):
+        urls = []
+
+        def seiten(method, url, headers=None, body=None, timeout=30):
+            urls.append(url)
+            if "starting_after" in url:
+                return 200, {"items": [{"email": "b@send-zwei.example"}]}
+            return 200, {"items": [{"email": "a@send-eins.example"}],
+                         "next_starting_after": "weiter"}
+
+        with patch("abmahner_waechter._http_json", seiten):
+            mails = w.Clients(self.cfg).instantly_accounts()
+        self.assertEqual(mails, ["a@send-eins.example", "b@send-zwei.example"])
+        self.assertEqual(len(urls), 2)
+        self.assertTrue(urls[0].endswith("/api/v2/accounts?limit=100"))
+        self.assertIn("starting_after=weiter", urls[1])
+
+        def kaputt(method, url, headers=None, body=None, timeout=30):
+            return 500, {}
+
+        with patch("abmahner_waechter._http_json", kaputt):
+            with self.assertRaises(w.StepError) as ctx:
+                w.Clients(self.cfg).instantly_accounts()
+        self.assertEqual(ctx.exception.step, "instantly")
 
 
 if __name__ == "__main__":

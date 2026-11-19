@@ -47,6 +47,7 @@ function deleteExpression(videos) {
 const READY_EXPR = `JSON.stringify({ origin: location.origin, ready: document.readyState })`;
 
 // Meldet nur, ob ein Dashboard-Token da und gültig ist; das Token selbst nie.
+// Dazu Origin und Passwortfeld, um eine sichtbare Anmeldeseite zu erkennen.
 const LOGIN_EXPR = `(() => {
   const key = Object.keys(localStorage).find((k) => k.includes('auth0spajs') && k.includes('dashboard'));
   let expiresAt = null;
@@ -56,7 +57,11 @@ const LOGIN_EXPR = `(() => {
     const inBody = entry && entry.body && typeof entry.body.expiresAt === 'number' ? entry.body.expiresAt : null;
     expiresAt = top ?? inBody;
   } catch { expiresAt = null; }
-  return JSON.stringify({ hasToken: key != null, expiresAt });
+  let origin = null;
+  try { origin = location.origin; } catch { origin = null; }
+  let passwordField = false;
+  try { passwordField = !!document.querySelector('input[type=password]'); } catch { passwordField = false; }
+  return JSON.stringify({ hasToken: key != null, expiresAt, origin, passwordField });
 })()`;
 
 const RELOAD_EXPR = `(() => { location.reload(); return JSON.stringify('reloaded'); })()`;
@@ -91,10 +96,26 @@ async function waitForReady(WSClass, debuggerUrl, waitMs, pollMs) {
   const deadline = Date.now() + waitMs;
   for (;;) {
     const state = await evaluateTab(WSClass, debuggerUrl, READY_EXPR);
-    if (state?.origin === READY_ORIGIN && state?.ready === 'complete') return;
+    if (state?.ready === 'complete') return { origin: state?.origin };
     if (Date.now() >= deadline) throw new Error('Tab wurde nicht bereit');
     await new Promise((r) => setTimeout(r, pollMs));
   }
+}
+
+// Die Seite erneuert einen abgelaufenen Token selbst; bis waitMs abwarten.
+async function waitForLogin(WSClass, debuggerUrl, waitMs = 30000, pollMs = 500, nowMs = Date.now()) {
+  const deadline = Date.now() + waitMs;
+  let login = null;
+  for (;;) {
+    login = await evaluateTab(WSClass, debuggerUrl, LOGIN_EXPR);
+    if (tokenOk(login, nowMs)) return login;
+    if (Date.now() >= deadline) return login;
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
+function isLoginPage(login) {
+  return login?.origin !== READY_ORIGIN || login?.passwordField === true;
 }
 
 async function checkIdleLogin({ parts, execFn, fetchFn, WS, cdp, waitMs, pollMs, settleMs, loginStatePath, nowMs, fsOps, log, err }) {
@@ -135,11 +156,11 @@ async function checkIdleLogin({ parts, execFn, fetchFn, WS, cdp, waitMs, pollMs,
   try {
     await waitForReady(WS, tab.webSocketDebuggerUrl, waitMs, pollMs);
     await new Promise((r) => setTimeout(r, settleMs));
-    login = await evaluateTab(WS, tab.webSocketDebuggerUrl, LOGIN_EXPR);
+    login = await waitForLogin(WS, tab.webSocketDebuggerUrl, waitMs, pollMs, nowMs);
     if (!tokenOk(login, nowMs)) {
       await evaluateTab(WS, tab.webSocketDebuggerUrl, RELOAD_EXPR);
       await waitForReady(WS, tab.webSocketDebuggerUrl, waitMs, pollMs);
-      login = await evaluateTab(WS, tab.webSocketDebuggerUrl, LOGIN_EXPR);
+      login = await waitForLogin(WS, tab.webSocketDebuggerUrl, waitMs, pollMs, nowMs);
     }
   } catch (error) {
     err(`pitchlane_delete: Login-Prüfung scheiterte (${error.message})`);
@@ -158,6 +179,10 @@ async function checkIdleLogin({ parts, execFn, fetchFn, WS, cdp, waitMs, pollMs,
     err(`pitchlane_delete: Login-Stempel scheiterte (${error.message})`);
   }
   if (!tokenOk(login, nowMs)) {
+    if (!isLoginPage(login)) {
+      err('pitchlane_delete: Token nicht erneuert, keine Anmeldeseite – nächster Lauf versucht es erneut');
+      return 0;
+    }
     const done = await execFn([...parts, 'air-login-fehlt']);
     if (done.code !== 0) {
       err(`pitchlane_delete: air-login-fehlt scheiterte (Code ${done.code})`);
@@ -235,12 +260,16 @@ export async function runJobs({ ssh, cdp = 'http://127.0.0.1:9222', execFn = def
   }
   try {
     await waitForReady(WS, tab.webSocketDebuggerUrl, waitMs, pollMs);
-    let login = await evaluateTab(WS, tab.webSocketDebuggerUrl, LOGIN_EXPR);
+    let login = await waitForLogin(WS, tab.webSocketDebuggerUrl, waitMs, pollMs, nowMs);
     if (!tokenOk(login, nowMs)) {
       await evaluateTab(WS, tab.webSocketDebuggerUrl, RELOAD_EXPR);
       await waitForReady(WS, tab.webSocketDebuggerUrl, waitMs, pollMs);
-      login = await evaluateTab(WS, tab.webSocketDebuggerUrl, LOGIN_EXPR);
+      login = await waitForLogin(WS, tab.webSocketDebuggerUrl, waitMs, pollMs, nowMs);
       if (!tokenOk(login, nowMs)) {
+        if (!isLoginPage(login)) {
+          err('pitchlane_delete: Token nicht erneuert, keine Anmeldeseite – nächster Lauf versucht es erneut');
+          return 1;
+        }
         const done = await execFn([...parts, 'air-login-fehlt']);
         if (done.code !== 0) {
           err(`pitchlane_delete: air-login-fehlt scheiterte (Code ${done.code})`);

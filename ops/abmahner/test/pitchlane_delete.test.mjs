@@ -27,8 +27,13 @@ function fakeLocalStorage(entries) {
 }
 
 // Wertet den echten LOGIN_EXPR aus dem Produktionscode gegen den Fixture-Speicher aus.
-function evalLoginExpr(expr, entries) {
-  return new Function('localStorage', `return ${expr};`)(fakeLocalStorage(entries));
+// origin/passwordField steuern, ob die Attrappe eine Anmeldeseite zeigt.
+function evalLoginExpr(expr, entries, { origin = 'https://app.pitchlane.com', passwordField = false } = {}) {
+  return new Function('localStorage', 'location', 'document', `return ${expr};`)(
+    fakeLocalStorage(entries),
+    { origin },
+    { querySelector: () => (passwordField ? {} : null) },
+  );
 }
 
 function fakeExec({ exported, failReport = false }) {
@@ -77,9 +82,7 @@ function fakeWSClass({ page = null, failConnect = false } = {}) {
       sent.push(msg);
       const expr = msg.params?.expression ?? '';
       let value;
-      if (expr.includes('location.origin')) {
-        value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
-      } else if (expr.includes('location.reload')) {
+      if (expr.includes('location.reload')) {
         value = JSON.stringify('reloaded');
       } else if (expr.includes('/api/videos/')) {
         if (!page) {
@@ -94,6 +97,8 @@ function fakeWSClass({ page = null, failConnect = false } = {}) {
         }
       } else if (expr.includes('auth0spajs')) {
         value = evalLoginExpr(expr, !page ? {} : auth0Store(Math.floor(Date.now() / 1000) + 3600));
+      } else if (expr.includes('location.origin')) {
+        value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
       } else if (!page) {
         value = JSON.stringify({ error: 'not-logged-in' });
       } else if (page.throw) {
@@ -204,7 +209,7 @@ test('ohne Login nichts löschen und Exit ungleich 0', async () => {
   const { fetchFn, calls: web } = fakeFetch();
   const WS = fakeWSClass({ page: null });
   const out = logger();
-  const code = await runJobs({ ssh: 'ssh fake queue', execFn, fetchFn, WS, ...out });
+  const code = await runJobs({ ssh: 'ssh fake queue', execFn, fetchFn, WS, waitMs: 100, pollMs: 5, ...out });
   assert.notEqual(code, 0);
   assert.ok(web.some((c) => c.url.includes('/json/close/tab-1')));
   assert.ok(!calls.some((c) => lastCmd(c) === 'queue-report'));
@@ -241,13 +246,7 @@ function fakeWSReady({ readyAfter = 1, neverReady = false, page = null } = {}) {
       sent.push(msg);
       const expr = msg.params?.expression ?? '';
       let value;
-      if (expr.includes('location.origin')) {
-        polls += 1;
-        const ready = !neverReady && polls >= readyAfter;
-        value = JSON.stringify(ready
-          ? { origin: 'https://app.pitchlane.com', ready: 'complete' }
-          : { origin: 'https://app.pitchlane.com', ready: 'loading' });
-      } else if (expr.includes('location.reload')) {
+      if (expr.includes('location.reload')) {
         value = JSON.stringify('reloaded');
       } else if (expr.includes('/api/videos/')) {
         if (!page) {
@@ -258,6 +257,12 @@ function fakeWSReady({ readyAfter = 1, neverReady = false, page = null } = {}) {
         }
       } else if (expr.includes('auth0spajs')) {
         value = evalLoginExpr(expr, !page ? {} : auth0Store(Math.floor(Date.now() / 1000) + 3600));
+      } else if (expr.includes('location.origin')) {
+        polls += 1;
+        const ready = !neverReady && polls >= readyAfter;
+        value = JSON.stringify(ready
+          ? { origin: 'https://app.pitchlane.com', ready: 'complete' }
+          : { origin: 'https://app.pitchlane.com', ready: 'loading' });
       } else if (!page) {
         value = JSON.stringify({ error: 'not-logged-in' });
       } else {
@@ -346,10 +351,10 @@ function fakeWSLogin({ login }) {
       sent.push(msg);
       const expr = msg.params?.expression ?? '';
       let value;
-      if (expr.includes('location.origin')) {
-        value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
-      } else if (expr.includes('auth0spajs')) {
+      if (expr.includes('auth0spajs')) {
         value = evalLoginExpr(expr, login);
+      } else if (expr.includes('location.origin')) {
+        value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
       } else {
         throw new Error(`unerwarteter Ausdruck: ${expr.slice(0, 60)}`);
       }
@@ -391,7 +396,7 @@ test('A1j: fehlender Login ruft air-login-fehlt und schließt Tab', async () => 
   const { execFn, calls } = fakeExecArgv({ exported: [] });
   const { fetchFn, calls: web } = fakeFetch();
   const ausgeloggt = auth0Store(null);
-  const WS = fakeWSIdleLogin({ logins: [ausgeloggt, ausgeloggt] });
+  const WS = fakeWSIdleLogin({ logins: [ausgeloggt, ausgeloggt], origin: 'https://login.auth0.com' });
   const fs = memFs();
   const out = logger();
   const code = await runJobs({
@@ -410,7 +415,7 @@ test('A1j: abgelaufenes Token gilt als abgemeldet', async () => {
   const { execFn, calls } = fakeExecArgv({ exported: [] });
   const { fetchFn } = fakeFetch();
   const abgelaufen = auth0Store(Math.floor(NOW / 1000) - 10);
-  const WS = fakeWSIdleLogin({ logins: [abgelaufen, abgelaufen] });
+  const WS = fakeWSIdleLogin({ logins: [abgelaufen, abgelaufen], origin: 'https://login.auth0.com' });
   const fs = memFs();
   const out = logger();
   const code = await runJobs({
@@ -453,10 +458,11 @@ function fakeExecA1l({ exported }) {
   return { execFn, calls };
 }
 
-function fakeWSDeleteLogin({ logins, page }) {
+function fakeWSDeleteLogin({ logins, page, origin, passwordField }) {
   const sent = [];
   let idx = 0;
   let reloaded = false;
+  const nextLogin = () => (typeof logins === 'function' ? logins(idx++, reloaded) : logins[Math.min(idx++, logins.length - 1)]);
   return class FakeWS {
     static sent = sent;
     static wasReloaded() { return reloaded; }
@@ -469,16 +475,16 @@ function fakeWSDeleteLogin({ logins, page }) {
       sent.push(msg);
       const expr = msg.params?.expression ?? '';
       let value;
-      if (expr.includes('location.origin')) {
-        value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
-      } else if (expr.includes('location.reload')) {
+      if (expr.includes('location.reload')) {
         reloaded = true;
         value = JSON.stringify('reloaded');
       } else if (expr.includes('/api/videos/')) {
         const ids = JSON.parse(expr.match(/for \(const id of (\[.*?\])\)/s)[1]);
         value = JSON.stringify({ results: page(ids) });
       } else if (expr.includes('auth0spajs')) {
-        value = evalLoginExpr(expr, logins[Math.min(idx++, logins.length - 1)]);
+        value = evalLoginExpr(expr, nextLogin(), { origin, passwordField });
+      } else if (expr.includes('location.origin')) {
+        value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
       } else {
         throw new Error(`unerwartet: ${expr.slice(0, 60)}`);
       }
@@ -495,7 +501,7 @@ test('A1l: abgelaufenes Token lädt neu und löscht danach', async () => {
   const expired = auth0Store(Math.floor(NOW / 1000) + 30);
   const fresh = auth0Store(Math.floor(NOW / 1000) + 3600);
   const seen = [];
-  const WS = fakeWSDeleteLogin({ logins: [expired, fresh], page: (ids) => { seen.push(...ids); return ids.map((video) => ({ video, status: 200, body: 'OK' })); } });
+  const WS = fakeWSDeleteLogin({ logins: (i, reloaded) => (reloaded ? fresh : expired), page: (ids) => { seen.push(...ids); return ids.map((video) => ({ video, status: 200, body: 'OK' })); } });
   const out = logger();
   const code = await runJobs({ ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, nowMs: NOW, waitMs: 100, pollMs: 5, ...out });
   assert.equal(code, 0);
@@ -512,7 +518,7 @@ test('A1l: weiterhin abgelaufen meldet air-login-fehlt ohne Löschung', async ()
   const { fetchFn, calls: web } = fakeFetch();
   const expired = auth0Store(Math.floor(NOW / 1000) - 10);
   let deleted = 0;
-  const WS = fakeWSDeleteLogin({ logins: [expired, expired], page: (ids) => { deleted += ids.length; return []; } });
+  const WS = fakeWSDeleteLogin({ logins: [expired, expired], page: (ids) => { deleted += ids.length; return []; }, origin: 'https://login.auth0.com' });
   const out = logger();
   const code = await runJobs({ ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, nowMs: NOW, waitMs: 100, pollMs: 5, ...out });
   assert.notEqual(code, 0);
@@ -551,10 +557,11 @@ test('A1l: CDP-unerreichbar bei Login-Prüfung meldet air-chrome-fehlt', async (
 // A1m: Idle-Login-Prüfung mit Reload (Live-Fall: gespeichertes Token
 // abgelaufen, nach Reload 124 min gültig → keine Meldung).
 
-function fakeWSIdleLogin({ logins }) {
+function fakeWSIdleLogin({ logins, origin, passwordField }) {
   const sent = [];
   let idx = 0;
   let reloaded = false;
+  const nextLogin = () => (typeof logins === 'function' ? logins(idx++, reloaded) : logins[Math.min(idx++, logins.length - 1)]);
   return class FakeWS {
     static sent = sent;
     static wasReloaded() { return reloaded; }
@@ -567,13 +574,13 @@ function fakeWSIdleLogin({ logins }) {
       sent.push(msg);
       const expr = msg.params?.expression ?? '';
       let value;
-      if (expr.includes('location.origin')) {
-        value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
-      } else if (expr.includes('location.reload')) {
+      if (expr.includes('location.reload')) {
         reloaded = true;
         value = JSON.stringify('reloaded');
       } else if (expr.includes('auth0spajs')) {
-        value = evalLoginExpr(expr, logins[Math.min(idx++, logins.length - 1)]);
+        value = evalLoginExpr(expr, nextLogin(), { origin, passwordField });
+      } else if (expr.includes('location.origin')) {
+        value = JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' });
       } else {
         throw new Error(`unerwarteter Ausdruck: ${expr.slice(0, 60)}`);
       }
@@ -588,7 +595,7 @@ test('A1m: abgelaufenes Token lädt neu und meldet nichts bei frischem Token', a
   const { fetchFn, calls: web } = fakeFetch();
   const expired = auth0Store(Math.floor(NOW / 1000) - 10);
   const fresh = auth0Store(Math.floor(NOW / 1000) + 7440);
-  const WS = fakeWSIdleLogin({ logins: [expired, fresh] });
+  const WS = fakeWSIdleLogin({ logins: (i, reloaded) => (reloaded ? fresh : expired) });
   const fs = memFs();
   const out = logger();
   const code = await runJobs({
@@ -623,7 +630,7 @@ test('A1t: abgelaufenes Token lädt neu und meldet nichts bei frischem Token', a
   const { fetchFn } = fakeFetch();
   const expired = auth0Store(Math.floor(NOW / 1000) - 10);
   const fresh = auth0Store(Math.floor(NOW / 1000) + 12 * 3600);
-  const WS = fakeWSIdleLogin({ logins: [expired, fresh] });
+  const WS = fakeWSIdleLogin({ logins: (i, reloaded) => (reloaded ? fresh : expired) });
   const fs = memFs();
   const out = logger();
   const code = await runJobs({
@@ -640,7 +647,7 @@ test('A1t: weiterhin abgelaufen meldet air-login-fehlt ohne Löschung', async ()
   const { fetchFn } = fakeFetch();
   const expired = auth0Store(Math.floor(NOW / 1000) - 10);
   let deleted = 0;
-  const WS = fakeWSDeleteLogin({ logins: [expired, expired], page: (ids) => { deleted += ids.length; return []; } });
+  const WS = fakeWSDeleteLogin({ logins: [expired, expired], page: (ids) => { deleted += ids.length; return []; }, origin: 'https://login.auth0.com' });
   const out = logger();
   const code = await runJobs({ ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, nowMs: NOW, waitMs: 100, pollMs: 5, ...out });
   assert.notEqual(code, 0);
@@ -652,7 +659,7 @@ test('A1t: weiterhin abgelaufen meldet air-login-fehlt ohne Löschung', async ()
 test('A1t: fehlender Eintrag meldet air-login-fehlt', async () => {
   const { execFn, calls } = fakeExecA1l({ exported: [] });
   const { fetchFn } = fakeFetch();
-  const WS = fakeWSIdleLogin({ logins: [auth0Store(null), auth0Store(null)] });
+  const WS = fakeWSIdleLogin({ logins: [auth0Store(null), auth0Store(null)], origin: 'https://login.auth0.com' });
   const fs = memFs();
   const out = logger();
   const code = await runJobs({
@@ -660,4 +667,94 @@ test('A1t: fehlender Eintrag meldet air-login-fehlt', async () => {
   });
   assert.notEqual(code, 0);
   assert.ok(calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+});
+
+// Login-Erkennung ohne Fehlalarm (19.11.2026): Die Seite erneuert einen
+// abgelaufenen Token selbst; erst eine sichtbare Anmeldeseite meldet.
+
+test('Token erneuert sich: 3× abgelaufen, dann gültig – kein air-login-fehlt, Löschungen laufen', async () => {
+  const jobs = [{ id: 1, video: 'AbC1234567-_XY', campaign: 'c1', shortId: 's1' }];
+  const { execFn, calls } = fakeExecA1l({ exported: jobs });
+  const { fetchFn } = fakeFetch();
+  const expired = auth0Store(Math.floor(NOW / 1000) - 10);
+  const fresh = auth0Store(Math.floor(NOW / 1000) + 3600);
+  let queries = 0;
+  const seen = [];
+  const WS = fakeWSDeleteLogin({
+    logins: (i) => { queries = i + 1; return i < 3 ? expired : fresh; },
+    page: (ids) => { seen.push(...ids); return ids.map((video) => ({ video, status: 200, body: 'OK' })); },
+  });
+  const out = logger();
+  const code = await runJobs({ ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, nowMs: NOW, waitMs: 500, pollMs: 5, ...out });
+  assert.equal(code, 0);
+  assert.ok(queries >= 4);
+  assert.ok(!WS.wasReloaded());
+  assert.deepEqual(seen, ['AbC1234567-_XY']);
+  assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+  assert.ok(calls.some((c) => c.argv[c.argv.length - 1] === 'queue-report'));
+});
+
+test('Token bleibt abgelaufen, keine Anmeldeseite: still, stderr-Zeile, Exit 1, keine Löschung', async () => {
+  const jobs = [{ id: 1, video: 'AbC1234567-_XY', campaign: 'c1', shortId: 's1' }];
+  const { execFn, calls } = fakeExecA1l({ exported: jobs });
+  const { fetchFn } = fakeFetch();
+  const expired = auth0Store(Math.floor(NOW / 1000) - 10);
+  let deleted = 0;
+  const WS = fakeWSDeleteLogin({ logins: [expired], page: (ids) => { deleted += ids.length; return []; } });
+  const logs = [];
+  const errs = [];
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, nowMs: NOW, waitMs: 100, pollMs: 5,
+    log: (v) => logs.push(String(v)), err: (v) => errs.push(String(v)),
+  });
+  assert.notEqual(code, 0);
+  assert.equal(deleted, 0);
+  assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+  assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'queue-report'));
+  assert.ok(errs.some((l) => l === 'pitchlane_delete: Token nicht erneuert, keine Anmeldeseite – nächster Lauf versucht es erneut'));
+});
+
+test('Leerlauf: Anmeldeseite auf anderer Origin meldet air-login-fehlt', async () => {
+  const { execFn, calls } = fakeExecA1l({ exported: [] });
+  const { fetchFn } = fakeFetch();
+  const expired = auth0Store(Math.floor(NOW / 1000) - 10);
+  const WS = fakeWSIdleLogin({ logins: [expired], origin: 'https://login.auth0.com' });
+  const fs = memFs();
+  const out = logger();
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, settleMs: 1, waitMs: 100, pollMs: 5, ...out,
+  });
+  assert.notEqual(code, 0);
+  assert.ok(calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+});
+
+test('Job: Anmeldeseite mit Passwortfeld meldet air-login-fehlt', async () => {
+  const jobs = [{ id: 1, video: 'AbC1234567-_XY', campaign: 'c1', shortId: 's1' }];
+  const { execFn, calls } = fakeExecA1l({ exported: jobs });
+  const { fetchFn } = fakeFetch();
+  const expired = auth0Store(Math.floor(NOW / 1000) - 10);
+  let deleted = 0;
+  const WS = fakeWSDeleteLogin({ logins: [expired], page: (ids) => { deleted += ids.length; return []; }, passwordField: true });
+  const out = logger();
+  const code = await runJobs({ ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, nowMs: NOW, waitMs: 100, pollMs: 5, ...out });
+  assert.notEqual(code, 0);
+  assert.equal(deleted, 0);
+  assert.ok(calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+});
+
+test('Leerlauf: Token bleibt abgelaufen, keine Anmeldeseite – still, stderr-Zeile, Exit 0', async () => {
+  const { execFn, calls } = fakeExecA1l({ exported: [] });
+  const { fetchFn } = fakeFetch();
+  const expired = auth0Store(Math.floor(NOW / 1000) - 10);
+  const WS = fakeWSIdleLogin({ logins: [expired] });
+  const fs = memFs();
+  const logs = [];
+  const errs = [];
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, settleMs: 1, waitMs: 100, pollMs: 5,
+    log: (v) => logs.push(String(v)), err: (v) => errs.push(String(v)),
+  });
+  assert.equal(code, 0);
+  assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+  assert.ok(errs.some((l) => l === 'pitchlane_delete: Token nicht erneuert, keine Anmeldeseite – nächster Lauf versucht es erneut'));
 });

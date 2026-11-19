@@ -3310,29 +3310,66 @@ def _betreff_firma_anwenden(subject, persons):
             person["firma"] = firma
 
 
-def _schreiben_mails(text):
-    """Belegte Mails aus dem Schreiben als [(mail, name|None)]."""
+def _eigene_absender_domain(domain, cfg=None):
+    """True für unsere Sende-Domains (Heuristik + OWN_SENDER_DOMAINS)."""
+    d = (domain or "").strip().lower()
+    if not d:
+        return False
+    norm = re.sub(r"[^a-z0-9]+", " ", d)
+    # shortcut: Heuristik statt vollständiger Absenderliste (wächst laufend);
+    # bei Treffer auf Gegner-Domain Exact-Liste OWN_SENDER_DOMAINS pflegen.
+    if "heeg" in norm.split() or "agentur consulting" in norm \
+            or "agenturconsulting" in norm.replace(" ", ""):
+        return True
+    extra = (cfg or {}).get("OWN_SENDER_DOMAINS") or ""
+    if isinstance(extra, str):
+        sender = {_norm_domain(t) for t in extra.split(",")} - {""}
+        if d in sender or any(d.endswith("." + s) for s in sender):
+            return True
+    return False
+
+
+def _absender_im_satz(text, pos):
+    """True, wenn vor pos im selben Satz eine Absenderangabe steht."""
+    anfang = max([text.rfind(c, 0, pos) for c in ".!?\n"]) + 1
+    seg = text[anfang:pos].lower()
+    return "absender" in seg or "von der adresse" in seg or "von:" in seg
+
+
+def _schreiben_mails(text, cfg=None):
+    """Belegte Mails aus dem Schreiben als [(mail, name|None)] (ohne Absenderadressen)."""
+    text = text or ""
     gefunden = []
-    for muster in (SCHREIBEN_AN_DIE_RE, SCHREIBEN_AN_MEINE_RE):
-        for mail in muster.findall(text or ""):
-            mail = mail.lower()
-            if mail not in [m for m, _ in gefunden]:
-                gefunden.append((mail, None))
-    for name, mail, strasse, _plz, _ort in SCHREIBEN_SIGNATUR_RE.findall(text or ""):
+
+    def nimm(pos, mail, name=None):
         mail = mail.lower()
+        if any(mail == m for m, _ in gefunden):
+            return
+        if _absender_im_satz(text, pos):
+            return  # Absenderadresse im selben Satz genannt: nie Beleg
+        if _eigene_absender_domain(mail.rsplit("@", 1)[1], cfg):
+            return
+        gefunden.append((mail, name))
+
+    for muster in (SCHREIBEN_AN_DIE_RE, SCHREIBEN_AN_MEINE_RE):
+        for treffer in muster.finditer(text):
+            nimm(treffer.start(1), treffer.group(1))
+    for treffer in SCHREIBEN_SIGNATUR_RE.finditer(text):
+        name, mail, strasse = treffer.group(1), treffer.group(2), treffer.group(3)
+        zeilen = [z.strip().rstrip(",").strip() for z in name.splitlines()]
+        name = next((z for z in reversed(zeilen) if z), name.strip())
         if not any(ch.isdigit() for ch in strasse):
             continue  # Straße ohne Hausnummer: keine Unterschrift
         worte = [t for t in _words(name) if len(t) > 1 and t not in TITLE_TOKENS]
         if len(worte) < 2:
             continue  # Name zu kurz
-        if mail not in [m for m, _ in gefunden]:
-            gefunden.append((mail, name.strip()))
+        nimm(treffer.start(2), mail, name)
     return gefunden
 
 
-def _schreiben_mails_anwenden(text, persons):
+def _schreiben_mails_anwenden(text, persons, cfg=None):
     """Schreiben-Mails an die Partei hängen (Unterschrift nur bei Namensmatch)."""
-    belege = _schreiben_mails(text)
+    belege = _schreiben_mails(text, cfg)
     if not belege or not persons:
         return
     for mail, name in belege:
@@ -3361,8 +3398,8 @@ def _mandant_sauber(roh):
     s = (roh or "").strip().rstrip(".").strip()
     if " ./. " in s:
         s = s.split(" ./. ", 1)[0].strip()
-    if s.count(",") > 1:
-        s = s.split(",", 1)[0].strip()
+    if "," in s:
+        s = s.split(",", 1)[0].strip()  # Schnitt am nächsten Komma
     s = s.rstrip(".").strip()
     if not s or len(s) > 80:
         return ""
@@ -3658,7 +3695,7 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
         partei = _partei_aus_betreff(activity.get("subject"))
         if partei:
             persons = [{"name": partei, "firma": "", "mails": [], "domains": []}]
-    _schreiben_mails_anwenden(text, persons)
+    _schreiben_mails_anwenden(text, persons, cfg)
     if not persons:
         anlass = _rueckfall_anlass(activity, cfg, con, text)
         if anlass and not dry_run:

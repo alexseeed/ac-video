@@ -11159,17 +11159,18 @@ class A1ttKanzleiVertreter(Base):
 
     def test_ausgeschlossene_domain_mit_mandant(self):
         code = self._run(
-            "ttk4", person("abmahner", firma="Cyfire",
-                           mails=["kanzlei@cyfire.de"], domains=["cyfire.de"]),
+            "ttk4", person("abmahner", firma="Muster Rechtsanwaltsgesellschaft mbH",
+                           mails=["kanzlei@muster-kanzlei.example"],
+                           domains=["muster-kanzlei.example"]),
             f"Mandant: Max Muster\n{self.SIGNATUR}")
         self.assertEqual(code, 0)
         self.assertEqual(sorted(self.clients.blocked),
                          ["max@muster-k.example", "muster-k.example"])
         for alarm in self.clients.alerts:
-            self.assertNotIn("Cyfire", alarm)
-            self.assertNotIn("cyfire", alarm)
+            self.assertNotIn("Rechtsanwaltsgesellschaft", alarm)
+            self.assertNotIn("kanzlei", alarm)
         self.assertIn("max muster", self._normen())
-        self.assertFalse(any("cyfire" in n for n in self._normen()))
+        self.assertFalse(any("kanzlei" in n or "rechtsanwalt" in n for n in self._normen()))
 
     def test_kanzlei_ohne_mandant_keine_kanzlei_frage(self):
         code = self._run(
@@ -11373,6 +11374,64 @@ class A1ttActivityLink(Base):
                                        "subject": "Abmahnung"})
         self.assertTrue(gift.endswith(base))
         self.assertNotIn("#activity-", gift)
+
+
+class A1tt2SchreibenBelege(Base):
+    """A1tt-2: saubere Namen/Mandanten, Absenderadressen nie Beleg. Nur Platzhalter."""
+
+    def test_signatur_name_ist_letzte_zeile(self):
+        text = ("Bitte korrespondieren Sie ab sofort ausschließlich mit meinen Anwälten.\n"
+                "Mit freundlichen Grüßen\n"
+                "Max Muster,\n"
+                "max@muster.example, Musterweg 12, 12345, Musterstadt")
+        self.assertEqual(w._schreiben_mails(text), [("max@muster.example", "Max Muster")])
+
+    def test_mandant_schnitt_am_komma(self):
+        self.assertEqual(w._mandant_aus_text(
+            "Im Auftrag und Namen unseres Mandanten, Max Muster, "
+            "übermitteln wir Ihnen die folgende Erklärung."), "Max Muster")
+
+    def test_absenderadresse_im_satz_ist_kein_beleg(self):
+        text = ("Ihr Unternehmen hat von der Absenderadresse "
+                "a.muster@muster-consulting-buero.example am 12.01.2026 eine E-Mail "
+                "an meine Ihnen bekannte E-Mail-Adresse gesendet.\n"
+                "Mit freundlichen Grüßen\n"
+                "Max Muster, max@muster.example, Musterweg 12, 12345, Musterstadt")
+        self.assertEqual([m for m, _ in w._schreiben_mails(text)], ["max@muster.example"])
+
+    def test_absender_praefix_verwirft_beleg(self):
+        self.assertEqual(w._schreiben_mails(
+            "Absender: Max Muster, max@muster.example, Musterweg 1, 12345, Musterstadt"), [])
+
+    def test_heeg_domain_an_belegposition_verworfen(self):
+        self.assertEqual(w._schreiben_mails(
+            "Sie schrieben an die E-Mail-Adresse leo@heeg-test.example."), [])
+        self.assertEqual(w._schreiben_mails(
+            "Die Nachricht von der Absenderadresse x@heeg-test.example "
+            "ging an die E-Mail-Adresse max@muster.example."),
+            [("max@muster.example", None)])
+
+    def test_own_sender_domains_gilt(self):
+        text = "Sie schrieben an die E-Mail-Adresse leo@versand-beispiel.example."
+        self.assertEqual(w._schreiben_mails(text, {"OWN_SENDER_DOMAINS": "versand-beispiel.example"}), [])
+        self.assertEqual(w._schreiben_mails(text), [("leo@versand-beispiel.example", None)])
+
+    def test_lauf_absenderadresse_wird_nicht_gesperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("tt21", "2026-11-02T10:00:00+01:00", "Abmahnung: Max Muster",
+                "Ihr Unternehmen hat von der Absenderadresse "
+                "a.muster@muster-consulting-buero.example am 12.01.2026 eine E-Mail "
+                "an meine Ihnen bekannte E-Mail-Adresse gesendet.\n"
+                "Mit freundlichen Grüßen\n"
+                "Max Muster, max@muster.example, Musterweg 12, 12345, Musterstadt")]
+        self.clients.gemini = {"tt21": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["max@muster.example", "muster.example"])
+        self.assertEqual(self.clients.alerts, [])
 
 
 if __name__ == "__main__":

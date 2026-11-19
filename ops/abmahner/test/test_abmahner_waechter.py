@@ -11581,5 +11581,43 @@ class A1tt3Sendedomains(Base):
         self.assertEqual(ctx.exception.step, "instantly")
 
 
+class A1tt4NameDrehen(Base):
+    """A1tt-4: „Nachname, Vorname“ einheitlich drehen. Nur Platzhalter."""
+
+    def test_mandant_kommaform_gedreht(self):
+        self.assertEqual(w._mandant_aus_text("Mandant: Muster, Max"), "Max Muster")
+
+    def test_mandant_ohne_komma_unveraendert(self):
+        self.assertEqual(w._mandant_aus_text("Mandant: Max Muster"), "Max Muster")
+
+    def test_mandant_mehrteilig_mit_partikel(self):
+        self.assertEqual(w._mandant_aus_text("Mandant: von Muster, Max Peter"),
+                         "Max Peter von Muster")
+
+    def test_betreff_kommaform_mit_praefix(self):
+        for betreff in (
+                "26/00001, Heeg Consulting GmbH ./. Muster, Max Unterlassung u.a.",
+                "WG: 26/00001, Heeg Consulting GmbH ./. Muster, Max Unterlassung u.a."):
+            with self.subTest(betreff=betreff):
+                self.assertEqual(w._partei_aus_betreff(betreff), "Max Muster")
+
+    def test_betreff_bindestrich_nachname(self):
+        self.assertEqual(w._partei_aus_betreff(
+            "26/00002, Heeg Consulting GmbH ./. Muster-Beispiel, Erika wg. Unterlassung u.a."),
+            "Erika Muster-Beispiel")
+
+    def test_mandant_firma_mit_ort_nicht_gedreht(self):
+        self.assertEqual(w._mandant_aus_text("Mandant: Muster GmbH, Berlin"), "Muster GmbH")
+
+    def test_betreff_firma_nicht_gedreht(self):
+        self.assertEqual(w._partei_aus_betreff(
+            "26/00003, Heeg Consulting GmbH ./. Muster Web UG, Musterstadt Forderung"),
+            "Muster Web UG")
+
+    def test_mandantin_mit_anschrift_gedreht(self):
+        self.assertEqual(w._mandant_aus_text(
+            "Mandantin: Muster, Erika, Musterweg 1, 12345 Musterstadt"), "Erika Muster")
+
+
 if __name__ == "__main__":
     unittest.main()

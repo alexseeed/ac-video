@@ -3355,6 +3355,46 @@ BETREFF_PARTEI_RE = re.compile(
     r"^[^,]+,\s*Heeg\s+Consulting\s+GmbH\s*\./\.\s*([^,]+?),\s*(.+)$", re.I)
 BETREFF_REST_STOPP = frozenset({"unterlassung", "u", "a", "ua", "u.a", "wg", "wegen",
                                 "forderung"})
+_NAME_ORT = frozenset({"berlin", "hamburg", "muenchen", "koeln", "frankfurt"})
+_NAME_FIRMA_EXTRA_RE = re.compile(r"\b(ltd|limited|mbh)\b", re.I)
+
+
+def _name_drehen(roh):
+    """„Nachname, Vornamen Rest“ → „Vornamen Nachname“, sonst Teil vor dem Komma.
+
+    Vornamen: 1–3 Wörter, nur Buchstaben/Bindestrich. Firma, Ort oder
+    Anschrift nach dem Komma: nicht drehen.
+    """
+    s = (roh or "").strip()
+    if "," not in s:
+        return s
+    nachname, _, rest = s.partition(",")
+    nachname = nachname.strip()
+    if len(nachname) < 2 or any(ch.isdigit() for ch in nachname):
+        return nachname
+    low = nachname.lower()
+    if not (low.startswith(("von ", "van ", "de ", "der ")) or nachname[:1].isupper()):
+        return nachname
+    if LEGAL_FORMS.search(nachname) or _NAME_FIRMA_EXTRA_RE.search(nachname) \
+            or _ist_firmenname(nachname):
+        return nachname
+    vornamen = []
+    for wort in rest.split(",", 1)[0].split():
+        sauber = wort.strip(".,;:!?()\"'“”„")
+        klein = sauber.lower()
+        if not klein:
+            continue
+        if klein in BETREFF_REST_STOPP or klein.startswith(("unterlass", "forderung")) \
+                or any(ch.isdigit() for ch in klein) or _falte(klein) in _NAME_ORT:
+            break
+        vornamen.append(sauber)
+    if not 1 <= len(vornamen) <= 3:
+        return nachname
+    for wort in vornamen:
+        if len(wort) < 2 or not wort[:1].isupper() \
+                or not all(ch.isalpha() or ch == "-" for ch in wort):
+            return nachname
+    return f"{' '.join(vornamen)} {nachname}"
 
 
 def _partei_aus_betreff(subject):
@@ -3364,28 +3404,13 @@ def _partei_aus_betreff(subject):
         return ""
     nachname = treffer.group(1).strip()
     rest = treffer.group(2).strip()
-    if len(nachname) < 2 or any(ch.isdigit() for ch in nachname):
-        return ""
-    low = nachname.lower()
-    if low.startswith(("von ", "van ", "de ", "der ")):
-        pass
-    elif not nachname[:1].isupper():
-        return ""
-    vornamen = []
-    for wort in rest.split():
-        sauber = wort.strip(".,;:!?()\"'“”„").lower()
-        if not sauber:
-            continue
-        if sauber in BETREFF_REST_STOPP or sauber.startswith("unterlass") \
-                or sauber.startswith("forderung"):
-            break
-        vornamen.append(wort.strip(".,;:!?()\"'“”„"))
-    if not 1 <= len(vornamen) <= 3:
-        return ""
-    for wort in vornamen:
-        if len(wort) < 2 or not wort[:1].isupper() or any(ch.isdigit() for ch in wort):
-            return ""
-    return f"{' '.join(vornamen)} {nachname}"
+    gedreht = _name_drehen(f"{nachname}, {rest}")
+    if gedreht != nachname:
+        return gedreht
+    if LEGAL_FORMS.search(nachname) or _NAME_FIRMA_EXTRA_RE.search(nachname) \
+            or _ist_firmenname(nachname):
+        return nachname
+    return ""
 
 
 def _betreff_firma_anwenden(subject, persons):
@@ -3477,7 +3502,7 @@ def _schreiben_mails_anwenden(text, persons, cfg=None, clients=None, con=None):
                 ziel.setdefault("mails", []).append(mail)
 
 
-MANDANT_RE = re.compile(r"(?im)^[^\n]*\bMandant\s*:\s*([^\n]+)")
+MANDANT_RE = re.compile(r"(?im)^[^\n]*\bMandant(?:in)?\s*:\s*([^\n]+)")
 MANDANT_AUFTRAG_RE = re.compile(
     r"(?i)im\s+Auftrag\s+und\s+Namen\s+unseres\s+Mandanten\s*,\s*([^\n]+)")
 MANDANT_VERTRETUNG_RE = re.compile(
@@ -3489,8 +3514,7 @@ def _mandant_sauber(roh):
     s = (roh or "").strip().rstrip(".").strip()
     if " ./. " in s:
         s = s.split(" ./. ", 1)[0].strip()
-    if "," in s:
-        s = s.split(",", 1)[0].strip()  # Schnitt am nächsten Komma
+    s = _name_drehen(s)  # Kommaform drehen, sonst Teil vor dem Komma
     s = s.rstrip(".").strip()
     if not s or len(s) > 80:
         return ""

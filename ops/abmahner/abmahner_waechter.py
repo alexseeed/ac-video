@@ -94,6 +94,8 @@ ABMAHN_GMAIL_QUERY = "{" + " ".join(
     [f"from:{d}" for d in ABMAHN_GMAIL_SENDER]
     + [f'"{t}"' if " " in t else t for t in ABMAHN_GMAIL_TERMS]) + "}"
 ABMAHN_GMAIL_LOKAL_RE = re.compile(r"CY-\d+|\./\.|§\s*7\s*UWG", re.I)
+GMAIL_PAUSE = 0.5
+GMAIL_RETRY_PAUSE = 5
 GMAIL_POSTFAECHER_DEFAULT = ("support", "alexander")
 GMAIL_PFAD_RE = re.compile(r"messages\?q=.+|messages/[\w-]+(\?format=full|/attachments/[\w-]+)")
 PLZ_RE = re.compile(r"(?<![0-9])[0-9]{5}(?![0-9])")
@@ -3360,8 +3362,22 @@ def _stand_merken_gmail(gmail_stand, activity):
     gmail_stand[box] = (datum, _parse_time(datum) or alt)
 
 
+def _gmail_wiedervorlage(con, box):
+    """Nochmals zu holende Gmail-IDs des Postfachs (meta, JSON-Liste)."""
+    try:
+        roh = json.loads(_meta_get(con, f"gmail_wiedervorlage_{box}") or "[]")
+    except (ValueError, TypeError):
+        return []
+    return [m for m in roh if isinstance(m, str) and m] if isinstance(roh, list) else []
+
+
 def _gmail_cursor_vor(con, box, quelle_iso, stand):
-    """Gmail-Cursor vorrücken (nie zurück, nie in die Zukunft)."""
+    """Gmail-Cursor vorrücken (nie zurück, nie in die Zukunft, nie über die Wiedervorlage)."""
+    if _gmail_wiedervorlage(con, box):
+        # Übersprungene stehen noch aus: Suchfenster halten, nächster Tick holt erneut.
+        if _meta_get(con, f"gmail_cursor_{box}") is None and quelle_iso is not None:
+            _meta_set(con, f"gmail_cursor_{box}", quelle_iso)
+        return
     quelle_dt = _parse_time(quelle_iso)
     datum, dt = stand or (None, None)
     neu, neu_dt = (datum, dt) if dt and (quelle_dt is None or dt > quelle_dt) else (quelle_iso, quelle_dt)
@@ -3532,6 +3548,11 @@ def _firma_im_betreff(subject):
 
 BETREFF_PARTEI_RE = re.compile(
     r"^[^,]+,\s*Heeg\s+Consulting\s+GmbH\s*\./\.\s*([^,]+?),\s*(.+)$", re.I)
+KANZLEI_BETREFF_RE = re.compile(
+    r"^[^,]+,\s*Heeg\s+Consulting\s+GmbH\s*\./\.\s*(.+)$", re.I)
+KANZLEI_ABMAHN_RE = re.compile(
+    r"Unterlassung|Abmahnung|\bUWG\b|Werbe[\s\-]*E?[\s\-]*Mail|Schadensersatz"
+    r"|\bDSGVO\b|Art(?:ikel)?\.?\s*82", re.I)
 BETREFF_REST_STOPP = frozenset({"unterlassung", "u", "a", "ua", "u.a", "wg", "wegen",
                                 "forderung"})
 _NAME_ORT = frozenset({"berlin", "hamburg", "muenchen", "koeln", "frankfurt"})
@@ -3590,6 +3611,13 @@ def _partei_aus_betreff(subject):
             or _ist_firmenname(nachname):
         return nachname
     return ""
+
+
+def _kanzlei_ohne_abmahnung(subject, text):
+    """True bei Kanzlei-Betreff ohne Abmahn-Merkmal (Forderung, Behörde …)."""
+    if not KANZLEI_BETREFF_RE.match(_betreff_kern(subject)):
+        return False
+    return KANZLEI_ABMAHN_RE.search(f"{subject or ''}\n{text or ''}") is None
 
 
 def _betreff_firma_anwenden(subject, persons):
@@ -4085,6 +4113,12 @@ def _gmail_abruf(hole, box, pfad):
         raise _GmailAbbruch(err) from err
 
 
+def _gmail_retrybar(status):
+    """True bei 403, 429 oder 5xx (Gmail meldet so auch Ratenbegrenzung)."""
+    return status == 403 or status == 429 \
+        or (isinstance(status, int) and 500 <= status <= 599)
+
+
 def _gmail_pdf_texte(hole, box, mid, payload):
     """PDF-Anhangtexte einer Nachricht (tolerant je Anhang, wie _anhang_texte)."""
     ids = []
@@ -4098,6 +4132,7 @@ def _gmail_pdf_texte(hole, box, mid, payload):
             ids.append(aid)
     texte = []
     for aid in ids:
+        _sleep(GMAIL_PAUSE)
         try:
             status, body = hole(box, f"messages/{mid}/attachments/{aid}")
         except Exception as err:
@@ -4118,44 +4153,98 @@ def _gmail_pdf_texte(hole, box, mid, payload):
 
 
 def _gmail_box_lesen(cfg, hole, con, box, since, dry_run):
-    """([Aktivitäten], quelle_iso) einer Box; _GmailAbbruch bei Proxy-Fehlern."""
+    """([Aktivitäten], quelle_iso); nur die Suche bricht die Box ab (A1uu-2)."""
     quelle, quelle_iso = _gmail_quelle(cfg, con, box, since)
     tag = (quelle - timedelta(days=1)).astimezone(timezone.utc).strftime("%Y/%m/%d")
     frage = f"after:{tag} {ABMAHN_GMAIL_QUERY}"
+    # shortcut: Wiedervorlage ohne Verfall; dauerhaft scheiternde Mails halten
+    # den Cursor (Journal zeigt sie je Tick), bis der Abruf wieder gelingt.
+    vorlage = set(_gmail_wiedervorlage(con, box))
     aktiv, token, seiten = [], None, 0
+    erste = True
+
+    def pause():
+        nonlocal erste
+        if not erste:
+            _sleep(GMAIL_PAUSE)
+        erste = False
+
+    def voll_holen(mid):
+        """Volle Nachricht oder None (ein Retry bei 403/429/5xx)."""
+        pause()
+        try:
+            status, voll = _gmail_abruf(hole, box, f"messages/{mid}?format=full")
+        except _GmailAbbruch:
+            status, voll = None, None
+        if _gmail_retrybar(status) or status is None:
+            _sleep(GMAIL_RETRY_PAUSE)
+            try:
+                status, voll = _gmail_abruf(hole, box, f"messages/{mid}?format=full")
+            except _GmailAbbruch:
+                status, voll = None, None
+        if status == 200 and isinstance(voll, dict):
+            vorlage.discard(mid)
+            return voll
+        if status == 404:
+            print(f"abmahner-waechter: Gmail {box}: Nachricht {mid} fehlt (404)",
+                  file=sys.stderr)
+            vorlage.discard(mid)
+            if not dry_run:
+                _mark_processed(con, f"gmail:{box}:{mid}")
+            return None
+        print(f"abmahner-waechter: Gmail {box}: Nachricht {mid} übersprungen: "
+              f"Proxy meldete {status}", file=sys.stderr)
+        vorlage.add(mid)
+        return None
+
+    def aufnehmen(mid, voll):
+        mail = _gmail_aktivitaet(box, voll)
+        if _doppelt_verarbeitet(con, mail):
+            if not dry_run:
+                _mark_verarbeitet(con, mail)
+            return
+        if not _gmail_treffer(mail.get("from"), mail.get("subject"),
+                              mail.get("body_text")):
+            if not dry_run:
+                _mark_processed(con, f"gmail:{box}:{mid}")
+            return
+        mail["body_text"] += _gmail_pdf_texte(hole, box, mid, voll.get("payload") or {})
+        aktiv.append(mail)
+
+    geholt = set()
+    for mid in sorted(vorlage):
+        geholt.add(mid)
+        if _processed(con, f"gmail:{box}:{mid}"):
+            vorlage.discard(mid)
+            continue
+        voll = voll_holen(mid)
+        if voll is not None:
+            aufnehmen(mid, voll)
     while True:
         pfad = f"messages?q={urllib.parse.quote(frage)}&maxResults=50"
         if token:
             pfad += f"&pageToken={urllib.parse.quote(token)}"
+        pause()
         status, body = _gmail_abruf(hole, box, pfad)
         if status != 200 or not isinstance(body, dict):
             raise _GmailAbbruch(f"Proxy meldete {status}")
         for eintrag in body.get("messages") or []:
             mid = eintrag.get("id") if isinstance(eintrag, dict) else None
-            if not mid:
+            if not mid or mid in geholt:
                 continue
-            schluessel = f"gmail:{box}:{mid}"
-            if _processed(con, schluessel):
+            geholt.add(mid)
+            if _processed(con, f"gmail:{box}:{mid}"):
+                vorlage.discard(mid)
                 continue
-            status, voll = _gmail_abruf(hole, box, f"messages/{mid}?format=full")
-            if status != 200 or not isinstance(voll, dict):
-                raise _GmailAbbruch(f"Nachricht {mid}: Proxy meldete {status}")
-            mail = _gmail_aktivitaet(box, voll)
-            if _doppelt_verarbeitet(con, mail):
-                if not dry_run:
-                    _mark_verarbeitet(con, mail)
-                continue
-            if not _gmail_treffer(mail.get("from"), mail.get("subject"),
-                                  mail.get("body_text")):
-                if not dry_run:
-                    _mark_processed(con, schluessel)
-                continue
-            mail["body_text"] += _gmail_pdf_texte(hole, box, mid, voll.get("payload") or {})
-            aktiv.append(mail)
+            voll = voll_holen(mid)
+            if voll is not None:
+                aufnehmen(mid, voll)
         token = body.get("nextPageToken")
         seiten += 1
         if not token or seiten >= 100:
             break
+    if not dry_run:
+        _meta_set(con, f"gmail_wiedervorlage_{box}", json.dumps(sorted(vorlage)))
     return aktiv, quelle_iso
 
 
@@ -4184,11 +4273,16 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     """Eine Aktivität einordnen, belegen und handeln; liefert den Status."""
     ctx = {} if ctx is None else ctx
     text = _voll_text(cfg, clients, activity)
+    base = {"id": activity.get("id"), "subject": activity.get("subject"),
+            "date": activity.get("date_created")}
+    if _kanzlei_ohne_abmahnung(activity.get("subject"), text):
+        print(f"abmahner-waechter: Kanzlei-Betreff ohne Abmahn-Merkmal: {activity.get('id')}",
+              file=sys.stderr)
+        findings.append({**base, "status": "ignoriert", "mails": [], "domains": []})
+        return "ignoriert"
     result = clients.gemini_classify(text)
     if not isinstance(result, dict) or not isinstance(result.get("faelle"), list):
         raise RuntimeError("Gemini-Antwort ungültig")
-    base = {"id": activity.get("id"), "subject": activity.get("subject"),
-            "date": activity.get("date_created")}
     persons = _relevant_persons(result)
     _betreff_firma_anwenden(activity.get("subject"), persons)
     persons = _kanzlei_ersetzen(persons, text)

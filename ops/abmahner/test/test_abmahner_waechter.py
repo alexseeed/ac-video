@@ -12107,5 +12107,180 @@ class A1uuCrmLeadKontakte(Base):
                          ["max@muster-a.example", "muster-a.example"])
 
 
+class A1uu2GmailRobust(A1uuGmailBasis):
+    """A1uu-2.1: Eine scheiternde Mail bricht nie das Postfach ab. Nur Platzhalter."""
+
+    def _drei_mails(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self._gmail_cfg(boxen="support")
+        self.clients.gemini_default = gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster",
+                                mails=["max@muster-a.example"]))
+        for mid, stunde in (("uu2-m1", "09"), ("uu2-m2", "10"), ("uu2-m3", "11")):
+            self.fake_gmail.boxen.setdefault("support", []).append(gmail_voll(
+                mid, "kontakt@muster-kanzlei.example", self.BETREFF,
+                "Anbei unser Schreiben zum Az. CY-12345-MM.",
+                f"2026-11-03T{stunde}:00:00+00:00"))
+
+    def _flaky(self, mid, fehler):
+        real = self.fake_gmail
+        zaehler = {"n": 0}
+
+        def proxy(box, path):
+            if path == f"messages/{mid}?format=full" and zaehler["n"] < fehler:
+                zaehler["n"] += 1
+                real.abfragen.append((box, path))
+                return 403, {}
+            return real(box, path)
+
+        self.clients.gmail_proxy = proxy
+
+    def _verarbeitet(self):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            return {r[0] for r in con.execute(
+                "SELECT activity_id FROM processed_activities").fetchall()}
+        finally:
+            con.close()
+
+    def test_einmal_403_dann_200_alle_verarbeitet_mit_pause(self):
+        self._drei_mails()
+        self._flaky("uu2-m2", 1)
+        with patch("abmahner_waechter._sleep") as schlaf:
+            self.assertEqual(w.run(self.cfg, self.clients), 0)
+        ids = self._verarbeitet()
+        self.assertIn("gmail:support:uu2-m1", ids)
+        self.assertIn("gmail:support:uu2-m2", ids)
+        self.assertIn("gmail:support:uu2-m3", ids)
+        pausen = [c.args[0] for c in schlaf.call_args_list]
+        self.assertIn(0.5, pausen)
+        self.assertIn(5, pausen)
+        self.assertEqual(self.meta("gmail_cursor_support"), "2026-11-03T11:00:00+00:00")
+        self.assertIn("max@muster-a.example", self.clients.blocked)
+
+    def test_zweimal_403_wiedervorlage_cursor_davor_naechster_tick(self):
+        import io
+        from contextlib import redirect_stderr
+        self._drei_mails()
+        self._flaky("uu2-m2", 99)
+        buf = io.StringIO()
+        with patch("abmahner_waechter._sleep"):
+            with redirect_stderr(buf):
+                self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertIn("uu2-m2", buf.getvalue())
+        ids = self._verarbeitet()
+        self.assertIn("gmail:support:uu2-m1", ids)
+        self.assertNotIn("gmail:support:uu2-m2", ids)
+        self.assertIn("gmail:support:uu2-m3", ids)
+        vorlage = json.loads(self.meta("gmail_wiedervorlage_support") or "[]")
+        self.assertIn("uu2-m2", vorlage)
+        cursor = w._parse_time(self.meta("gmail_cursor_support"))
+        mail2 = w._parse_time("2026-11-03T10:00:00+00:00")
+        self.assertIsNotNone(cursor)
+        self.assertLess(cursor, mail2)
+        self.clients.gmail_proxy = self.fake_gmail
+        abrufe_vorher = len(self.fake_gmail.voll_abrufe("uu2-m2"))
+        with patch("abmahner_waechter._sleep"):
+            self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertGreater(len(self.fake_gmail.voll_abrufe("uu2-m2")), abrufe_vorher)
+        self.assertIn("gmail:support:uu2-m2", self._verarbeitet())
+        self.assertEqual(json.loads(self.meta("gmail_wiedervorlage_support") or "[]"), [])
+
+    def test_suche_403_postfach_uebersprungen_cursor_bleibt(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self._gmail_cfg(boxen="support")
+        self.fake_gmail.listen_status["support"] = (403, {})
+        buf = io.StringIO()
+        with patch("abmahner_waechter._sleep"):
+            with redirect_stderr(buf):
+                self.assertEqual(w.run(self.cfg, self.clients), 0)
+        err = buf.getvalue()
+        self.assertIn("support", err)
+        self.assertIn("403", err)
+        self.assertIsNone(self.meta("gmail_cursor_support"))
+
+    def test_kanzlei_forderung_gmail_ignoriert_ohne_gemini(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self._gmail_cfg(boxen="support")
+        self.fake_gmail.boxen["support"] = [gmail_voll(
+            "uu2-k1", "anwalt@kp-recht.de",
+            "25/00001, Heeg Consulting GmbH ./. Muster, Max Forderung",
+            "Die Forderungsaufstellung liegt bei.",
+            "2026-11-03T09:00:00+00:00")]
+        aufrufe = []
+        orig = self.clients.gemini_classify
+
+        def zaehle(text):
+            aufrufe.append(text)
+            return orig(text)
+
+        self.clients.gemini_classify = zaehle
+        with patch("abmahner_waechter._sleep"):
+            self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [])
+        self.assertEqual(aufrufe, [])
+        self.assertIn("gmail:support:uu2-k1", self._verarbeitet())
+
+
+class A1uu2KanzleiBetreff(Base):
+    """A1uu-2.2: Kanzlei-Betreff ohne Abmahn-Merkmal bleibt still. Nur Platzhalter."""
+
+    def _lauf(self, betreff, text="Anbei die Unterlagen."):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [act("uu2k", "2026-11-02T10:00:00+01:00",
+                                       betreff, text)]
+        self.clients.gemini = {"uu2k": {"faelle": []}}
+        return w.run(self.cfg, self.clients)
+
+    def test_forderung_wird_ignoriert_keine_frage(self):
+        self.assertEqual(self._lauf(
+            "25/00001, Heeg Consulting GmbH ./. Muster, Max Forderung",
+            "Die Forderungsaufstellung liegt bei."), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_forderung_mit_gemini_person_trotzdem_still(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [act(
+            "uu2k", "2026-11-02T10:00:00+01:00",
+            "25/00001, Heeg Consulting GmbH ./. Muster, Max Forderung",
+            "Die Forderungsaufstellung liegt bei.")]
+        self.clients.gemini = {"uu2k": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster",
+                                mails=["max@muster-a.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_behoerde_wird_ignoriert(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [act(
+            "uu2k", "2026-11-02T10:00:00+01:00",
+            "26/00002, Heeg Consulting GmbH ./. Musterbehörde Republik X wg. Auskunft",
+            "Das Auskunftsersuchen liegt bei.")]
+        self.clients.gemini = {"uu2k": gemini_fall(
+            "abmahnung", person("abmahner", firma="Musterbehörde Republik X",
+                                mails=["info@musterbehoerde.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_unterlassung_wird_ausgewertet(self):
+        self.assertEqual(self._lauf(
+            "26/00003, Heeg Consulting GmbH ./. Muster, Max wg. Unterlassung"), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Max Muster", self.clients.alerts[0])
+
+
 if __name__ == "__main__":
     unittest.main()

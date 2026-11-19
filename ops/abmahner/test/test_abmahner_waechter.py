@@ -12282,5 +12282,153 @@ class A1uu2KanzleiBetreff(Base):
         self.assertIn("Max Muster", self.clients.alerts[0])
 
 
+class A1uu3KanzleiVorlage(Base):
+    """A1uu-3: Kanzlei-Vorlagen fest erkennen, nie über Gemini ignorieren. Nur Platzhalter."""
+
+    KANZLEI_FROM = "vertretung@kanzlei-fiktiv.example"
+
+    def _erinnerung(self, act_id, vorname, nachname, domain, az, stunde=10):
+        a = act(act_id, f"2026-11-02T{stunde:02d}:00:00+01:00",
+                f"Fristablauf am 16.11.2026 | Rechtsanwaltliche Vertretung: {nachname} "
+                f"./. Heeg Consulting GmbH – Az: {az}",
+                f"Mandant: {vorname} {nachname}\n"
+                f"Die Abmahnung richtete sich an die E-Mail-Adresse "
+                f"{vorname.lower()}@{domain}.\n"
+                "Bitte um Erledigung bis zum Fristablauf.")
+        a["from"] = self.KANZLEI_FROM
+        return a
+
+    def test_vier_erinnerungen_gleiche_vorlage_alle_mandant(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        namen = [("Berta", "Berger", "berger-fiktiv.example", "CY-26001-MM"),
+                 ("Cora", "Conrad", "conrad-fiktiv.example", "CY-26002-MM"),
+                 ("Dora", "Dorn", "dorn-fiktiv.example", "CY-26003-MM"),
+                 ("Erik", "Eder", "eder-fiktiv.example", "CY-26004-MM")]
+        self.clients.activities = [
+            self._erinnerung(f"uu3-{i}", v, n, d, az, stunde=10 + i)
+            for i, (v, n, d, az) in enumerate(namen)]
+        self.clients.gemini = {
+            "uu3-0": {"faelle": []},  # zweimal: keine Abmahnung
+            "uu3-1": {"faelle": []},
+            "uu3-2": gemini_fall("abmahnung", person(
+                "abmahner", firma="Kanzlei Fiktiv Rechtsanwaltsgesellschaft mbH")),
+            "uu3-3": gemini_fall("abmahnung", person("abmahner", name="Erik Eder")),
+        }
+        self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
+        fund = {a["id"]: a for a in self.dryrun_report()["activities"]}
+        self.assertEqual(len(fund), 4)
+        for i, (v, n, d, _az) in enumerate(namen):
+            with self.subTest(i=i):
+                self.assertEqual(fund[f"uu3-{i}"]["status"], "eindeutig")
+                self.assertEqual(fund[f"uu3-{i}"]["partei"], f"{v} {n}")
+                self.assertIn(f"{v.lower()}@{d}", fund[f"uu3-{i}"]["mails"])
+
+    def _bekannt_mails(self, norm):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT mails_json FROM known_parties WHERE norm_partei=?",
+                              (norm,)).fetchone()
+        finally:
+            con.close()
+        return json.loads(row[0]) if row else []
+
+    def test_bekannte_partei_keine_frage_mails_ergaenzt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        erste = self._erinnerung("uu3-b1", "Berta", "Berger",
+                                 "berger-fiktiv.example", "CY-26001-MM")
+        self.clients.activities = [erste]
+        self.clients.gemini = {"uu3-b1": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+        zweite = act("uu3-b2", "2026-11-03T10:00:00+01:00",
+                     "Fristablauf am 23.11.2026 | Rechtsanwaltliche Vertretung: Berger "
+                     "./. Heeg Consulting GmbH – Az: CY-26001-MM",
+                     "Mandant: Berta Berger\n"
+                     "Die weitere Abmahnung richtete sich an die E-Mail-Adresse "
+                     "neu@berger-fiktiv.example.")
+        zweite["from"] = self.KANZLEI_FROM
+        self.clients.activities = [erste, zweite]
+        self.clients.gemini = {"uu3-b1": {"faelle": []}, "uu3-b2": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.alerts, [])
+        mails = self._bekannt_mails("berta berger")
+        self.assertIn("berta@berger-fiktiv.example", mails)
+        self.assertIn("neu@berger-fiktiv.example", mails)
+
+    def test_aw_behoerde_wird_ignoriert(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        a = act("uu3-c", "2026-11-02T10:00:00+01:00",
+                "AW: 26/00001, Heeg Consulting GmbH ./. Musterbehörde Republik X",
+                "Das Auskunftsersuchen liegt bei.")
+        a["from"] = self.KANZLEI_FROM
+        self.clients.activities = [a]
+        self.clients.gemini = {"uu3-c": gemini_fall(
+            "abmahnung", person("abmahner", firma="Musterbehörde Republik X",
+                                mails=["info@musterbehoerde.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_praefixe_mehrfach_gestrippt(self):
+        for betreff, kern in (
+                ("AW: 26/00001, X", "26/00001, X"),
+                ("! EILT ! AW: 26/00002, X", "26/00002, X"),
+                ("Re: Fwd: AW: 26/00003, X", "26/00003, X"),
+                ("!EILT!Re: X", "X"),
+                ("WG: ! EILT ! WG: X", "X")):
+            with self.subTest(betreff=betreff):
+                self.assertEqual(w._betreff_kern(betreff), kern)
+
+    def test_eilt_aw_unterlassung_wird_ausgewertet(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        betreff = ("! EILT ! AW: 26/00002, Heeg Consulting GmbH ./. Muster, Max "
+                   "wg. Unterlassung")
+        self.assertEqual(w._partei_aus_betreff(betreff), "Max Muster")
+        a = act("uu3-d", "2026-11-02T10:00:00+01:00", betreff,
+                "Anbei die Unterlagen.")
+        a["from"] = self.KANZLEI_FROM
+        self.clients.activities = [a]
+        self.clients.gemini = {"uu3-d": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Max Muster", self.clients.alerts[0])
+
+    def test_gerichtliche_schritte_mit_az_werden_ausgewertet(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        a = act("uu3-e", "2026-11-02T10:00:00+01:00",
+                "26/00009, Heeg Consulting GmbH ./. Muster, Max wg. gerichtlicher Schritte",
+                "Az: CY-26009-MM. Anbei die Unterlagen.")
+        a["from"] = self.KANZLEI_FROM
+        self.clients.activities = [a]
+        self.clients.gemini = {"uu3-e": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Max Muster", self.clients.alerts[0])
+
+    def test_auftrag_mandant_ohne_gemini(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        a = act("uu3-f", "2026-11-02T10:00:00+01:00",
+                "Erstschreiben – Az: 4711",
+                "Wir schreiben im Auftrag und Namen unseres Mandanten, Fiete Fink.\n"
+                "Die Abmahnung richtete sich an die E-Mail-Adresse "
+                "fiete@fink-fiktiv.example.")
+        a["from"] = self.KANZLEI_FROM
+        self.clients.activities = [a]
+        self.clients.gemini = {"uu3-f": {"faelle": []}}
+        self.assertEqual(w.run(self.cfg, self.clients, dry_run=True), 0)
+        fund = self.dryrun_report()["activities"]
+        self.assertEqual(len(fund), 1)
+        self.assertEqual(fund[0]["status"], "eindeutig")
+        self.assertEqual(fund[0]["partei"], "Fiete Fink")
+
+
 if __name__ == "__main__":
     unittest.main()

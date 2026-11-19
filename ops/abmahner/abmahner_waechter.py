@@ -3518,7 +3518,7 @@ ZWEI_SCHLUESSEL_RE = re.compile("|".join(_STICHWORTE_GEMEINSAM + [
     "zedent", "entschadigung wegen", "sperrliste", "werbewiderspruch"]))
 RUECKFALL_STOPP_RE = re.compile("ruckforderung|rueckforderung|forderung|mahnbescheid|"
                                 "rechnung|zahlung|vergleich|insolvenz|trustpilot")
-_BETREFF_PRAEFIX_RE = re.compile(r"^(?:\s*(?:aw|wg|re|fwd)\s*:)+", re.I)
+_BETREFF_PRAEFIX_RE = re.compile(r"^(?:\s*(?:aw|wg|re|fwd)\s*:|\s*!\s*eilt\s*!)+", re.I)
 _URHEBER_RE = re.compile("geschutzter materialien|urheberrecht|bildrechte|lizenz")
 
 
@@ -3778,6 +3778,26 @@ def _kanzlei_ersetzen(persons, text):
     return out
 
 
+KANZLEI_AZ_RE = re.compile(r"CY-\d+", re.I)
+
+
+def _kanzlei_vorlage(activity, text):
+    """Kanzlei-Absender plus Vorlage-Merkmal (Mandant/Vertretung/Auftrag/CY-AZ)?"""
+    if not _kanzlei_absender((activity or {}).get("from")):
+        return False
+    return bool(_mandant_aus_text(text)) or bool(KANZLEI_AZ_RE.search(text or ""))
+
+
+def _mandant_voran(persons, mandant):
+    """Feste Regel: Mandant steht als Partei vorn; gleiche Partei nur einmal."""
+    neu = {"name": "", "firma": mandant, "mails": [], "domains": []} \
+        if LEGAL_FORMS.search(mandant) else \
+        {"name": mandant, "firma": "", "mails": [], "domains": []}
+    if any(_norm_party(p) == _norm_party(neu) for p in persons):
+        return persons
+    return [neu] + persons
+
+
 def _urheber_betreff(activity):
     """True bei Urheber-Hinweis im Betreffkern (sperrt nie)."""
     kern = _falte(_betreff_kern(activity.get("subject")))
@@ -3830,9 +3850,9 @@ def _bekannte_partei_im_betreff(cfg, betreff, con=None):
     return bool(_bekannt_treffer(tokens, zeilen)) or _nachname_im_betreff(tokens, zeilen)
 
 
-def _rueckfall_anlass(activity, cfg=None, con=None, voll_text=None):
+def _rueckfall_anlass(activity, cfg=None, con=None, voll_text=None, vorlage=False):
     """Frage nur bei Stichwort, ohne Stoppwort und ohne bekannte Partei."""
-    if not _zwei_schluessel(voll_text if voll_text is not None else activity_text(activity)):
+    if not (vorlage or _zwei_schluessel(voll_text if voll_text is not None else activity_text(activity))):
         return False
     betreff = _falte(str(activity.get("subject") or ""))
     if RUECKFALL_STOPP_RE.search(betreff):
@@ -4275,7 +4295,9 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     text = _voll_text(cfg, clients, activity)
     base = {"id": activity.get("id"), "subject": activity.get("subject"),
             "date": activity.get("date_created")}
-    if _kanzlei_ohne_abmahnung(activity.get("subject"), text):
+    vorlage = _kanzlei_vorlage(activity, text)
+    mandant = _mandant_aus_text(text) if vorlage else ""
+    if not vorlage and _kanzlei_ohne_abmahnung(activity.get("subject"), text):
         print(f"abmahner-waechter: Kanzlei-Betreff ohne Abmahn-Merkmal: {activity.get('id')}",
               file=sys.stderr)
         findings.append({**base, "status": "ignoriert", "mails": [], "domains": []})
@@ -4286,13 +4308,15 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     persons = _relevant_persons(result)
     _betreff_firma_anwenden(activity.get("subject"), persons)
     persons = _kanzlei_ersetzen(persons, text)
+    if mandant:
+        persons = _mandant_voran(persons, mandant)
     if not persons:
         partei = _partei_aus_betreff(activity.get("subject"))
         if partei:
             persons = [{"name": partei, "firma": "", "mails": [], "domains": []}]
     _schreiben_mails_anwenden(text, persons, cfg, clients, con)
     if not persons:
-        anlass = _rueckfall_anlass(activity, cfg, con, text)
+        anlass = _rueckfall_anlass(activity, cfg, con, text, vorlage=vorlage)
         if anlass and not dry_run:
             key = f"rueckfall:{activity.get('id')}"
             if not _alerted(con, key):

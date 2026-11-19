@@ -2418,7 +2418,10 @@ class A1jPendingNieAufgeben(Base):
 class A1jMehrereAbmahner(Base):
     LINK = "https://app.agentur-consulting.de/crm/leads/lead_fixture"
 
-    def test_belegter_gesperrt_unbelegter_gefragt(self):
+    def test_belegter_gesperrt_unbelegter_nur_journal(self):
+        # A1uu-4: eindeutige Partei sperrt, weitere Partei nur Journal, keine Frage.
+        import io
+        from contextlib import redirect_stderr
         self.set_cursor()
         self.make_ac_db([])
         self.clients.activities = [
@@ -2427,15 +2430,13 @@ class A1jMehrereAbmahner(Base):
             "abmahnung",
             person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]),
             person("abmahner", firma="Unbekannt Werke"))}
-        code = w.run(self.cfg, self.clients)
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            code = w.run(self.cfg, self.clients)
         self.assertEqual(code, 0)
         self.assertEqual(sorted(self.clients.blocked), ["firma-a.example", "x@firma-a.example"])
-        self.assertEqual(len(self.clients.alerts), 1)
-        self.assertEqual(
-            self.clients.alerts[0],
-            "Neue Abmahnung von Unbekannt Werke: Ich finde keine eindeutige Website. "
-            f"Bitte nenne mir die Website von Unbekannt Werke: {self.LINK}#activity-m1")
-        self.assertEqual(self.clients.handlungen, [True])
+        self.assertEqual(self.clients.alerts, [])
+        self.assertIn("weitere Partei ohne Beleg: Unbekannt Werke", buf.getvalue())
 
     def test_zwei_belegte_beide_gesperrt_ohne_frage(self):
         self.set_cursor()
@@ -3127,8 +3128,8 @@ class A1kTrockenlauf(Base):
         code = w.run(self.cfg, self.clients)
         self.assertEqual(code, 0)
         self.assertEqual(self.clients.blocked, [])
-        self.assertEqual(len(self.clients.alerts), 1)
-        self.assertIn("Fernmeldebehörde", self.clients.alerts[0])
+        # A1uu-4: Behörden-Betreff immer ignoriert, keine Frage mehr.
+        self.assertEqual(self.clients.alerts, [])
 
     def test_rechtsportal_jurawelt_wird_nicht_mitgesperrt(self):
         self.set_cursor()
@@ -4170,7 +4171,8 @@ class A1mTrockenlaufDryRun6(Base):
         self.assertEqual(status["dr6-01"], ["unklar"])
         self.assertEqual(status["dr6-02"], ["unklar"])
         self.assertEqual(status["dr6-03"], ["unklar"])
-        self.assertEqual(status["dr6-04"], ["unklar"])
+        # A1uu-4: „Amt …“ ist Behörden-Betreff → ignoriert statt unklar.
+        self.assertEqual(status["dr6-04"], ["ignoriert"])
         self.assertEqual(status["dr6-05"], ["eindeutig"])
         self.assertEqual(nach_id["dr6-05"][0]["domains"], ["musterbau-dr6.example"])
         self.assertEqual(status["dr6-06"], ["rueckfall"])
@@ -4597,7 +4599,10 @@ class A1oUnklarBekannt(Base):
             con.close()
         self.assertEqual(n, 0)
 
-    def test_gemischt_nur_unbekannte_wird_gefragt(self):
+    def test_gemischt_unbekannte_nur_journal(self):
+        # A1uu-4: bekannte Partei → keine Frage zur weiteren Partei, nur Journal.
+        import io
+        from contextlib import redirect_stderr
         self._import()
         self.set_cursor()
         self.make_ac_db([])
@@ -4609,11 +4614,12 @@ class A1oUnklarBekannt(Base):
             "abmahnung",
             person("abmahner", name="Jonas Reber"),
             person("abmahner", firma="Fremd Fiktiv GmbH"))}
-        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(self.clients.blocked, [])
-        self.assertEqual(len(self.clients.alerts), 1)
-        self.assertIn("Fremd Fiktiv GmbH", self.clients.alerts[0])
-        self.assertNotIn("Reber", self.clients.alerts[0])
+        self.assertEqual(self.clients.alerts, [])
+        self.assertIn("weitere Partei ohne Beleg: Fremd Fiktiv GmbH", buf.getvalue())
 
 
 def a1p_bekannte():
@@ -12428,6 +12434,121 @@ class A1uu3KanzleiVorlage(Base):
         self.assertEqual(len(fund), 1)
         self.assertEqual(fund[0]["status"], "eindeutig")
         self.assertEqual(fund[0]["partei"], "Fiete Fink")
+
+
+class A1uu4WenigerRueckfragen(Base):
+    """A1uu-4: eindeutige Partei → weitere nur Journal; Behörden-Betreff still. Nur Platzhalter."""
+
+    def test_firma_eindeutig_person_ohne_beleg_nur_journal(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("uu4a", "2026-11-02T10:00:00+01:00",
+                "Abmahnung",
+                "Muster Consulting GmbH und Max Muster mahnen ab.")]
+        self.clients.gemini = {"uu4a": gemini_fall(
+            "abmahnung",
+            person("abmahner", firma="Muster Consulting GmbH",
+                   mails=["info@muster-consulting.example"]),
+            person("abmahner", name="Max Muster"))}
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["info@muster-consulting.example", "muster-consulting.example"])
+        self.assertEqual(self.clients.alerts, [])
+        self.assertIn("weitere Partei ohne Beleg: Max Muster", buf.getvalue())
+
+    def test_bekannte_partei_doppelter_eintrag_keine_frage(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("uu4b1", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Muster Consulting GmbH",
+                "Muster Consulting GmbH mahnt ab."),
+            act("uu4b2", "2026-11-03T10:00:00+01:00",
+                "Abmahnung",
+                "Muster Consulting GmbH und Max Muster mahnen ab.")]
+        self.clients.gemini = {
+            "uu4b1": gemini_fall("abmahnung", person(
+                "abmahner", firma="Muster Consulting GmbH",
+                mails=["info@muster-consulting.example"])),
+            "uu4b2": gemini_fall(
+                "abmahnung",
+                person("abmahner", firma="Muster Consulting GmbH"),
+                person("abmahner", name="Max Muster"))}
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertIn("info@muster-consulting.example", self.clients.blocked)
+        self.assertIn("muster-consulting.example", self.clients.blocked)
+        self.assertEqual(self.clients.alerts, [])
+        self.assertIn("weitere Partei ohne Beleg: Max Muster", buf.getvalue())
+
+    def test_nur_person_ohne_beleg_fragt_wie_bisher(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("uu4c", "2026-11-02T10:00:00+01:00",
+                "Abmahnung", "Max Muster mahnt ab.")]
+        self.clients.gemini = {"uu4c": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster"))}
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Max Muster", self.clients.alerts[0])
+        self.assertNotIn("weitere Partei", buf.getvalue())
+
+    def test_behoerden_betreff_mit_aw_wird_ignoriert(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        a = act("uu4d", "2026-11-02T10:00:00+01:00",
+                "AW: 26/00001, Heeg Consulting GmbH ./. Musterbehörde Republik X",
+                "Az: CY-26001-MM. Anbei die Abmahnung wegen unerlaubter Werbung.")
+        a["from"] = "vertretung@kanzlei-fiktiv.example"
+        self.clients.activities = [a]
+        self.clients.gemini = {"uu4d": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster"))}
+        aufrufe = []
+        orig = self.clients.gemini_classify
+
+        def zaehle(text):
+            aufrufe.append(text)
+            return orig(text)
+
+        self.clients.gemini_classify = zaehle
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [])
+        self.assertEqual(aufrufe, [])
+
+    def test_behoerden_betreff_schluesselworte(self):
+        for betreff in (
+                "26/00001, Heeg Consulting GmbH ./. Musterbehörde Republik X",
+                "AW: 26/00001, Heeg Consulting GmbH ./. Musterbehörde Republik X",
+                "Finanzamt Musterstadt",
+                "Amt für Post und Muster",
+                "Amtsgericht Musterstadt",
+                "Landgericht Musterstadt",
+                "Fernmeldebehörde",
+                "Republik X"):
+            with self.subTest(betreff=betreff):
+                self.assertTrue(w._behoerden_betreff(betreff))
+        for betreff in (
+                "Abmahnung: Muster GmbH",
+                "26/00009, Heeg Consulting GmbH ./. Muster, Max wg. gerichtlicher Schritte",
+                "Rechnung Beamte Gesamt",
+                "Rechtsanwaltliche Vertretung: Berger ./. Heeg Consulting GmbH"):
+            with self.subTest(betreff=betreff):
+                self.assertFalse(w._behoerden_betreff(betreff))
 
 
 if __name__ == "__main__":

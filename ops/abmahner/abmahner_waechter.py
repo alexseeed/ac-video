@@ -3620,6 +3620,15 @@ def _kanzlei_ohne_abmahnung(subject, text):
     return KANZLEI_ABMAHN_RE.search(f"{subject or ''}\n{text or ''}") is None
 
 
+BEHOERDEN_BETREFF_RE = re.compile(
+    r"beho?rde|finanzamt|\bamt\b|gericht(?!lich)|fernmelde|republik")
+
+
+def _behoerden_betreff(subject):
+    """True bei Behörde im Betreffkern (immer ignorieren, auch mit Abmahn-Merkmal)."""
+    return BEHOERDEN_BETREFF_RE.search(_falte(_betreff_kern(subject))) is not None
+
+
 def _betreff_firma_anwenden(subject, persons):
     """Betreff-Firmenname ersetzt Geminis Kurzform derselben Firma (Beleg und Schlüssel)."""
     firma = _firma_im_betreff(subject)
@@ -4295,6 +4304,11 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     text = _voll_text(cfg, clients, activity)
     base = {"id": activity.get("id"), "subject": activity.get("subject"),
             "date": activity.get("date_created")}
+    if _behoerden_betreff(activity.get("subject")):
+        print(f"abmahner-waechter: Behörden-Betreff ignoriert: {activity.get('id')}",
+              file=sys.stderr)
+        findings.append({**base, "status": "ignoriert", "mails": [], "domains": []})
+        return "ignoriert"
     vorlage = _kanzlei_vorlage(activity, text)
     mandant = _mandant_aus_text(text) if vorlage else ""
     if not vorlage and _kanzlei_ohne_abmahnung(activity.get("subject"), text):
@@ -4434,6 +4448,12 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
                  if not (proven and _hat_alt_verdacht(con, _norm_party(r)))]
     frage_records = list(zu_fragen)
     if frage_records and _bekannte_partei_im_betreff(cfg, activity.get("subject"), con):
+        frage_records = []
+    if frage_records and (proven or any(r.get("bekannt") for r in records)):
+        for r in frage_records:
+            print(f"abmahner-waechter: weitere Partei ohne Beleg: {_party(r)}",
+                  file=sys.stderr)
+        fraglich = [r for r in fraglich if r not in frage_records]
         frage_records = []
     frage_records += nachfrage
     if frage_records and not dry_run:

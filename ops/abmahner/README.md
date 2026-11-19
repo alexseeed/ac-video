@@ -77,7 +77,12 @@ Feld `cf_legal_block_*` ist maßgeblich),
 `STATE_DIR` (Standard `/var/lib/abmahner-waechter`), `OPS_ALERT_BIN`,
 `TOTMANN_STUNDEN` (Standard `2.5`),
 `PARTEIEN_EXPORT_DIR` (optional, ohne Export kein Fehler; live
-`/var/lib/agency-anreicherung/private/abmahner`). Air-Job: `ABMAHNER_SSH`
+`/var/lib/agency-anreicherung/private/abmahner`).
+Gmail-Postfächer (optional, ohne Proxy kein Fehler): `GMAIL_PROXY_URL`
+(n8n-Webhook, POST `{"postfach", "path"}`), `GMAIL_PROXY_KEY` (Header
+`X-Waechter-Key`), `GMAIL_POSTFAECHER` (Standard `support,alexander`),
+`GMAIL_START` (ISO, Standard 7 Tage zurück; `run --since` gilt auch).
+Air-Job: `ABMAHNER_SSH`
 (ssh-Basisbefehl bis zum Skript), `ABMAHNER_CDP` (Standard
 `http://127.0.0.1:9222`). Fehlt eine Pflichtvariable: Exit 1 mit Namen,
 nie Werten.

@@ -85,6 +85,17 @@ _FIRMENKENNWORTE = frozenset({"consulting", "marketing", "media", "digital", "ag
 LEGAL_FORMS = re.compile(r"\b(gmbh|ug|e\.k\.|ek|haftungsbeschr.nkt|gbr|ohg|kg|ag|gmbh\s*&\s*co\.?\s*kg)\b", re.I)
 RELEVANT_ARTEN = {"abmahnung", "unterlassung_werbung", "schadensersatz_spam"}
 MAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+ABMAHN_GMAIL_SENDER = ("cyfire.de", "datenschutz.cyfire.de", "kp-recht.de",
+                       "palebridge.com", "clpr.eu", "anwalt-kg.de", "gr-anwalt.de",
+                       "rashp.de", "kanzlei51.de", "rechtsanwalt.co.at", "meinanwalt.nrw")
+ABMAHN_GMAIL_TERMS = ("Abmahnung", "Unterlassung", "Unterlassungserklärung", "UWG",
+                      "Rechtsanwaltliche Vertretung", "Aktenzeichen")
+ABMAHN_GMAIL_QUERY = "{" + " ".join(
+    [f"from:{d}" for d in ABMAHN_GMAIL_SENDER]
+    + [f'"{t}"' if " " in t else t for t in ABMAHN_GMAIL_TERMS]) + "}"
+ABMAHN_GMAIL_LOKAL_RE = re.compile(r"CY-\d+|\./\.|§\s*7\s*UWG", re.I)
+GMAIL_POSTFAECHER_DEFAULT = ("support", "alexander")
+GMAIL_PFAD_RE = re.compile(r"messages\?q=.+|messages/[\w-]+(\?format=full|/attachments/[\w-]+)")
 PLZ_RE = re.compile(r"(?<![0-9])[0-9]{5}(?![0-9])")
 CLAIM_TIMEOUT = timedelta(hours=2)
 PITCHLANE_STALE_AFTER = timedelta(hours=6)
@@ -411,6 +422,31 @@ class Clients:
             raise
         except Exception as err:
             raise StepError("crm", f"CRM-Anhang scheiterte: {err}") from err
+
+    def gmail_proxy(self, postfach, path):
+        """n8n-Proxy für Gmail: ein Versuch ohne Retry, liefert (statusCode, body)."""
+        if not GMAIL_PFAD_RE.fullmatch(path or ""):
+            raise ValueError(f"Gmail-Pfad nicht erlaubt: {path}")
+        data = json.dumps({"postfach": postfach, "path": path}).encode()
+        req = urllib.request.Request(
+            self.cfg["GMAIL_PROXY_URL"], data=data, method="POST",
+            headers={"Content-Type": "application/json",
+                     "X-Waechter-Key": self.cfg["GMAIL_PROXY_KEY"],
+                     "User-Agent": "abmahner-waechter/1.0"})
+        deadline = time.monotonic() + 40
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = _read_bounded(resp, deadline, HTTP_JSON_MAX_BYTES + 1, 65536)
+                payload = json.loads(raw.decode("utf-8", "replace"))
+        except urllib.error.HTTPError as err:
+            raise StepError("gmail", f"Gmail-Proxy: HTTP {err.code}") from err
+        except OSError as err:
+            raise StepError("gmail", f"Gmail-Proxy nicht erreichbar: {err}") from err
+        except ValueError as err:
+            raise StepError("gmail", f"Gmail-Proxy: Antwort ungültig: {err}") from err
+        if not isinstance(payload, dict):
+            raise StepError("gmail", "Gmail-Proxy: Antwort ungültig")
+        return payload.get("statusCode"), payload.get("body")
 
     def gemini_classify(self, text):
         person = {"type": "OBJECT", "properties": {
@@ -1289,7 +1325,7 @@ def _zweitdomains_finden(cfg, clients, record, con=None):
 def _zweit_frage_text(cfg, partei, z, activity_id=None):
     return (f"Auf der Website von {partei} steht auch {z}. "
             f"Gehört diese Website ebenfalls zu {partei}? "
-            f"Bitte antworte im Chat mit Ja oder Nein: {_kanzlei_link(cfg, activity_id)}")
+            f"Bitte antworte im Chat mit Ja oder Nein: {_frage_link(cfg, activity_id)}")
 
 
 def _crm_such_anfrage(query):
@@ -2588,7 +2624,11 @@ def prove_person(cfg, clients, person, con=None, beleg_text="", dry_run=False):
         dom = _norm_domain(mail.rsplit("@", 1)[1])
         if not _domain_verworfen(cfg, clients, dom, con):
             domains.add(dom)
-    if any(m.rsplit("@", 1)[1] in FREEMAIL for m in mails):
+    hat_freemail = any(m.rsplit("@", 1)[1] in FREEMAIL for m in mails)
+    crm_mails, crm_domains = _crm_lead_kontakte(cfg, clients, con, name, firma, mails, domains)
+    mails += [m for m in crm_mails if m not in mails]
+    domains |= crm_domains
+    if hat_freemail:
         return {"name": name, "firma": firma, "mails": mails,
                 "domains": sorted(domains), "candidates": [], "bekannt": False}
     candidates = []
@@ -2977,6 +3017,58 @@ def _crm_treffer_exakt(lead, mails, domains):
     return False
 
 
+def _crm_lead_kontakte(cfg, clients, con, name, firma, mails, domains):
+    """Kontakt-Mails/Domains des exakten CRM-Leads der Partei (A1uu-3).
+
+    Suche über Name bzw. Mail; exakt heißt Kontakt-Mail, Mail-Domain oder
+    Website des Leads trifft die belegten Werte. Domains nur bei Name im
+    Betreiber-Block oder belegter Mail-Domain; Freemail nur als Mail, eigene
+    Domains nie.
+    """
+    if clients is None or (not mails and not domains):
+        return [], set()
+    mailset = {m.lower() for m in mails}
+    domainset = set(domains)
+    abfragen = []
+    for roh in (firma, name):
+        if roh:
+            sauber = _crm_such_anfrage(roh)
+            if sauber and sauber not in abfragen:
+                abfragen.append(sauber)
+    abfragen += [f'email:"{m}"' for m in mails if f'email:"{m}"' not in abfragen]
+    kanzlei = str((cfg or {}).get("KANZLEI_LEAD_ID") or "")
+    neu_m, neu_d, gesehen = [], set(), set()
+    for abfrage in abfragen:
+        try:
+            treffer = clients.crm_lead_search(abfrage) or []
+        except Exception as err:
+            if _error_step(err) == "crm" and "HTTP 400" in str(err):
+                continue  # wie _crm_candidates: nur diese Quelle leer
+            raise
+        for lead in treffer:
+            if not isinstance(lead, dict):
+                continue
+            lid = str(lead.get("id") or "")
+            if (lid and lid in gesehen) or (lid and lid == kanzlei):
+                continue
+            if not _crm_treffer_exakt(lead, mailset, domainset):
+                continue
+            if lid:
+                gesehen.add(lid)
+            for mail in _clean_mails(_crm_kontakt_mails(lead), cfg, clients, con):
+                if mail not in mails and mail not in neu_m:
+                    neu_m.append(mail)
+                dom = _norm_domain(mail.rsplit("@", 1)[1])
+                if not dom or dom in FREEMAIL or dom in domains or dom in neu_d:
+                    continue
+                if _domain_verworfen(cfg, clients, dom, con):
+                    continue
+                seiten = _impressum_seiten(clients, dom)[1]
+                if any(_alt_a_regel(seite, name, firma) for seite in seiten):
+                    neu_d.add(dom)
+    return neu_m, neu_d
+
+
 def _abmahn_datum(beleg):
     dt = _parse_time(beleg) or _now()
     return dt.strftime("%d.%m.%Y")
@@ -3207,6 +3299,82 @@ def _mark_processed(con, activity_id):
     con.commit()
 
 
+def _ist_gmail_id(activity_id):
+    return isinstance(activity_id, str) and activity_id.startswith("gmail:")
+
+
+def _betreff_norm(subject):
+    return re.sub(r"\s+", " ", _betreff_kern(subject or "").lower()).strip()
+
+
+def _nachricht_id(activity):
+    for key in ("message_id", "message-id", "Message-ID", "rfc822_message_id"):
+        wert = activity.get(key)
+        if isinstance(wert, str) and wert.strip():
+            return wert.strip().lower()
+    headers = activity.get("headers")
+    if isinstance(headers, dict):
+        for key, wert in headers.items():
+            if str(key).lower() == "message-id" and isinstance(wert, str) and wert.strip():
+                return wert.strip().lower()
+    return ""
+
+
+def _doppelt_verarbeitet(con, activity):
+    """True, wenn derselbe Inhalt schon auf der anderen Seite (CRM/Gmail) verarbeitet ist."""
+    fremd = "crm" if _ist_gmail_id(activity.get("id")) else "gmail"
+    mid = _nachricht_id(activity)
+    if mid and _processed(con, f"{fremd}-mid:{mid}"):
+        return True
+    norm = _betreff_norm(activity.get("subject"))
+    dt = _parse_time(activity.get("date_created"))
+    if norm and dt:
+        tag = dt.astimezone(timezone.utc).date()
+        for delta in (-1, 0, 1):
+            if _processed(con, f"{fremd}-sub:{norm}|{(tag + timedelta(days=delta)).isoformat()}"):
+                return True
+    return False
+
+
+def _mark_verarbeitet(con, activity):
+    """ID plus Gegen-Schlüssel (Betreff/Tag, Message-ID) für den CRM/Gmail-Abgleich."""
+    _mark_processed(con, activity.get("id"))
+    richtung = "gmail" if _ist_gmail_id(activity.get("id")) else "crm"
+    norm = _betreff_norm(activity.get("subject"))
+    dt = _parse_time(activity.get("date_created"))
+    if norm and dt:
+        _mark_processed(con, f"{richtung}-sub:{norm}|{dt.astimezone(timezone.utc).date().isoformat()}")
+    mid = _nachricht_id(activity)
+    if mid:
+        _mark_processed(con, f"{richtung}-mid:{mid}")
+
+
+def _stand_merken_gmail(gmail_stand, activity):
+    """Gmail-Datum je Postfach merken (letzter = jüngster, die Liste ist sortiert)."""
+    teile = (activity.get("id") or "").split(":")
+    box = teile[1] if len(teile) > 2 else ""
+    if not box:
+        return
+    datum = activity.get("date_created")
+    alt = gmail_stand.get(box, (None, None))[1]
+    gmail_stand[box] = (datum, _parse_time(datum) or alt)
+
+
+def _gmail_cursor_vor(con, box, quelle_iso, stand):
+    """Gmail-Cursor vorrücken (nie zurück, nie in die Zukunft)."""
+    quelle_dt = _parse_time(quelle_iso)
+    datum, dt = stand or (None, None)
+    neu, neu_dt = (datum, dt) if dt and (quelle_dt is None or dt > quelle_dt) else (quelle_iso, quelle_dt)
+    if neu_dt and neu_dt > _now():
+        neu, neu_dt = _iso(_now()), _now()
+    if neu is None:
+        return
+    alt = _meta_get(con, f"gmail_cursor_{box}")
+    alt_dt = _parse_time(alt) if alt else None
+    if alt is None or (neu_dt and (alt_dt is None or neu_dt > alt_dt)):
+        _meta_set(con, f"gmail_cursor_{box}", neu)
+
+
 def _failure_count(con, activity_id):
     row = con.execute("SELECT count FROM activity_failures WHERE activity_id=?", (activity_id,)).fetchone()
     return row[0] if row else 0
@@ -3270,6 +3438,17 @@ def _kanzlei_link(cfg, activity_id=None):
     return base
 
 
+def _frage_link(cfg, activity_id):
+    """Fragen-Link: Gmail-Nachricht oder Kanzlei-Aktivität."""
+    if _ist_gmail_id(activity_id):
+        teile = activity_id.split(":", 2)
+        if len(teile) == 3 and teile[1] and teile[2]:
+            box = urllib.parse.quote(teile[1], safe="")
+            mid = urllib.parse.quote(teile[2], safe="")
+            return f"https://mail.google.com/mail/u/{box}@agentur-consulting.de/#all/{mid}"
+    return _kanzlei_link(cfg, activity_id)
+
+
 def _kandidat_label(domain, kandidat):
     """Domain mit Firma und Ort aus dem Betreiber-Block, soweit bekannt."""
     firma = ((kandidat or {}).get("firma") or "").strip()
@@ -3296,7 +3475,7 @@ def _unklar_text(cfg, records, activity_id=None):
             break
     texte = [label for _, label in labels]
     kopf = f"Neue Abmahnung von {parteien}: Ich finde keine eindeutige Website. "
-    link = _kanzlei_link(cfg, activity_id)
+    link = _frage_link(cfg, activity_id)
     if len(texte) == 1:
         return kopf + (f"Bitte prüfe, ob {texte[0]} zu {parteien} gehört, "
                        f"und antworte im Chat mit Ja oder Nein: {link}")
@@ -3313,7 +3492,7 @@ def _gift_text(cfg, activity):
     wann = f"vom {datum} („{betreff}“)" if betreff else f"vom {datum}"
     return (f"Eine Nachricht der Kanzlei {wann} konnte ich nicht auswerten. "
             f"Bitte prüfe, ob darin eine neue Abmahnung steht: "
-            f"{_kanzlei_link(cfg, activity.get('id'))}")
+            f"{_frage_link(cfg, activity.get('id'))}")
 
 
 _STICHWORTE_GEMEINSAM = ["abmahn", "spam", "zustellung einer nachricht",
@@ -3571,12 +3750,26 @@ def _kanzlei_ersetzen(persons, text):
     return out
 
 
+def _urheber_betreff(activity):
+    """True bei Urheber-Hinweis im Betreffkern (sperrt nie)."""
+    kern = _falte(_betreff_kern(activity.get("subject")))
+    return _URHEBER_RE.search(kern) is not None
+
+
 def _auto_schluessel(activity):
     """Auto-Sperre nur bei Stichwort im Betreffkern; Urheber-Hinweis nie."""
-    kern = _falte(_betreff_kern(activity.get("subject")))
-    if _URHEBER_RE.search(kern):
+    if _urheber_betreff(activity):
         return False
+    kern = _falte(_betreff_kern(activity.get("subject")))
     return ZWEI_SCHLUESSEL_RE.search(kern) is not None
+
+
+def _braucht_website_frage(record, schreiben_mails):
+    """Sofort gesperrte Schreiben-Mail-Partei mit unklarer Website (A1uu-2)."""
+    if record.get("bekannt") or not (schreiben_mails & set(record.get("mails") or [])):
+        return False
+    return any(c.get("sinnvoll") and not c.get("belegt")
+               for c in record.get("candidates") or [])
 
 
 def _nachname_im_betreff(tokens, zeilen):
@@ -3625,7 +3818,7 @@ def _rueckfall_text(cfg, activity):
     betreff = str(activity.get("subject") or "").strip()
     return (f"In einer Nachricht der Kanzlei vom {datum} („{betreff}“) könnte eine Abmahnung stehen, "
             f"ich finde aber keinen Abmahner. Bitte prüfe sie und nenne mir Name und Website: "
-            f"{_kanzlei_link(cfg, activity.get('id'))}")
+            f"{_frage_link(cfg, activity.get('id'))}")
 
 
 def _sperre_fehlt_text(partei):
@@ -3794,6 +3987,199 @@ def _drain_unklar_fragen(clients, con):
     con.commit()
 
 
+class _GmailAbbruch(Exception):
+    """Proxy-Fehler einer Box: der Aufrufer journaliert, der Cursor bleibt, weiter."""
+
+
+def _gmail_boxen(cfg):
+    roh = (cfg.get("GMAIL_POSTFAECHER") or "").strip()
+    if not roh:
+        return list(GMAIL_POSTFAECHER_DEFAULT)
+    return [b.strip() for b in roh.split(",") if b.strip()]
+
+
+def _gmail_quelle(cfg, con, box, since):
+    """(after-Datum, quelle_iso): --since, Cursor, GMAIL_START oder 7 Tage zurück."""
+    quelle = _parse_time(since)
+    if quelle is None:
+        quelle = _parse_time(_meta_get(con, f"gmail_cursor_{box}"))
+    if quelle is None:
+        quelle = _parse_time((cfg.get("GMAIL_START") or "").strip() or None)
+    if quelle is None:
+        quelle = _now() - timedelta(days=7)
+    return quelle, _iso(quelle)
+
+
+def _gmail_b64(data):
+    """Base64url ohne Padding (Gmail-Format) nach Bytes; b"" bei Fehlern."""
+    try:
+        s = "".join(str(data or "").split())
+        return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+    except (ValueError, TypeError):
+        return b""
+
+
+def _gmail_teile(payload):
+    """Alle MIME-Teile tiefenweise (Payload selbst zuerst)."""
+    stapel = [payload or {}]
+    while stapel:
+        teil = stapel.pop(0)
+        yield teil
+        stapel += [p for p in teil.get("parts") or [] if isinstance(p, dict)]
+
+
+def _gmail_text(payload):
+    """Mail-Text: text/plain bevorzugt, sonst HTML gestrippt."""
+    html = ""
+    for teil in _gmail_teile(payload):
+        typ = str(teil.get("mimeType") or "").lower()
+        daten = (teil.get("body") or {}).get("data")
+        if typ == "text/plain" and daten:
+            return _gmail_b64(daten).decode("utf-8", "replace")
+        if typ == "text/html" and daten and not html:
+            html = _gmail_b64(daten).decode("utf-8", "replace")
+    return _strip_tags(html) if html else ""
+
+
+def _kanzlei_absender(from_wert):
+    """True, wenn die Absender-Domain eine Kanzlei-Domain ist."""
+    treffer = MAIL_FIND_RE.search(from_wert or "")
+    dom = _norm_domain(treffer.group(0)) if treffer else ""
+    if not dom:
+        return False
+    if any(dom == d or dom.endswith("." + d) for d in ABMAHN_GMAIL_SENDER):
+        return True
+    return EXCLUDED_RE.search(dom) is not None
+
+
+def _gmail_treffer(from_wert, betreff, text):
+    """Lokaler Filter: Kanzlei-Absender plus CY-AZ, Gegenstrich oder § 7 UWG."""
+    return _kanzlei_absender(from_wert) and \
+        ABMAHN_GMAIL_LOKAL_RE.search(f"{betreff or ''}\n{text or ''}") is not None
+
+
+def _gmail_aktivitaet(box, body):
+    """Volle Gmail-Nachricht als Aktivitäts-Dict für die vorhandene Auswertung."""
+    payload = body.get("payload") or {}
+    headers = {}
+    for eintrag in payload.get("headers") or []:
+        if isinstance(eintrag, dict) and eintrag.get("name"):
+            headers.setdefault(str(eintrag["name"]).lower(), str(eintrag.get("value") or ""))
+    try:
+        datum = _iso(datetime.fromtimestamp(int(body.get("internalDate")) / 1000,
+                                           tz=timezone.utc))
+    except (TypeError, ValueError):
+        datum = _iso(_now())
+    return {"id": f"gmail:{box}:{body.get('id')}", "subject": headers.get("subject", ""),
+            "body_text": _gmail_text(payload), "date_created": datum,
+            "from": headers.get("from", ""), "message_id": headers.get("message-id", "")}
+
+
+def _gmail_abruf(hole, box, pfad):
+    """(status, body) oder _GmailAbbruch bei Transportfehlern."""
+    try:
+        return hole(box, pfad)
+    except (ValueError, AssertionError):
+        raise
+    except Exception as err:
+        raise _GmailAbbruch(err) from err
+
+
+def _gmail_pdf_texte(hole, box, mid, payload):
+    """PDF-Anhangtexte einer Nachricht (tolerant je Anhang, wie _anhang_texte)."""
+    ids = []
+    for teil in _gmail_teile(payload):
+        if len(ids) >= ATTACHMENT_MAX_PDFS:
+            break
+        typ = str(teil.get("mimeType") or "").lower()
+        aid = (teil.get("body") or {}).get("attachmentId")
+        if aid and (str(teil.get("filename") or "").lower().endswith(".pdf")
+                    or "pdf" in typ):
+            ids.append(aid)
+    texte = []
+    for aid in ids:
+        try:
+            status, body = hole(box, f"messages/{mid}/attachments/{aid}")
+        except Exception as err:
+            print(f"abmahner-waechter: Gmail-Anhang {mid}/{aid} übersprungen: {err}",
+                  file=sys.stderr)
+            continue
+        if status != 200 or not isinstance(body, dict):
+            print(f"abmahner-waechter: Gmail-Anhang {mid}/{aid}: Proxy meldete {status}",
+                  file=sys.stderr)
+            continue
+        data = _gmail_b64((body or {}).get("data"))
+        if not data or len(data) > ATTACHMENT_MAX_BYTES:
+            continue  # leer oder größer als 5 MB: ohne Anhang weiter
+        text = _pdftotext(data)
+        if text.strip():
+            texte.append(text.strip())
+    return "".join("\n" + t for t in texte)
+
+
+def _gmail_box_lesen(cfg, hole, con, box, since, dry_run):
+    """([Aktivitäten], quelle_iso) einer Box; _GmailAbbruch bei Proxy-Fehlern."""
+    quelle, quelle_iso = _gmail_quelle(cfg, con, box, since)
+    tag = (quelle - timedelta(days=1)).astimezone(timezone.utc).strftime("%Y/%m/%d")
+    frage = f"after:{tag} {ABMAHN_GMAIL_QUERY}"
+    aktiv, token, seiten = [], None, 0
+    while True:
+        pfad = f"messages?q={urllib.parse.quote(frage)}&maxResults=50"
+        if token:
+            pfad += f"&pageToken={urllib.parse.quote(token)}"
+        status, body = _gmail_abruf(hole, box, pfad)
+        if status != 200 or not isinstance(body, dict):
+            raise _GmailAbbruch(f"Proxy meldete {status}")
+        for eintrag in body.get("messages") or []:
+            mid = eintrag.get("id") if isinstance(eintrag, dict) else None
+            if not mid:
+                continue
+            schluessel = f"gmail:{box}:{mid}"
+            if _processed(con, schluessel):
+                continue
+            status, voll = _gmail_abruf(hole, box, f"messages/{mid}?format=full")
+            if status != 200 or not isinstance(voll, dict):
+                raise _GmailAbbruch(f"Nachricht {mid}: Proxy meldete {status}")
+            mail = _gmail_aktivitaet(box, voll)
+            if _doppelt_verarbeitet(con, mail):
+                if not dry_run:
+                    _mark_verarbeitet(con, mail)
+                continue
+            if not _gmail_treffer(mail.get("from"), mail.get("subject"),
+                                  mail.get("body_text")):
+                if not dry_run:
+                    _mark_processed(con, schluessel)
+                continue
+            mail["body_text"] += _gmail_pdf_texte(hole, box, mid, voll.get("payload") or {})
+            aktiv.append(mail)
+        token = body.get("nextPageToken")
+        seiten += 1
+        if not token or seiten >= 100:
+            break
+    return aktiv, quelle_iso
+
+
+def _gmail_aktivitaeten(cfg, clients, con, since, dry_run):
+    """(Aktivitäten, quellen): je Postfach suchen, Treffer holen; Fehler je Box ins Journal."""
+    if not (cfg.get("GMAIL_PROXY_URL") or "").strip() \
+            or not (cfg.get("GMAIL_PROXY_KEY") or "").strip():
+        return [], {}
+    hole = getattr(clients, "gmail_proxy", None)
+    if not callable(hole):
+        print("abmahner-waechter: Gmail übersprungen: kein Abrufweg", file=sys.stderr)
+        return [], {}
+    aktiv, quellen = [], {}
+    for box in _gmail_boxen(cfg):
+        try:
+            gefunden, quelle_iso = _gmail_box_lesen(cfg, hole, con, box, since, dry_run)
+        except _GmailAbbruch as err:
+            print(f"abmahner-waechter: Gmail {box}: {err}", file=sys.stderr)
+            continue  # Cursor bleibt stehen, Tick läuft weiter
+        aktiv += gefunden
+        quellen[box] = quelle_iso
+    return aktiv, quellen
+
+
 def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
     """Eine Aktivität einordnen, belegen und handeln; liefert den Status."""
     ctx = {} if ctx is None else ctx
@@ -3835,9 +4221,16 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
                for p in persons]
     proven = [r for r in records if r["mails"] or r["domains"]]
     offen = [r for r in records if not (r["mails"] or r["domains"])]
+    schreiben_mails = {m for m, _ in _schreiben_mails(text, cfg, clients, con)}
+    nachfrage = []
     if proven and not _auto_schluessel(activity):
-        offen = proven + offen  # Stichwort nur im Text: höchstens fragen
-        proven = []
+        if _urheber_betreff(activity):
+            offen = proven + offen  # Urheber-Hinweis: höchstens fragen
+            proven = []
+        else:  # A1uu-2: Schreiben-Mails sofort sperren, Rest höchstens fragen
+            sofort = [r for r in proven if schreiben_mails & set(r["mails"])]
+            offen = [r for r in proven if not (schreiben_mails & set(r["mails"]))] + offen
+            proven = sofort
     if proven:
         beleg = str(activity.get("date_created") or "")
         act_id = str(activity.get("id") or "")
@@ -3915,23 +4308,28 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
                          "domains": sorted({d for r in proven for d in r["domains"]}),
                          "hits": [{k: h[k] for k in ("system", "campaign", "video", "shortId",
                                                      "reason", "value", "link")} for h in hits]})
-        if not offen:
+        nachfrage = [r for r in proven if _braucht_website_frage(r, schreiben_mails)]
+        if not offen and not nachfrage:
             return "eindeutig"
     fraglich = [r for r in offen if not r.get("bekannt")]
     zu_fragen = [r for r in fraglich
                  if not (proven and _hat_alt_verdacht(con, _norm_party(r)))]
-    if (zu_fragen and not dry_run
-            and not _bekannte_partei_im_betreff(cfg, activity.get("subject"), con)):
-        keys = [f"unklar:{_norm_party(r)}" for r in zu_fragen]
+    frage_records = list(zu_fragen)
+    if frage_records and _bekannte_partei_im_betreff(cfg, activity.get("subject"), con):
+        frage_records = []
+    frage_records += nachfrage
+    if frage_records and not dry_run:
+        keys = [f"unklar:{_norm_party(r)}" for r in frage_records]
         if any(_frage_faellig(con, key) for key in keys):
             _frage_stellen(con, clients, keys,
-                           _unklar_text(cfg, zu_fragen, activity.get("id")))
-    if fraglich:
+                           _unklar_text(cfg, frage_records, activity.get("id")))
+    alle_fraglich = fraglich + nachfrage
+    if alle_fraglich:
         findings.append({**base, "status": "unklar",
-                         "parteien": [_party(r) for r in fraglich],
-                         "mails": sorted({m for r in fraglich for m in r["mails"]}),
-                         "domains": sorted({d for r in fraglich for d in r["domains"]}),
-                         "candidates": [c for r in fraglich for c in r["candidates"]]})
+                         "parteien": [_party(r) for r in alle_fraglich],
+                         "mails": sorted({m for r in alle_fraglich for m in r["mails"]}),
+                         "domains": sorted({d for r in alle_fraglich for d in r["domains"]}),
+                         "candidates": [c for r in alle_fraglich for c in r["candidates"]]})
         return "unklar"
     if proven:
         return "eindeutig"
@@ -3977,18 +4375,21 @@ def run(cfg, clients, dry_run=False, since=None):
             if not has_more or not page:
                 break
             skip += len(page)
+        gmail_aktiv, gmail_quellen = _gmail_aktivitaeten(cfg, clients, con, since, dry_run)
         floor = datetime.min.replace(tzinfo=timezone.utc)
-        fresh = sorted(
-            (a for a in activities
-             if (_parse_time(a.get("date_created")) or floor) > (fetch_dt or floor)),
-            key=lambda a: _parse_time(a.get("date_created")) or floor)
+        crm_frisch = [a for a in activities
+                      if (_parse_time(a.get("date_created")) or floor) > (fetch_dt or floor)]
+        fresh = sorted(crm_frisch + gmail_aktiv,
+                       key=lambda a: _parse_time(a.get("date_created")) or floor)
         findings = []
         advanced = None
         advanced_dt = None
+        gmail_stand = {}
         abgebrochen = False
         ctx = {}
         for activity in fresh:
-            if not dry_run and _processed(con, activity.get("id")):
+            if not dry_run and (_processed(con, activity.get("id"))
+                                or _doppelt_verarbeitet(con, activity)):
                 continue
             try:
                 process_activity(cfg, clients, con, activity, dry_run, findings, ctx)
@@ -4004,9 +4405,12 @@ def run(cfg, clients, dry_run=False, since=None):
                     # Sperr-/Löschfehler: nie überspringen, pending-Tabellen versuchen erneut
                     _throttled_alert(con, clients, step,
                                      f"Abmahner-Wächter: Fehler bei Aktivität {activity.get('id')} ({activity.get('date_created')}): {err}")
-                    _mark_processed(con, activity.get("id"))
-                    advanced = activity.get("date_created")
-                    advanced_dt = _parse_time(advanced) or advanced_dt
+                    _mark_verarbeitet(con, activity)
+                    if _ist_gmail_id(activity.get("id")):
+                        _stand_merken_gmail(gmail_stand, activity)
+                    else:
+                        advanced = activity.get("date_created")
+                        advanced_dt = _parse_time(advanced) or advanced_dt
                     abgebrochen = True
                     break
                 count = _failure_count(con, activity.get("id")) + 1
@@ -4017,18 +4421,24 @@ def run(cfg, clients, dry_run=False, since=None):
                     findings.append({"id": activity.get("id"), "subject": activity.get("subject"),
                                      "date": activity.get("date_created"), "status": "übersprungen",
                                      "schritt": step})
-                    _mark_processed(con, activity.get("id"))
-                    advanced = activity.get("date_created")
-                    advanced_dt = _parse_time(advanced) or advanced_dt
+                    _mark_verarbeitet(con, activity)
+                    if _ist_gmail_id(activity.get("id")):
+                        _stand_merken_gmail(gmail_stand, activity)
+                    else:
+                        advanced = activity.get("date_created")
+                        advanced_dt = _parse_time(advanced) or advanced_dt
                     continue
                 _failure_bump(con, activity.get("id"), count, step)
                 _throttled_alert(con, clients, step,
                                  f"Abmahner-Wächter: Fehler bei Aktivität {activity.get('id')} ({activity.get('date_created')}): {err}")
                 return 1
             if not dry_run:
-                _mark_processed(con, activity.get("id"))
-            advanced = activity.get("date_created")
-            advanced_dt = _parse_time(advanced) or advanced_dt
+                _mark_verarbeitet(con, activity)
+            if _ist_gmail_id(activity.get("id")):
+                _stand_merken_gmail(gmail_stand, activity)
+            else:
+                advanced = activity.get("date_created")
+                advanced_dt = _parse_time(advanced) or advanced_dt
         if dry_run:
             stamp = _now().strftime("%Y%m%dT%H%M%S")
             with open(os.path.join(cfg["STATE_DIR"], f"dryrun-{stamp}.json"), "w", encoding="utf-8") as fh:
@@ -4042,6 +4452,8 @@ def run(cfg, clients, dry_run=False, since=None):
             old_dt = _parse_time(old) if old else None
             if old is None or (advanced_dt and (old_dt is None or advanced_dt > old_dt)):
                 set_cursor(con, advanced)
+        for box, quelle_iso in gmail_quellen.items():
+            _gmail_cursor_vor(con, box, quelle_iso, gmail_stand.get(box))
         if abgebrochen:
             return 1
         if con.execute("SELECT COUNT(*) FROM pending_blocks").fetchone()[0]:

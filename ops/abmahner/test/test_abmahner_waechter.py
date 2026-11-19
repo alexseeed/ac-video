@@ -4,6 +4,7 @@
 Gefälscht: CRM, Gemini, Impressum-HTTP, Instantly, Pitchlane, Mux, ops-alert,
 psql. Echt (Temp-Dateien): Zustands-SQLite und ac-video-DB.
 """
+import base64
 import csv
 import json
 import os
@@ -11,6 +12,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -1704,6 +1706,8 @@ class A1eNetz(Base):
             _Resp(200, {"data": [activity], "has_more": False}),
             TimeoutError("timed out"),
             _Resp(200, envelope),
+            _Resp(200, {"data": []}),  # A1uu-3: CRM-Lead-Kontakte (Firma)
+            _Resp(200, {"data": []}),  # A1uu-3: CRM-Lead-Kontakte (Mail)
             # A1u: Zweitdomain-Scan (Start, Impressum, Final-URL, Kontakt; ohne Mails)
             _Resp(200, {}),
             _Resp(200, {}),
@@ -1729,9 +1733,10 @@ class A1eNetz(Base):
         self.assertEqual(code, 0)
         self.assertEqual(self.cursor(), "2026-11-02T10:00:00+01:00")
         self.assertEqual(sleeps, [2])
-        self.assertEqual(fake.call_count, 17)
+        self.assertEqual(fake.call_count, 19)
         self.assertEqual([c.kwargs["timeout"] for c in fake.call_args_list],
-                         [30, 30, 120, 120, 25, 25, 25, 25, 30, 30, 30, 30, 120, 120, 120, 120, 30])
+                         [30, 30, 120, 120, 30, 30, 25, 25, 25, 25, 30, 30, 30, 30, 120, 120,
+                          120, 120, 30])
         gets = [c.args[0].full_url for c in fake.call_args_list
                 if "/legal_block/?" in c.args[0].full_url]
         self.assertEqual(gets, [
@@ -11617,6 +11622,489 @@ class A1tt4NameDrehen(Base):
     def test_mandantin_mit_anschrift_gedreht(self):
         self.assertEqual(w._mandant_aus_text(
             "Mandantin: Muster, Erika, Musterweg 1, 12345 Musterstadt"), "Erika Muster")
+
+
+def _gmail_ms(iso):
+    return str(int(datetime.fromisoformat(iso).timestamp() * 1000))
+
+
+def _gmail_b64(data):
+    roh = data.encode() if isinstance(data, str) else bytes(data)
+    return base64.urlsafe_b64encode(roh).decode().rstrip("=")
+
+
+def gmail_voll(mid, von, betreff, text, internal_iso, rfc_mid=None, pdf_ids=()):
+    """Volle Gmail-Nachricht (format=full). Nur Platzhalter."""
+    headers = [{"name": "From", "value": von},
+               {"name": "Subject", "value": betreff},
+               {"name": "Date", "value": "Tue, 03 Nov 2026 09:00:00 +0100"},
+               {"name": "Message-ID",
+                "value": rfc_mid or f"<{mid}@muster-kanzlei.example>"}]
+    teile = [{"mimeType": "text/plain", "filename": "",
+              "body": {"size": len(text), "data": _gmail_b64(text)}}]
+    for aid in pdf_ids:
+        teile.append({"mimeType": "application/pdf", "filename": "schreiben.pdf",
+                      "body": {"attachmentId": aid, "size": 100}})
+    return {"id": mid, "threadId": "thr-" + mid, "labelIds": ["INBOX"],
+            "internalDate": _gmail_ms(internal_iso),
+            "payload": {"mimeType": "multipart/mixed", "headers": headers,
+                        "parts": teile}}
+
+
+class FakeGmail:
+    """Fake-n8n-Proxy: clients.gmail_proxy = FakeGmail(). Nur Platzhalter."""
+
+    def __init__(self):
+        self.boxen = {}
+        self.anhaenge = {}
+        self.listen_status = {}
+        self.voll_status = {}
+        self.abfragen = []
+
+    def __call__(self, box, path):
+        self.abfragen.append((box, path))
+        if path.startswith("messages?q="):
+            if box in self.listen_status:
+                return self.listen_status[box]
+            alle = [m["id"] for m in self.boxen.get(box, [])]
+            frage = urllib.parse.parse_qs(
+                urllib.parse.urlsplit("x://y/" + path).query)
+            start = int((frage.get("pageToken") or ["0"])[0] or 0)
+            limit = int((frage.get("maxResults") or ["50"])[0])
+            seite = alle[start:start + limit]
+            body = {"resultSizeEstimate": len(alle)}
+            if seite:
+                body["messages"] = [{"id": mid, "threadId": "thr"}
+                                    for mid in seite]
+            if start + limit < len(alle):
+                body["nextPageToken"] = str(start + limit)
+            return 200, body
+        if "/attachments/" in path:
+            mid, _, aid = path[len("messages/"):].split("?")[0].partition(
+                "/attachments/")
+            data = self.anhaenge.get((mid, aid))
+            if data is None:
+                return 404, {}
+            return 200, {"attachmentId": aid, "size": len(data),
+                         "data": _gmail_b64(data)}
+        if path.startswith("messages/"):
+            mid = path[len("messages/"):].split("?")[0]
+            if mid in self.voll_status:
+                return self.voll_status[mid]
+            for ms in self.boxen.values():
+                for nachricht in ms:
+                    if nachricht["id"] == mid:
+                        return 200, json.loads(json.dumps(nachricht))
+            return 404, {}
+        raise AssertionError(f"unerlaubter Gmail-Pfad: {path}")
+
+    def voll_abrufe(self, mid=None):
+        out = [p for _, p in self.abfragen if "?format=full" in p]
+        return [p for p in out if mid is None or mid in p]
+
+    def such_abfragen(self, box=None):
+        return [(b, p) for b, p in self.abfragen
+                if p.startswith("messages?q=") and (box is None or b == box)]
+
+
+class A1uuGmailBasis(Base):
+    BETREFF = ("Fristablauf | Rechtsanwaltliche Vertretung: Muster ./. "
+               "Heeg Consulting GmbH – Az: CY-12345-MM")
+    PDF_TEXT = ("Mandant: Max Muster\nDie Werbung ging "
+                "an die E-Mail-Adresse max@muster-a.example.")
+
+    def _gmail_cfg(self, boxen="support,alexander"):
+        self.cfg["GMAIL_PROXY_URL"] = "https://n8n.example/webhook/gmail"
+        self.cfg["GMAIL_PROXY_KEY"] = "FIXTURE-GMAIL-KEY"
+        self.cfg["GMAIL_POSTFAECHER"] = boxen
+        self.cfg["GMAIL_START"] = "2026-11-01T00:00:00+00:00"
+        self.fake_gmail = FakeGmail()
+        self.clients.gmail_proxy = self.fake_gmail
+
+    def _kanzlei_gemini(self):
+        self.clients.gemini_default = gemini_fall(
+            "abmahnung", person("abmahner", firma="Muster Rechtsanwaltsgesellschaft mbH"))
+
+    def _beleg_seiten_muster_a(self):
+        self.clients.pages = {
+            "https://muster-a.example":
+                "<html><body>Start <a href='/impressum'>Impressum</a></body></html>",
+            "https://muster-a.example/impressum":
+                "<html><body><h1>Impressum</h1>"
+                "<p>Max Muster, Musterweg 1, 12345 Musterstadt</p></body></html>",
+        }
+
+    def _abmahn_mail(self, mid="uu-mail-1", box="support",
+                     datum="2026-11-03T09:00:00+00:00"):
+        nachricht = gmail_voll(
+            mid, "kontakt@muster-kanzlei.example", self.BETREFF,
+            "Sehr geehrte Damen und Herren,\nanbei unser Schreiben zum Az. CY-12345-MM.",
+            datum, pdf_ids=("uu-ang-1",))
+        self.fake_gmail.boxen.setdefault(box, []).append(nachricht)
+        self.fake_gmail.anhaenge[(mid, "uu-ang-1")] = b"%PDF-fake"
+        return nachricht
+
+    def _lauf_mit_pdf(self, **kwargs):
+        with patch("abmahner_waechter._pdftotext", return_value=self.PDF_TEXT):
+            return w.run(self.cfg, self.clients, **kwargs)
+
+
+class A1uuGmailLesen(A1uuGmailBasis):
+    """A1uu.1: Postfächer über n8n-Proxy lesen. Nur Platzhalter."""
+
+    def test_schreiben_mail_wird_sofort_gesperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self._gmail_cfg()
+        self._kanzlei_gemini()
+        self._beleg_seiten_muster_a()
+        self._abmahn_mail()
+        self.assertEqual(self._lauf_mit_pdf(), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["max@muster-a.example", "muster-a.example"])
+        self.assertEqual({(p["kind"], p["value"]) for p in self.clients.legal_posts},
+                         {("email", "max@muster-a.example"),
+                          ("domain", "muster-a.example")})
+        self.assertEqual(self.clients.alerts, [])
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            bekannt = con.execute("SELECT mails_json FROM known_parties WHERE norm_partei=?",
+                                  ("max muster",)).fetchone()
+            ids = [r[0] for r in con.execute(
+                "SELECT activity_id FROM processed_activities").fetchall()]
+        finally:
+            con.close()
+        self.assertEqual(json.loads(bekannt[0]), ["max@muster-a.example"])
+        self.assertIn("gmail:support:uu-mail-1", ids)
+        self.assertEqual(self.meta("gmail_cursor_support"), "2026-11-03T09:00:00+00:00")
+        fragen = self.fake_gmail.such_abfragen("support")
+        self.assertEqual(len(fragen), 1)
+        roh = urllib.parse.unquote(fragen[0][1])
+        self.assertIn("after:2026/10/31", roh)
+        self.assertIn("from:kp-recht.de", roh)
+        self.assertIn("Abmahnung", roh)
+        self.assertIn("from:cyfire.de", w.ABMAHN_GMAIL_QUERY)
+
+    def test_zweiter_tick_keine_erneute_verarbeitung(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self._gmail_cfg()
+        self._kanzlei_gemini()
+        self._beleg_seiten_muster_a()
+        self._abmahn_mail()
+        self.assertEqual(self._lauf_mit_pdf(), 0)
+        self.assertEqual(len(self.fake_gmail.voll_abrufe("uu-mail-1")), 1)
+        self.assertEqual(self._lauf_mit_pdf(), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["max@muster-a.example", "muster-a.example"])
+        self.assertEqual(self.clients.alerts, [])
+        self.assertEqual(len(self.fake_gmail.voll_abrufe("uu-mail-1")), 1)
+
+    def test_newsletter_ohne_merkmal_wird_nicht_verarbeitet(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self._gmail_cfg()
+        self.fake_gmail.boxen["support"] = [
+            gmail_voll("uu-news-1", "newsletter@kp-recht.de", "Neuigkeiten im Oktober",
+                       "Lesen Sie unsere Hinweise zum Datenschutz.",
+                       "2026-11-03T09:00:00+00:00")]
+        aufrufe = []
+        orig = self.clients.gemini_classify
+
+        def zaehle(text):
+            aufrufe.append(text)
+            return orig(text)
+
+        self.clients.gemini_classify = zaehle
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [])
+        self.assertEqual(aufrufe, [])
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(len(self.fake_gmail.voll_abrufe("uu-news-1")), 1)
+
+    def test_proxy_429_journal_cursor_bleibt_tick_laeuft(self):
+        import io
+        from contextlib import redirect_stderr
+        self.set_cursor()
+        self.make_ac_db([])
+        self._gmail_cfg()
+        self._kanzlei_gemini()
+        self._beleg_seiten_muster_a()
+        self.fake_gmail.listen_status["support"] = (429, {})
+        self._abmahn_mail(box="alexander")
+        buf = io.StringIO()
+        with patch("abmahner_waechter._pdftotext", return_value=self.PDF_TEXT):
+            with redirect_stderr(buf):
+                self.assertEqual(w.tick(self.cfg, self.clients), 0)
+        err = buf.getvalue()
+        self.assertIn("Gmail", err)
+        self.assertIn("support", err)
+        self.assertIn("429", err)
+        self.assertNotIn("FIXTURE-GMAIL-KEY", err)
+        self.assertIsNone(self.meta("gmail_cursor_support"))
+        self.assertEqual(self.meta("gmail_cursor_alexander"), "2026-11-03T09:00:00+00:00")
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["max@muster-a.example", "muster-a.example"])
+
+    def test_dry_run_liest_ohne_sperre_und_cursor(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self._gmail_cfg()
+        self._kanzlei_gemini()
+        self._beleg_seiten_muster_a()
+        self._abmahn_mail()
+        self.assertEqual(self._lauf_mit_pdf(dry_run=True), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [])
+        self.assertIsNone(self.meta("gmail_cursor_support"))
+        self.assertIsNone(self.meta("gmail_cursor_alexander"))
+        fund = [f for f in self.dryrun_report()["activities"]
+                if f["id"].startswith("gmail:")]
+        self.assertEqual(len(fund), 1)
+        self.assertEqual(fund[0]["status"], "eindeutig")
+        self.assertEqual(fund[0]["mails"], ["max@muster-a.example"])
+
+    def test_seit_flag_gilt_fuer_gmail(self):
+        self.make_ac_db([])
+        self._gmail_cfg()
+        self.assertEqual(w.run(self.cfg, self.clients, since="2026-11-05T00:00:00+00:00"), 0)
+        roh = urllib.parse.unquote(self.fake_gmail.such_abfragen("support")[0][1])
+        self.assertIn("after:2026/11/04", roh)
+        self.assertEqual(self.meta("gmail_cursor_support"), "2026-11-05T00:00:00+00:00")
+
+    def test_frage_link_zeigt_auf_gmail(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self._gmail_cfg()
+        self.clients.gemini_default = gemini_fall(
+            "abmahnung", person("abmahner", name="Erik Beispiel"))
+        self.fake_gmail.boxen["support"] = [
+            gmail_voll("uu-unklar-1", "kontakt@muster-kanzlei.example",
+                       "Az CY-99999-MM ./. Heeg Consulting GmbH",
+                       "Bitte um Stellungnahme.", "2026-11-03T09:00:00+00:00")]
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        link = ("https://mail.google.com/mail/u/support@agentur-consulting.de/"
+                "#all/uu-unklar-1")
+        self.assertTrue(self.clients.alerts[0].endswith(link), self.clients.alerts[0])
+        self.assertNotIn(self.cfg["KANZLEI_LEAD_URL"], self.clients.alerts[0])
+
+    def test_crm_twin_wird_nicht_doppelt_gesperrt(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self._gmail_cfg()
+        betreff = "Abmahnung: Max Muster"
+        self.clients.activities = [
+            act("crm-1", "2026-11-02T10:00:00+01:00", betreff, "Max Muster mahnt ab.")]
+        self.clients.gemini = {"crm-1": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster", mails=["max@muster-a.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["max@muster-a.example", "muster-a.example"])
+        self.fake_gmail.boxen["support"] = [
+            gmail_voll("uu-twin-1", "kontakt@muster-kanzlei.example", betreff,
+                       "Max Muster mahnt ab. CY-00001", "2026-11-03T10:00:00+01:00",
+                       rfc_mid="<anders-1@kanzlei.example>")]
+        self.clients.gemini_default = gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster", mails=["max@muster-a.example"]))
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["max@muster-a.example", "muster-a.example"])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_gleiche_message_id_bremst_crm(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self._gmail_cfg()
+        self._kanzlei_gemini()
+        self._beleg_seiten_muster_a()
+        self.fake_gmail.boxen["support"] = [
+            gmail_voll("uu-mid-1", "kontakt@muster-kanzlei.example", self.BETREFF,
+                       "Anbei unser Schreiben zum Az. CY-12345-MM.",
+                       "2026-11-03T09:00:00+00:00",
+                       rfc_mid="<uu-gleich-1@kanzlei.example>", pdf_ids=("uu-ang-9",))]
+        self.fake_gmail.anhaenge[("uu-mid-1", "uu-ang-9")] = b"%PDF-fake"
+        self.assertEqual(self._lauf_mit_pdf(), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["max@muster-a.example", "muster-a.example"])
+        twin = act("crm-2", "2026-11-04T10:00:00+01:00", "Weitergeleitetes Kanzlei-Schreiben",
+                   "Siehe Anhang.")
+        twin["message_id"] = "<uu-gleich-1@kanzlei.example>"
+        self.clients.activities = [twin]
+        self.clients.gemini = {"crm-2": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster", mails=["max@muster-a.example"]))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["max@muster-a.example", "muster-a.example"])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_proxy_vertrag(self):
+        self.cfg["GMAIL_PROXY_URL"] = "https://n8n.example/webhook/gmail"
+        self.cfg["GMAIL_PROXY_KEY"] = "FIXTURE-GMAIL-KEY"
+        aufrufe = []
+
+        class Resp:
+            status = 200
+
+            def __init__(self, payload):
+                self.rest = json.dumps(payload).encode()
+
+            def read(self, n=-1):
+                if n is None or n < 0:
+                    chunk, self.rest = self.rest, b""
+                else:
+                    chunk, self.rest = self.rest[:n], self.rest[n:]
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake(req, timeout=None):
+            aufrufe.append(req)
+            return Resp({"statusCode": 200, "body": {"resultSizeEstimate": 0}})
+
+        with patch("abmahner_waechter.urllib.request.urlopen", fake):
+            status, body = w.Clients(self.cfg).gmail_proxy(
+                "support", "messages?q=after%3A2026%2F11%2F01&maxResults=50")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"resultSizeEstimate": 0})
+        self.assertEqual(len(aufrufe), 1)
+        self.assertEqual(aufrufe[0].get_header("X-waechter-key"), "FIXTURE-GMAIL-KEY")
+        self.assertEqual(json.loads(aufrufe[0].data.decode()),
+                         {"postfach": "support",
+                          "path": "messages?q=after%3A2026%2F11%2F01&maxResults=50"})
+        with patch("abmahner_waechter.urllib.request.urlopen", fake):
+            with self.assertRaises(ValueError):
+                w.Clients(self.cfg).gmail_proxy("support", "users/me/profile")
+            self.assertEqual(len(aufrufe), 1)
+
+        def rate_limited(req, timeout=None):
+            aufrufe.append(req)
+            return Resp({"statusCode": 429, "body": {}})
+
+        with patch("abmahner_waechter.urllib.request.urlopen", rate_limited):
+            status, _ = w.Clients(self.cfg).gmail_proxy("support", "messages?q=x&maxResults=50")
+        self.assertEqual(status, 429)
+        self.assertEqual(len(aufrufe), 2)
+
+
+class A1uuSofortSperre(Base):
+    """A1uu.2: Schreiben-Mail sofort sperren, Website-Frage danach. Nur Platzhalter."""
+
+    def test_schreiben_mail_ohne_betreff_stichwort_sperrt_sofort(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("uu2a", "2026-11-02T10:00:00+01:00", "Ihre Nachricht vom 12.01.2026",
+                "Anbei die Abmahnung. Die Werbung ging "
+                "an die E-Mail-Adresse max@muster-s2.example.")]
+        self.clients.gemini = {"uu2a": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["max@muster-s2.example", "muster-s2.example"])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_urheber_betreff_sperrt_auch_mit_schreiben_mail_nie(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("uu2b", "2026-11-02T10:00:00+01:00",
+                "Abmahnung wegen Urheberrechtsverletzung",
+                "Die Werbung ging an die E-Mail-Adresse max@muster-u.example.")]
+        self.clients.gemini = {"uu2b": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster"))}
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+
+    def test_website_frage_folgt_nach_sofort_sperre(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("uu2c", "2026-11-02T10:00:00+01:00", "Abmahnung: Max Muster",
+                "Die Werbung ging an die E-Mail-Adresse max@muster-s.example.")]
+        self.clients.gemini = {"uu2c": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster", domains=["kandidat-s.example"]))}
+        self.clients.pages = {
+            "https://kandidat-s.example": "<html><body>Start</body></html>",
+            "https://kandidat-s.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Familie Muster, Berlin</p></body></html>",
+        }
+        self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["max@muster-s.example", "muster-s.example"])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("kandidat-s.example", self.clients.alerts[0])
+        self.assertIn("Max Muster", self.clients.alerts[0])
+
+
+class A1uuCrmLeadKontakte(Base):
+    """A1uu.3: CRM-Lead des Abmahners. Nur Platzhalter."""
+
+    LEAD = {"id": "lead_uu", "emails": ["max@muster-a.example"],
+            "contacts": [{"email": "max@muster-a.example"},
+                         {"email": "info@muster-b.example"}]}
+
+    def _fall(self, b_seite, leads=None):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("uu3", "2026-11-02T10:00:00+01:00", "Abmahnung: Max Muster",
+                "Max Muster mahnt ab.")]
+        self.clients.gemini = {"uu3": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster", mails=["max@muster-a.example"]))}
+        self.clients.leads = leads if leads is not None else {"Max Muster": [self.LEAD]}
+        self.clients.pages = {
+            "https://muster-b.example": "<html><body>Start</body></html>",
+            "https://muster-b.example/impressum": b_seite,
+        }
+        return w.run(self.cfg, self.clients)
+
+    def test_kontakt_domain_nur_mit_name_im_betreiber_block(self):
+        code = self._fall(
+            "<html><body><h2>Impressum</h2>"
+            "<p>Inhaber: Max Muster, Musterweg 1, 12345 Musterstadt</p></body></html>")
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["info@muster-b.example", "max@muster-a.example",
+                          "muster-a.example", "muster-b.example"])
+        self.assertEqual(self.clients.alerts, [])
+
+    def test_domain_ohne_namen_nur_mail(self):
+        code = self._fall(
+            "<html><body><h1>Impressum</h1><p>Ganz Andere Firma GmbH, Berlin</p></body></html>")
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["info@muster-b.example", "max@muster-a.example", "muster-a.example"])
+        self.assertNotIn("muster-b.example", self.clients.blocked)
+
+    def test_freemail_kontakt_nur_mail_eigene_nie(self):
+        lead = {"id": "lead_uu", "emails": ["max@muster-a.example"],
+                "contacts": [{"email": "max@muster-a.example"},
+                             {"email": "max.muster.uu@gmail.com"},
+                             {"email": "info@agentur-consulting.de"}]}
+        code = self._fall(
+            "<html><body><h1>Impressum</h1><p>Ganz Andere Firma GmbH, Berlin</p></body></html>",
+            leads={"Max Muster": [lead]})
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["max.muster.uu@gmail.com", "max@muster-a.example", "muster-a.example"])
+        self.assertNotIn("info@agentur-consulting.de", self.clients.blocked)
+
+    def test_unscharfer_lead_aendert_nichts(self):
+        code = self._fall(
+            "<html><body><h1>Impressum</h1><p>Ganz Andere Firma GmbH, Berlin</p></body></html>",
+            leads={"Max Muster": [{"id": "lead_fremd",
+                                   "emails": ["fremd@anders.example"]}]})
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["max@muster-a.example", "muster-a.example"])
 
 
 if __name__ == "__main__":

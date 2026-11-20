@@ -758,3 +758,195 @@ test('Leerlauf: Token bleibt abgelaufen, keine Anmeldeseite – still, stderr-Ze
   assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
   assert.ok(errs.some((l) => l === 'pitchlane_delete: Token nicht erneuert, keine Anmeldeseite – nächster Lauf versucht es erneut'));
 });
+
+// Leertab (20.11.2026, live belegt): PUT /json/new liefert zuerst ein leeres
+// Startdokument mit origin 'null' und readyState 'complete'; localStorage wirft
+// dort SecurityError. waitForReady muss das abwarten, evaluateTab die CDP-Ursache nennen.
+
+function fakeWSEmptyStart({ nullReads = 2, login, page }) {
+  // READY_EXPR meldet nullReads-mal origin 'null' bei readyState 'complete',
+  // danach Pitchlane. LOGIN_EXPR antwortet mit exceptionDetails (SecurityError,
+  // ohne result.value), solange die echte Origin noch fehlt.
+  const SECURITY_DESC = "SecurityError: Failed to read the 'localStorage' property from 'Window': Access is denied for this document.";
+  const sent = [];
+  let readyPolls = 0;
+  let sawReal = false;
+  return class FakeWS {
+    static sent = sent;
+    constructor(url) {
+      this.url = url;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      sent.push(msg);
+      const expr = msg.params?.expression ?? '';
+      const reply = (payload) => queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: msg.id, ...payload }) }));
+      if (expr.includes('location.reload')) {
+        reply({ result: { result: { value: JSON.stringify('reloaded') } } });
+      } else if (expr.includes('/api/videos/')) {
+        const ids = JSON.parse(expr.match(/for \(const id of (\[.*?\])\)/s)[1]);
+        reply({ result: { result: { value: JSON.stringify({ results: page(ids) }) } } });
+      } else if (expr.includes('auth0spajs')) {
+        if (!sawReal) {
+          reply({ result: { result: {}, exceptionDetails: { exception: { description: SECURITY_DESC }, text: 'Uncaught' } } });
+        } else {
+          reply({ result: { result: { value: evalLoginExpr(expr, login) } } });
+        }
+      } else if (expr.includes('location.origin')) {
+        readyPolls += 1;
+        if (readyPolls <= nullReads) {
+          reply({ result: { result: { value: JSON.stringify({ origin: 'null', ready: 'complete' }) } } });
+        } else {
+          sawReal = true;
+          reply({ result: { result: { value: JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' }) } } });
+        }
+      } else {
+        throw new Error(`unerwarteter Ausdruck: ${expr.slice(0, 60)}`);
+      }
+    }
+    close() {}
+  };
+}
+
+function fakeWSLoginAnswer({ answer }) {
+  // Antwortet auf LOGIN_EXPR mit dem vorgegebenen CDP-Payload (ohne id);
+  // READY_EXPR meldet Pitchlane bereit.
+  const sent = [];
+  return class FakeWS {
+    static sent = sent;
+    constructor(url) {
+      this.url = url;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      sent.push(msg);
+      const expr = msg.params?.expression ?? '';
+      let payload;
+      if (expr.includes('auth0spajs')) {
+        payload = answer;
+      } else if (expr.includes('location.origin')) {
+        payload = { result: { result: { value: JSON.stringify({ origin: 'https://app.pitchlane.com', ready: 'complete' }) } } };
+      } else {
+        throw new Error(`unerwarteter Ausdruck: ${expr.slice(0, 60)}`);
+      }
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: msg.id, ...payload }) }));
+    }
+    close() {}
+  };
+}
+
+test('Leertab Job: 2× origin null, dann Pitchlane – Löschungen laufen, Exit 0', async () => {
+  const jobs = [
+    { id: 1, video: 'AbC1234567-_XY', campaign: 'c1', shortId: 's1' },
+    { id: 2, video: 'Zz9182736455ab', campaign: 'c1', shortId: 's2' },
+  ];
+  const { execFn, calls } = fakeExecA1l({ exported: jobs });
+  const { fetchFn, calls: web } = fakeFetch();
+  const fresh = auth0Store(Math.floor(NOW / 1000) + 3600);
+  const WS = fakeWSEmptyStart({ nullReads: 2, login: fresh, page: (ids) => ids.map((video) => ({ video, status: 200, body: 'OK' })) });
+  const out = logger();
+  const code = await runJobs({ ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, nowMs: NOW, waitMs: 500, pollMs: 5, ...out });
+  assert.equal(code, 0);
+  const readyPolls = WS.sent.filter((m) => {
+    const e = m.params.expression;
+    return e.includes('location.origin') && !e.includes('auth0spajs');
+  });
+  assert.ok(readyPolls.length >= 3);
+  const report = calls.find((c) => c.argv[c.argv.length - 1] === 'queue-report');
+  assert.ok(report);
+  assert.deepEqual(JSON.parse(report.input), [
+    { id: 1, status: 200, body: 'OK' },
+    { id: 2, status: 200, body: 'OK' },
+  ]);
+  assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+  assert.ok(out.lines.some((l) => l === 'pitchlane_delete: 2/2 Videos gelöscht'));
+  assert.ok(web.some((c) => c.url.includes('/json/close/')));
+});
+
+test('Leertab Leerlauf: 2× origin null, dann Pitchlane – Stempel, keine Fehlermeldung', async () => {
+  const { execFn, calls } = fakeExecA1l({ exported: [] });
+  const { fetchFn, calls: web } = fakeFetch();
+  const fresh = auth0Store(Math.floor(NOW / 1000) + 3600);
+  const WS = fakeWSEmptyStart({ nullReads: 2, login: fresh, page: (ids) => [] });
+  const fs = memFs();
+  const out = logger();
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, loginStatePath: LOGIN_PATH, nowMs: NOW, fs, settleMs: 1, waitMs: 500, pollMs: 5, ...out,
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(fs.store.get(LOGIN_PATH)), { checked_at: NOW });
+  assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+  assert.ok(out.lines.some((l) => l === 'pitchlane_delete: keine offenen Aufträge'));
+  assert.ok(!out.lines.some((l) => l.includes('scheiterte')));
+  assert.ok(web.some((c) => c.url.includes('/json/close/')));
+});
+
+test('Leertab Timeout: nur origin null – „Tab wurde nicht bereit“, kein air-login-fehlt', async () => {
+  const jobs = [{ id: 1, video: 'AbC1234567-_XY', campaign: 'c1', shortId: 's1' }];
+  const { execFn, calls } = fakeExecA1l({ exported: jobs });
+  const { fetchFn, calls: web } = fakeFetch();
+  const WS = fakeWSEmptyStart({ nullReads: Infinity, login: auth0Store(null), page: (ids) => [] });
+  const logs = [];
+  const errs = [];
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, nowMs: NOW, waitMs: 50, pollMs: 5,
+    log: (v) => logs.push(String(v)), err: (v) => errs.push(String(v)),
+  });
+  assert.notEqual(code, 0);
+  assert.ok(errs.some((l) => l === 'pitchlane_delete: Löschen scheiterte (Tab wurde nicht bereit)'));
+  assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+  assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'queue-report'));
+  assert.ok(WS.sent.every((m) => !m.params.expression.includes('/api/videos/')));
+  assert.ok(web.some((c) => c.url.includes('/json/close/')));
+});
+
+test('Leertab evaluateTab: nennt die CDP-Ursache, höchstens 160 Zeichen, nie Ausdruck oder Token', async () => {
+  const jobs = [{ id: 1, video: 'AbC1234567-_XY', campaign: 'c1', shortId: 's1' }];
+  const desc = "SecurityError: Failed to read the 'localStorage' property from 'Window': Access is denied for this document. " + 'x'.repeat(100);
+  assert.ok(desc.length > 160);
+  const cases = [
+    [{ result: { result: {}, exceptionDetails: { exception: { description: desc }, text: 'Uncaught' } } }, 'SecurityError: Failed to read', 160],
+    [{ result: { result: {}, exceptionDetails: { text: 'Uncaught TypeError: x is null' } } }, 'Uncaught TypeError: x is null', null],
+    [{ error: { message: 'No target with given id' } }, 'No target with given id', null],
+  ];
+  for (const [answer, needle, maxLen] of cases) {
+    const { execFn, calls } = fakeExecA1l({ exported: jobs });
+    const { fetchFn } = fakeFetch();
+    const WS = fakeWSLoginAnswer({ answer });
+    const errs = [];
+    const code = await runJobs({
+      ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, nowMs: NOW, waitMs: 100, pollMs: 5,
+      log: () => {}, err: (v) => errs.push(String(v)),
+    });
+    assert.notEqual(code, 0);
+    const line = errs.find((l) => l.includes('CDP: leere Antwort'));
+    assert.ok(line);
+    assert.match(line, /CDP: leere Antwort \(/);
+    assert.ok(line.includes(needle));
+    if (maxLen) {
+      const cause = line.match(/\(([^()]*)\)\)$/)[1];
+      assert.equal(cause.length, maxLen);
+      assert.ok(cause.startsWith('SecurityError: '));
+    }
+    assert.doesNotMatch(line, /SECRET-AUTH0-TOKEN/);
+    assert.doesNotMatch(line, /auth0spajs/);
+    assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'air-login-fehlt'));
+    assert.ok(!calls.some((c) => c.argv[c.argv.length - 1] === 'queue-report'));
+  }
+});
+
+test('Leertab evaluateTab: ohne Details exakt „CDP: leere Antwort“', async () => {
+  const jobs = [{ id: 1, video: 'AbC1234567-_XY', campaign: 'c1', shortId: 's1' }];
+  const { execFn } = fakeExecA1l({ exported: jobs });
+  const { fetchFn } = fakeFetch();
+  const WS = fakeWSLoginAnswer({ answer: { result: { result: {} } } });
+  const errs = [];
+  const code = await runJobs({
+    ssh: 'ssh host /opt/x.py', execFn, fetchFn, WS, nowMs: NOW, waitMs: 100, pollMs: 5,
+    log: () => {}, err: (v) => errs.push(String(v)),
+  });
+  assert.notEqual(code, 0);
+  assert.ok(errs.some((l) => l === 'pitchlane_delete: Löschen scheiterte (CDP: leere Antwort)'));
+});

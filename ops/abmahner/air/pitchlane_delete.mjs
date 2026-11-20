@@ -84,8 +84,15 @@ async function evaluateTab(WSClass, debuggerUrl, expression) {
       ws.onerror = () => reject(new Error('CDP-Antwort scheiterte'));
       ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
     });
-    const value = JSON.parse(raw)?.result?.result?.value;
-    if (typeof value !== 'string') throw new Error('CDP: leere Antwort');
+    const parsed = JSON.parse(raw);
+    const value = parsed?.result?.result?.value;
+    if (typeof value !== 'string') {
+      const cause = parsed?.result?.exceptionDetails?.exception?.description
+        ?? parsed?.result?.exceptionDetails?.text
+        ?? parsed?.error?.message;
+      if (typeof cause === 'string' && cause.length > 0) throw new Error(`CDP: leere Antwort (${cause.slice(0, 160)})`);
+      throw new Error('CDP: leere Antwort');
+    }
     return JSON.parse(value);
   } finally {
     ws.close();
@@ -96,7 +103,8 @@ async function waitForReady(WSClass, debuggerUrl, waitMs, pollMs) {
   const deadline = Date.now() + waitMs;
   for (;;) {
     const state = await evaluateTab(WSClass, debuggerUrl, READY_EXPR);
-    if (state?.ready === 'complete') return { origin: state?.origin };
+    // Leeres Startdokument (origin 'null') ist noch nicht bereit – weiter abfragen.
+    if (state?.ready === 'complete' && state?.origin !== 'null') return { origin: state?.origin };
     if (Date.now() >= deadline) throw new Error('Tab wurde nicht bereit');
     await new Promise((r) => setTimeout(r, pollMs));
   }

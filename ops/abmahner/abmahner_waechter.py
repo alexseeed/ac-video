@@ -2531,6 +2531,61 @@ def _zusatz_zweitmerkmal(kandidat, seiten, name, firma, belegt, belegt_seiten, f
     return False
 
 
+def _belegt_kontext(cfg, clients, belegt, name, firma, beleg_text):
+    """(Impressum-Seiten, Anschrift-Schlüssel) belegter Domains fürs zweite Merkmal."""
+    gefundene = []
+    for stamm in sorted(belegt):
+        gefundene += _impressum_seiten(clients, stamm)[1]
+    schluessel = set()
+    for adresse in _feeder_adressen(cfg, belegt):
+        schluessel |= _anschrift_schluessel(adresse)
+    schluessel |= _beleg_merkmale(beleg_text, name, firma)[0]
+    return gefundene, schluessel
+
+
+def _bekannt_neues(cfg, clients, con, activity, text, person, record, schreiben_mails):
+    """(neue Mails, geprüfte neue Domains) einer bekannten Partei aus dem Schreiben.
+
+    Schreiben-Mails (A1tt) immer, sonstige neue Mails nur mit Betreff-Stichwort;
+    Urheber-Betreff sperrt nie. Neue Domains nur mit Name/Firmenkern im
+    Betreiber-Block plus zweitem Merkmal wie im Zusatzweg.
+    """
+    name, firma = record.get("name") or "", record.get("firma") or ""
+    if _urheber_betreff(activity):
+        return [], []
+    bek_mails, bek_domains, _ = _bekannte_werte(cfg, name, firma, con, clients)
+    neu = set(record.get("mails") or []) - set(bek_mails)
+    neu_mails = sorted((neu & set(schreiben_mails))
+                       | (neu if _auto_schluessel(activity) else set()))
+    kandidaten = []
+    for dom in [_norm_domain(m.rsplit("@", 1)[1]) for m in neu_mails] \
+            + [_norm_domain(d) for d in person.get("domains") or []]:
+        if dom and dom not in bek_domains and dom not in kandidaten:
+            kandidaten.append(dom)
+    if not kandidaten:
+        return neu_mails, []
+    raus = _ausgeschlossene_menge(cfg, con, _norm_party(record))
+    kontext, ok = None, []
+    for dom in kandidaten:
+        if dom in raus or _is_platform_host(dom) \
+                or _domain_verworfen(cfg, clients, dom, con):
+            continue
+        _, seiten = _impressum_seiten(clients, dom)
+        partei = _party(record)
+        if not any(_impressum_match_zusatz(p, name, firma) for p in seiten):
+            print(f"abmahner-waechter: bekannte Partei {partei}: {dom}"
+                  " ohne Namen im Betreiber-Block", file=sys.stderr)
+            continue
+        if kontext is None:
+            kontext = _belegt_kontext(cfg, clients, bek_domains, name, firma, text)
+        if not _zusatz_zweitmerkmal(dom, seiten, name, firma, bek_domains, *kontext):
+            print(f"abmahner-waechter: bekannte Partei {partei}: {dom}"
+                  " ohne zweites Merkmal", file=sys.stderr)
+            continue
+        ok.append(dom)
+    return neu_mails, sorted(ok)
+
+
 def _ab_partei(stueck, worte):
     """Stück ab dem ersten Parteiwort (Kanzlei-Anschrift davor zählt nicht)."""
     low = (stueck or "").lower()
@@ -2712,14 +2767,7 @@ def prove_person(cfg, clients, person, con=None, beleg_text="", dry_run=False):
             ok = False
         else:
             if belegt_cache is None:
-                gefundene = []
-                for stamm in sorted(belegt):
-                    gefundene += _impressum_seiten(clients, stamm)[1]
-                schluessel = set()
-                for adresse in _feeder_adressen(cfg, belegt):
-                    schluessel |= _anschrift_schluessel(adresse)
-                schluessel |= _beleg_merkmale(beleg_text, name, firma)[0]
-                belegt_cache = (gefundene, schluessel)
+                belegt_cache = _belegt_kontext(cfg, clients, belegt, name, firma, beleg_text)
             ok = _zusatz_zweitmerkmal(domain, seiten, name, firma, belegt, *belegt_cache)
             if not ok:
                 print(f"abmahner-waechter: {art}-Verdacht ohne zweites Merkmal: "
@@ -4351,8 +4399,9 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
         return "rueckfall" if anlass else "ignoriert"
     records = [prove_person(cfg, clients, p, con, beleg_text=text, dry_run=dry_run)
                for p in persons]
-    proven = [r for r in records if r["mails"] or r["domains"]]
-    offen = [r for r in records if not (r["mails"] or r["domains"])]
+    proven = [r for r in records if not r.get("bekannt") and (r["mails"] or r["domains"])]
+    offen = [r for r in records if not r.get("bekannt") and not (r["mails"] or r["domains"])]
+    bekannte = [(p, r) for p, r in zip(persons, records) if r.get("bekannt")]
     schreiben_mails = {m for m, _ in _schreiben_mails(text, cfg, clients, con)}
     nachfrage = []
     if proven and not _auto_schluessel(activity):
@@ -4363,12 +4412,22 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
             sofort = [r for r in proven if schreiben_mails & set(r["mails"])]
             offen = [r for r in proven if not (schreiben_mails & set(r["mails"]))] + offen
             proven = sofort
+    for person, record in bekannte:  # A1uu-5: nur Neues aus dem Schreiben sperren
+        neu_mails, neu_domains = _bekannt_neues(
+            cfg, clients, con, activity, text, person, record, schreiben_mails)
+        if neu_mails or neu_domains:
+            proven.append({"name": record.get("name") or "", "firma": record.get("firma") or "",
+                           "mails": neu_mails, "domains": neu_domains,
+                           "candidates": [], "bekannt": True})
+        else:
+            print(f"abmahner-waechter: bekannte Partei {_party(record)}: nichts Neues",
+                  file=sys.stderr)
     if proven:
         beleg = str(activity.get("date_created") or "")
         act_id = str(activity.get("id") or "")
         for record in proven:
             if record.get("bekannt"):
-                continue  # bekannt bleibt abruffrei; Zweitdomains kamen beim Erstbeleg mit
+                continue  # bekannt: keine Zweitdomains, nie eine Rückfrage
             zweit, fragen = _zweitdomains_finden(cfg, clients, record, con)
             herkunft = record.setdefault("zweit", {})
             for z, mails, d in zweit:
@@ -4476,6 +4535,13 @@ def process_activity(cfg, clients, con, activity, dry_run, findings, ctx=None):
                          "parteien": [_party(r) for r in offen],
                          "mails": sorted({m for r in offen for m in r["mails"]}),
                          "domains": sorted({d for r in offen for d in r["domains"]})})
+        return "ignoriert"
+    stille = [r for r in records if r.get("bekannt")]
+    if stille:  # A1uu-5: nur bekannte Parteien ohne Neues
+        findings.append({**base, "status": "ignoriert",
+                         "parteien": [_party(r) for r in stille],
+                         "mails": sorted({m for r in stille for m in r["mails"]}),
+                         "domains": sorted({d for r in stille for d in r["domains"]})})
         return "ignoriert"
     return "eindeutig"
 

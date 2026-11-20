@@ -1211,8 +1211,10 @@ class A1bThrottle(Base):
         self.clients.mux_status = 500
         self.clients.activities = [
             act("a2", "2026-11-02T11:00:00+01:00", "Abmahnung", "Text")]
+        # A1uu-5: a2 ist unbekannt (bekannte Wiederholung wäre ignoriert), trifft per
+        # Mail-Domain dasselbe Video und scheitert dort an Mux wie zuvor.
         self.clients.gemini["a2"] = gemini_fall(
-            "abmahnung", person("abmahner", firma="Firma A GmbH", mails=["x@firma-a.example"]))
+            "abmahnung", person("abmahner", name="Zweit Zedent", mails=["x@firma-a.example"]))
         self.assertNotEqual(w.run(self.cfg, self.clients), 0)
         # A1l P1: zweiter Lauf heilt Sperre, scheitert dann an Video-Retry (a1)
         # und am neuen Video (a2) → 2 neue Alarme (pending_video, mux)
@@ -3899,9 +3901,10 @@ class A1mBekannteAbmahner(Base):
             json.dump(data, fh)
         return path
 
-    def test_muster_bekannt_eindeutig_ohne_frage_ohne_suche(self):
+    def test_muster_bekannt_ignoriert_ohne_sperre_ohne_suche(self):
+        # A1uu-5: bekannte Partei ohne Neues: keine Sperre, keine Frage, kein Abruf.
         import io
-        from contextlib import redirect_stdout
+        from contextlib import redirect_stderr, redirect_stdout
         path = self._import_datei({"eindeutig": [
             {"partei": "Muster IT-Systems GmbH", "mails": [],
              "domains": ["muster-itsystems.example"], "beleg": "Akt R"}]})
@@ -3921,10 +3924,13 @@ class A1mBekannteAbmahner(Base):
                 "Abmahnung: Muster IT-Systems", "Muster IT-Systems GmbH mahnt ab.")]
         self.clients.gemini = {"r1": gemini_fall(
             "abmahnung", person("abmahner", firma="Muster IT-Systems GmbH"))}
-        self.assertEqual(w.run(self.cfg, self.clients), 0)
-        self.assertIn("muster-itsystems.example", self.clients.blocked)
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.run(self.cfg, self.clients), 0)
+        self.assertEqual(self.clients.blocked, [])
         self.assertEqual(self.clients.alerts, [])
         self.assertEqual(getattr(self.clients, "pages_read", []), [])
+        self.assertIn("bekannte Partei Muster IT-Systems GmbH: nichts Neues", buf.getvalue())
 
     def test_namens_alias_findet_bekannte_partei(self):
         import io
@@ -3961,7 +3967,7 @@ class A1mBekannteAbmahner(Base):
         self.assertEqual(json.loads(row[0]), ["y@firma-b.example"])
         self.assertEqual(json.loads(row[1]), ["firma-b.example"])
         self.assertEqual(row[2], "sperre")
-        # zweite Nachricht ohne Werte: aus bekannt eindeutig, keine Frage
+        # A1uu-5: zweite Nachricht ohne Neues: keine Sperre, keine Frage
         self.clients.activities = [
             act("b2", "2026-11-02T12:00:00+01:00",
                 "Abmahnung: Firma B", "Firma B GmbH mahnt erneut ab.")]
@@ -3969,7 +3975,7 @@ class A1mBekannteAbmahner(Base):
             "abmahnung", person("abmahner", firma="Firma B GmbH"))
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(self.clients.alerts, [])
-        self.assertGreaterEqual(self.clients.blocked.count("firma-b.example"), 2)
+        self.assertEqual(self.clients.blocked.count("firma-b.example"), 1)
 
     def test_known_import_cli(self):
         import io
@@ -4698,7 +4704,8 @@ class A1pBekannterNachname(Base):
         self.assertEqual(w.run(self.cfg, self.clients), 0)
         self.assertEqual(self.clients.alerts, [])
 
-    def test_bekannte_werte_mit_betreff_stichwort_werden_gesperrt(self):
+    def test_bekannte_werte_mit_betreff_stichwort_ohne_neues_keine_sperre(self):
+        # A1uu-5: auch mit Stichwort keine Sperre ohne Neues aus dem Schreiben.
         self._import()
         self.set_cursor()
         self.make_ac_db([])
@@ -4710,8 +4717,7 @@ class A1pBekannterNachname(Base):
         self.clients.gemini = {"p3": gemini_fall(
             "abmahnung", person("abmahner", name="N. Muster"))}
         self.assertEqual(w.run(self.cfg, self.clients), 0)
-        self.assertIn("info@muster-beispiel.example", self.clients.blocked)
-        self.assertIn("muster-beispiel.example", self.clients.blocked)
+        self.assertEqual(self.clients.blocked, [])
         self.assertEqual(self.clients.alerts, [])
 
 
@@ -5093,7 +5099,8 @@ class A1sLegalBlock(Base):
         finally:
             con.close()
         self.assertEqual(w.run(self.cfg, self.clients), 0)
-        self.assertEqual(len(self.clients.legal_posts), 4)
+        # A1uu-5: bekannte Partei ohne Neues sperrt nicht erneut
+        self.assertEqual(len(self.clients.legal_posts), 2)
         self.assertEqual(len(self.clients.legal_store), 2)
 
     def test_sperren_datei_nutzt_gleiche_route(self):
@@ -12549,6 +12556,157 @@ class A1uu4WenigerRueckfragen(Base):
                 "Rechtsanwaltliche Vertretung: Berger ./. Heeg Consulting GmbH"):
             with self.subTest(betreff=betreff):
                 self.assertFalse(w._behoerden_betreff(betreff))
+
+
+class A1uu5BekanntePartei(Base):
+    """A1uu-5: bekannte Partei nie Rückfrage, Neues aus dem Schreiben sperren. Nur Platzhalter."""
+
+    ANSCHRIFT = "Musterweg 1, 12345 Berlin"
+
+    def _import(self, eintraege):
+        import io
+        from contextlib import redirect_stdout
+        path = os.path.join(self.tmp.name, "bekannt.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(eintraege, fh)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(w.known_import(self.cfg, path), 0)
+
+    def _bekannt(self, norm):
+        con = sqlite3.connect(os.path.join(self.state_dir, "state.sqlite"))
+        try:
+            row = con.execute("SELECT mails_json, domains_json FROM known_parties"
+                              " WHERE norm_partei=?", (norm,)).fetchone()
+        finally:
+            con.close()
+        return (json.loads(row[0]), json.loads(row[1])) if row else None
+
+    def _stderr_run(self):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self.assertEqual(w.run(self.cfg, self.clients), 0)
+        return buf.getvalue()
+
+    def test_bekannt_ohne_neues_keine_sperre_keine_frage(self):
+        self._import([{"partei": "Max Muster", "mails": ["alt@muster-alt.example"],
+                        "domains": ["muster-alt.example"], "beleg": "Akt M"}])
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("uu5a", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Max Muster", "Max Muster mahnt ab.")]
+        self.clients.gemini = {"uu5a": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster"))}
+        err = self._stderr_run()
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [])
+        self.assertIn("bekannte Partei Max Muster: nichts Neues", err)
+
+    def test_bekannt_neue_mail_und_belegte_domain_werden_gesperrt(self):
+        self._import([{"partei": "Max Muster", "mails": ["alt@muster-alt.example"],
+                        "domains": ["muster-alt.example"], "beleg": "Akt M"}])
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("uu5b", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Max Muster",
+                "Sie schrieben an die E-Mail-Adresse neu@muster-neu.example. "
+                "Max Muster mahnt ab.")]
+        self.clients.gemini = {"uu5b": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster"))}
+        block = ("<html><body><h1>Impressum</h1><p>Max Muster, "
+                 f"{self.ANSCHRIFT}</p></body></html>")
+        self.clients.pages = {
+            "https://muster-alt.example/impressum": block,
+            "https://muster-neu.example/impressum": block,
+        }
+        err = self._stderr_run()
+        self.assertEqual(sorted(self.clients.blocked),
+                         ["muster-neu.example", "neu@muster-neu.example"])
+        self.assertEqual(self.clients.alerts, [])
+        mails, domains = self._bekannt("max muster")
+        self.assertEqual(mails, ["alt@muster-alt.example", "neu@muster-neu.example"])
+        self.assertEqual(domains, ["muster-alt.example", "muster-neu.example"])
+        self.assertNotIn("nichts Neues", err)
+
+    def test_bekannt_neue_mail_ja_unbelegte_domain_nein(self):
+        self._import([{"partei": "Max Muster", "mails": ["alt@muster-alt.example"],
+                        "domains": ["muster-alt.example"], "beleg": "Akt M"}])
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("uu5c", "2026-11-02T10:00:00+01:00",
+                "Abmahnung: Max Muster",
+                "Sie schrieben an die E-Mail-Adresse neu@muster-neu.example. "
+                "Max Muster mahnt ab.")]
+        self.clients.gemini = {"uu5c": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster"))}
+        self.clients.pages = {
+            "https://muster-alt.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Max Muster, "
+                f"{self.ANSCHRIFT}</p></body></html>",
+            "https://muster-neu.example/impressum":
+                "<html><body><h1>Impressum</h1><p>Erika Beispiel, "
+                "Beispielweg 9, 54321 Hamburg</p></body></html>",
+        }
+        err = self._stderr_run()
+        self.assertEqual(self.clients.blocked, ["neu@muster-neu.example"])
+        self.assertEqual(self.clients.alerts, [])
+        mails, domains = self._bekannt("max muster")
+        self.assertEqual(mails, ["alt@muster-alt.example", "neu@muster-neu.example"])
+        self.assertEqual(domains, ["muster-alt.example"])
+        self.assertIn("bekannte Partei Max Muster: muster-neu.example", err)
+
+    def test_bekannte_firma_plus_person_ohne_beleg_keine_frage(self):
+        self._import([{"partei": "Muster Consulting GmbH",
+                        "mails": ["info@muster-consulting.example"],
+                        "domains": ["muster-consulting.example"], "beleg": "Akt M"}])
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("uu5d", "2026-11-02T10:00:00+01:00",
+                "Abmahnung",
+                "Muster Consulting GmbH und Erika Beispiel mahnen ab.")]
+        self.clients.gemini = {"uu5d": gemini_fall(
+            "abmahnung",
+            person("abmahner", firma="Muster Consulting GmbH"),
+            person("abmahner", name="Erika Beispiel"))}
+        err = self._stderr_run()
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [])
+        self.assertIn("bekannte Partei Muster Consulting GmbH: nichts Neues", err)
+        self.assertIn("weitere Partei ohne Beleg: Erika Beispiel", err)
+
+    def test_unbekannte_person_allein_fragt_wie_bisher(self):
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("uu5e", "2026-11-02T10:00:00+01:00",
+                "Abmahnung", "Quirin Unbekannt mahnt ab.")]
+        self.clients.gemini = {"uu5e": gemini_fall(
+            "abmahnung", person("abmahner", name="Quirin Unbekannt"))}
+        self._stderr_run()
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(len(self.clients.alerts), 1)
+        self.assertIn("Quirin Unbekannt", self.clients.alerts[0])
+
+    def test_bekannt_urheber_betreff_sperrt_nie(self):
+        self._import([{"partei": "Max Muster", "mails": ["alt@muster-alt.example"],
+                        "domains": ["muster-alt.example"], "beleg": "Akt M"}])
+        self.set_cursor()
+        self.make_ac_db([])
+        self.clients.activities = [
+            act("uu5f", "2026-11-02T10:00:00+01:00",
+                "Urheberrecht: Bildnutzung",
+                "Sie schrieben an die E-Mail-Adresse neu@muster-neu.example.")]
+        self.clients.gemini = {"uu5f": gemini_fall(
+            "abmahnung", person("abmahner", name="Max Muster"))}
+        err = self._stderr_run()
+        self.assertEqual(self.clients.blocked, [])
+        self.assertEqual(self.clients.alerts, [])
+        self.assertIn("bekannte Partei Max Muster: nichts Neues", err)
 
 
 if __name__ == "__main__":

@@ -388,7 +388,7 @@ class Clients:
     def crm_lead_add_note(self, lead_id, text):
         url, headers = _crm_req(self.cfg, "/activity/note/")
         status, _ = _http_step("crm_sperre", "POST", url, headers,
-                               {"lead_id": lead_id, "body_text": text})
+                               {"lead_id": lead_id, "note": text})
         if status not in (200, 201):
             raise StepError("crm_sperre", f"CRM-Notiz: HTTP {status}")
 

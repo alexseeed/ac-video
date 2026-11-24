@@ -2550,7 +2550,7 @@ class A1jCrmExakt(Base):
             w.Clients(self.cfg).crm_lead_add_note("lead_1", "Notiztext")
         self.assertEqual(gesehen[0][0], "POST")
         self.assertTrue(gesehen[0][1].endswith("/activity/note/"))
-        self.assertEqual(gesehen[0][2], {"lead_id": "lead_1", "body_text": "Notiztext"})
+        self.assertEqual(gesehen[0][2], {"lead_id": "lead_1", "note": "Notiztext"})  # Kompat-API kennt nur note
 
         def kaputt(method, url, headers=None, body=None, timeout=30):
             return 500, {}

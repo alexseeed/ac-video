@@ -9,9 +9,9 @@ import { testDir } from './helpers.js';
 
 const script = path.resolve(import.meta.dirname, '../deploy/ac-video-waechter.py');
 const key = 'waechter-fixture-key';
-const stalled = (n: number, m: number) => `ac-video steht: ${n} Videos warten, seit ${m} Minuten keine Bewegung. Bitte den Worker auf dem Air prüfen.`;
+const stalled = (n: number, m: number) => `ac-video steht: ${n} Videos warten, seit ${m} Minuten keine Bewegung. Bitte die Worker prüfen.`;
 const unreachable = 'ac-video antwortet nicht. Videos können gerade nicht erstellt werden. Bitte den Server prüfen.';
-const deferred = (n: number) => `ac-video: ${n} Videos warten seit über 24 Stunden auf einen freien Rechner. Bitte den Freigabe-Timer auf dem Air prüfen.`;
+const deferred = (n: number) => `ac-video: ${n} Videos warten seit über 24 Stunden auf einen freien Rechner. Bitte den Freigabe-Timer prüfen.`;
 const recovered = 'ac-video läuft wieder.';
 const viewerOutbox = (n: number) => `ac-video: ${n} Zuschauer-Signal(e) nicht zugestellt (Bridge lehnte ab oder war nicht erreichbar). Bitte Outbox/View-Bridge prüfen, damit kein Zuschauer verloren geht.`;
 const viewerBridge = (n: number, status: string) => `View-Bridge: ${n} Zuschauer-Ereignis(se) nicht an n8n/Close weitergeleitet (${status}). Bitte Warteschlange prüfen und nachliefern.`;
@@ -290,4 +290,9 @@ test('Stillstand und Zuschauer-Signal im selben Lauf', async t => {
   app.serve(opsOutbox(2, 1, 20, 25, 3, 1));
   assert.equal((await app.run()).code, 0);
   assert.deepEqual(await app.alerts(), [stalled(3, 20), viewerOutbox(1)]);
+});
+
+test('waechter-Meldungen sind worker-neutral ohne Air', () => {
+  assert.doesNotMatch(stalled(3, 20), /Air/);
+  assert.doesNotMatch(deferred(2), /Air/);
 });

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Gibt zurueckgestellte ac-video-Videos frei, wenn das Air ruhig ist.
+"""Gibt zurueckgestellte ac-video-Videos frei, wenn der Rechner ruhig ist.
 
-Laeuft als LaunchAgent auf dem Air: Pro Kampagne wird nur freigegeben, wenn
-die 5-Minuten-Last unter der Schwelle liegt und nichts mehr wartet (neue
+Laeuft als Timer auf einem Worker-Rechner: Pro Kampagne wird nur freigegeben,
+wenn die 5-Minuten-Last unter der Schwelle liegt und nichts mehr wartet (neue
 Videos haben Vorrang). Ist das aelteste zurueckgestellte Video aelter als
 --force-after-hours, wird trotzdem freigegeben (forced). Nur
 Standardbibliothek. Der API-Schluessel wird nie ausgegeben oder geloggt.
@@ -14,7 +14,7 @@ import os
 import sys
 import tempfile
 import urllib.request
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
@@ -69,7 +69,8 @@ def release_campaign(base_url, api_key, campaign, batch, load, force_after_hours
 
     Ist das aelteste zurueckgestellte Video aelter als force_after_hours,
     wird auch bei hoher Last oder wartender Queue freigegeben (forced).
-    oldest_deferred liefert dessen Alter als Epoch-Sekunden oder None.
+    Das Alter kommt aus detail["oldestDeferredAt"]; nur ohne den Schluessel
+    liefert oldest_deferred als Fallback das globale Alter aus /ops.
     """
     now = datetime.now(timezone.utc).isoformat()
     detail = http_json("GET", base_url, api_key, f"/api/platform/v1/campaigns/{campaign}")
@@ -84,11 +85,17 @@ def release_campaign(base_url, api_key, campaign, batch, load, force_after_hours
     except (TypeError, KeyError, ValueError):
         raise RuntimeError(f"Kampagnenzaehlung unbrauchbar: {campaign}") from None
     blocked = "high_load" if load is None else "queue_busy" if waiting > 0 else None
-    oldest = oldest_deferred() if blocked is not None and deferred > 0 else None
+    if blocked is not None and deferred > 0:
+        oldest = _parse_time(detail["oldestDeferredAt"]) if "oldestDeferredAt" in detail else oldest_deferred()
+    else:
+        oldest = None
     forced = oldest is not None and datetime.now(timezone.utc).timestamp() - oldest >= force_after_hours * 3600
     if blocked is not None and not forced:
         return {"time": now, "campaign": campaign, "load": load, "released": 0,
                 "remaining": int(deferred), "skipped": blocked, "forced": False}
+    if blocked is None and deferred == 0:
+        return {"time": now, "campaign": campaign, "load": load, "released": 0,
+                "remaining": 0, "skipped": None, "forced": False}
     answer = http_json("POST", base_url, api_key, f"/api/platform/v1/campaigns/{campaign}/deferred/release", {"limit": batch})
     try:
         released, remaining = int(answer["released"]), int(answer["remaining"])
@@ -101,7 +108,7 @@ def release_campaign(base_url, api_key, campaign, batch, load, force_after_hours
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Zurueckgestellte ac-video-Videos bei ruhigem Rechner freigeben.")
     parser.add_argument("--env-file", default=DEFAULT_ENV_FILE)
-    parser.add_argument("--campaign", action="append", default=[], help="Kampagnen-ID (mehrfach erlaubt)")
+    parser.add_argument("--campaign", action="append", default=[], help="Kampagnen-ID, kommagetrennt oder mehrfach erlaubt")
     parser.add_argument("--max-load", type=float, default=10.0)
     parser.add_argument("--batch", type=int, default=6)
     parser.add_argument("--force-after-hours", type=float, default=20.0,
@@ -110,7 +117,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.self_test:
         return 0 if self_test() else 1
-    if not args.campaign:
+    campaigns: list[str] = []
+    for entry in args.campaign:
+        for part in entry.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in campaigns:
+                campaigns.append(cleaned)
+    if not campaigns:
         print("ac-video-retry-release: mindestens eine Kampagne mit --campaign angeben", file=sys.stderr)
         return 1
     if not 1 <= args.batch <= 50:
@@ -133,9 +146,7 @@ def main(argv=None):
     ops_cache = {}
 
     def oldest_deferred():
-        """Aeltestes zurueckgestelltes Video (Epoch) aus /ops, einmal je Lauf."""
-        # shortcut: Alter ist global ueber alle Kampagnen, nicht pro Kampagne; sobald mehrere
-        # Kampagnen Deferred-Retry nutzen, oldestDeferredAt in die Kampagnenzaehlung aufnehmen.
+        """Fallback fuer aeltere Server: globales Alter aus /ops, einmal je Lauf."""
         if "at" not in ops_cache:
             try:
                 response = http_json("GET", base_url, api_key, "/api/platform/v1/ops")
@@ -144,14 +155,15 @@ def main(argv=None):
                 raise RuntimeError("Ops-Antwort unbrauchbar") from None
         return ops_cache["at"]
 
-    try:
-        for campaign in args.campaign:
+    failed = False
+    for campaign in campaigns:
+        try:
             print(json.dumps(release_campaign(base_url, api_key, campaign, args.batch, calm,
                                               args.force_after_hours, oldest_deferred), ensure_ascii=False))
-    except RuntimeError as error:
-        print(f"ac-video-retry-release: {error}", file=sys.stderr)
-        return 1
-    return 0
+        except RuntimeError as error:
+            print(f"ac-video-retry-release: {error}", file=sys.stderr)
+            failed = True
+    return 1 if failed else 0
 
 
 def self_test():
@@ -280,6 +292,123 @@ def self_test():
                     with redirect_stdout(io.StringIO()):
                         code = main(["--env-file", env_file, "--campaign", "camp-a"])
             ok &= check("Fehler liefern Exit 1", code == 1)
+        # Mehrkampagnen: A alt wird erzwungen, B jung bleibt stehen, kein /ops.
+        multi_calls: list = []
+
+        def fake_multi(method, base_url, api_key, path, payload=None):
+            multi_calls.append((method, path, payload))
+            assert api_key == secret, "Schluessel muss durchgereicht werden"
+            if path == "/api/platform/v1/ops":
+                raise AssertionError("/ops darf bei kampagnenspezifischem Alter nicht abgefragt werden")
+            if method == "GET":
+                if path.endswith("/camp-a"):
+                    return {"counts": {"queued": 0, "rendering": 0, "deferred": 2}, "oldestDeferredAt": old}
+                if path.endswith("/camp-b"):
+                    return {"counts": {"queued": 0, "rendering": 0, "deferred": 3}, "oldestDeferredAt": young}
+                raise AssertionError(f"unerwarteter Pfad {path}")
+            assert payload == {"limit": 4}, "Batch muss als Limit gesendet werden"
+            return {"released": 2, "remaining": 0}
+        with mock.patch(__name__ + ".http_json", side_effect=fake_multi):
+            with mock.patch("os.getloadavg", return_value=(99.0, 12.5, 11.0)):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = main(["--env-file", env_file, "--campaign", "camp-a", "--campaign", "camp-b", "--batch", "4"])
+        lines = [json.loads(line) for line in out.getvalue().strip().splitlines()]
+        ok &= check("nur altes Deferred wird bei Last erzwungen",
+                    code == 0 and len(lines) == 2
+                    and lines[0]["campaign"] == "camp-a" and lines[0].get("forced") is True and lines[0]["skipped"] is None
+                    and lines[1]["campaign"] == "camp-b" and lines[1]["skipped"] == "high_load" and lines[1].get("forced") is False)
+        ok &= check("kampagnenspezifisch fragt kein /ops ab",
+                    all(c[1] != "/api/platform/v1/ops" for c in multi_calls)
+                    and [(c[0], c[1]) for c in multi_calls] == [("GET", "/api/platform/v1/campaigns/camp-a"),
+                                                               ("POST", "/api/platform/v1/campaigns/camp-a/deferred/release"),
+                                                               ("GET", "/api/platform/v1/campaigns/camp-b")])
+        # Fallback: ohne oldestDeferredAt im Detail wird einmal /ops gefragt.
+        fallback_calls: list = []
+
+        def fake_fallback(method, base_url, api_key, path, payload=None):
+            fallback_calls.append((method, path, payload))
+            assert api_key == secret, "Schluessel muss durchgereicht werden"
+            if method == "GET":
+                if path == "/api/platform/v1/ops":
+                    return {"queue": {"deferred": 5, "oldestDeferredAt": old}}
+                return {"counts": {"queued": 0, "rendering": 0, "deferred": 5}}
+            return {"released": 1, "remaining": 4}
+        with mock.patch(__name__ + ".http_json", side_effect=fake_fallback):
+            with mock.patch("os.getloadavg", return_value=(99.0, 12.5, 11.0)):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = main(["--env-file", env_file, "--campaign", "camp-old", "--batch", "4"])
+        line = json.loads(out.getvalue().strip())
+        ok &= check("Fallback auf /ops ohne Detail-Schluessel",
+                    code == 0 and line.get("forced") is True
+                    and ("GET", "/api/platform/v1/ops") in [(c[0], c[1]) for c in fallback_calls])
+        # Kommagetrennt und doppelt: Reihenfolge erhalten, Duplikate einmal.
+        dedup_calls: list = []
+
+        def fake_dedup(method, base_url, api_key, path, payload=None):
+            dedup_calls.append((method, path, payload))
+            assert api_key == secret, "Schluessel muss durchgereicht werden"
+            if method == "GET":
+                return {"counts": {"queued": 0, "rendering": 0, "deferred": 0}, "oldestDeferredAt": None}
+            raise AssertionError("ruhig ohne Deferred darf kein POST absetzen")
+        with mock.patch(__name__ + ".http_json", side_effect=fake_dedup):
+            with mock.patch("os.getloadavg", return_value=(1.0, 2.0, 1.0)):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = main(["--env-file", env_file, "--campaign", "camp-a,camp-b", "--campaign", "camp-b",
+                                 "--campaign", " camp-a ", "--campaign", "", "--batch", "4"])
+        lines = [json.loads(entry) for entry in out.getvalue().strip().splitlines()]
+        ok &= check("Komma und Duplikate werden in Reihenfolge dedupliziert",
+                    code == 0 and [entry["campaign"] for entry in lines] == ["camp-a", "camp-b"]
+                    and [c[1] for c in dedup_calls] == ["/api/platform/v1/campaigns/camp-a",
+                                                        "/api/platform/v1/campaigns/camp-b"])
+        with redirect_stdout(io.StringIO()):
+            with redirect_stderr(io.StringIO()):
+                ok &= check("leere Kampagnenliste liefert Exit 1",
+                            main(["--env-file", env_file, "--campaign", " , , "]) == 1)
+        # Fehler in A blockiert B nicht, Exit 1 bleibt.
+        err_calls: list = []
+
+        def fake_err(method, base_url, api_key, path, payload=None):
+            err_calls.append((method, path, payload))
+            assert api_key == secret, "Schluessel muss durchgereicht werden"
+            if path == "/api/platform/v1/campaigns/camp-a":
+                raise RuntimeError("FICTIONAL-A")
+            if path == "/api/platform/v1/campaigns/camp-b":
+                return {"counts": {"queued": 0, "rendering": 0, "deferred": 1}, "oldestDeferredAt": young}
+            if method == "POST" and path == "/api/platform/v1/campaigns/camp-b/deferred/release":
+                assert payload == {"limit": 4}, "Batch muss als Limit gesendet werden"
+                return {"released": 1, "remaining": 0}
+            raise AssertionError(f"unerwartet {method} {path}")
+        with mock.patch(__name__ + ".http_json", side_effect=fake_err):
+            with mock.patch("os.getloadavg", return_value=(1.0, 2.0, 1.0)):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = main(["--env-file", env_file, "--campaign", "camp-a", "--campaign", "camp-b", "--batch", "4"])
+        lines = [json.loads(entry) for entry in out.getvalue().strip().splitlines()] if out.getvalue().strip() else []
+        ok &= check("Fehler in A verhindert B nicht, Exit 1",
+                    code == 1 and len(lines) == 1 and lines[0]["campaign"] == "camp-b"
+                    and lines[0]["released"] == 1 and secret not in out.getvalue() and secret not in err.getvalue())
+        # Ruhig ohne Deferred: kein POST.
+        quiet_calls: list = []
+
+        def fake_quiet(method, base_url, api_key, path, payload=None):
+            quiet_calls.append((method, path, payload))
+            assert api_key == secret, "Schluessel muss durchgereicht werden"
+            if method == "GET":
+                return {"counts": {"queued": 0, "rendering": 0, "deferred": 0}, "oldestDeferredAt": None}
+            raise AssertionError("kein POST bei ruhig und deferred==0")
+        with mock.patch(__name__ + ".http_json", side_effect=fake_quiet):
+            with mock.patch("os.getloadavg", return_value=(1.0, 2.0, 1.0)):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = main(["--env-file", env_file, "--campaign", "camp-a", "--batch", "4"])
+        line = json.loads(out.getvalue().strip())
+        ok &= check("ruhig ohne Deferred setzt kein POST ab",
+                    code == 0 and line["released"] == 0 and line["remaining"] == 0
+                    and line["skipped"] is None and line.get("forced") is False
+                    and [c[0] for c in quiet_calls] == ["GET"])
     finally:
         os.unlink(env_file)
     # Argumentfehler ohne Env-Datei.

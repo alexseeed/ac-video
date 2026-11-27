@@ -177,12 +177,16 @@ test('dispatch stops without claims or attempts, uses 60s timeout and 90s lock, 
 
 test('known 4xx stays rejected when response body cleanup fails', async t => {
   const app = await setup(t);
-  app.store.webhookPut({ trigger: 'VIDEO_CREATED', webhookUrl: 'http://localhost/hook' }); app.create(false);
-  const original = globalThis.fetch;
-  try {
-    globalThis.fetch = async () => ({ status: 422, body: { cancel: async () => { throw Error('fixture_body_failure'); } } }) as unknown as Response;
-    await dispatchOutbox(app.store);
-  } finally { globalThis.fetch = original; }
+  const sink = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(422, { 'Content-Type': 'application/json', 'Content-Length': 100 });
+    res.write('short', () => setTimeout(() => res.destroy(), 20));
+  });
+  await new Promise<void>(resolve => sink.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => sink.close(() => resolve())));
+  app.store.webhookPut({ trigger: 'VIDEO_CREATED', webhookUrl: `http://127.0.0.1:${(sink.address() as { port: number }).port}/hook` });
+  app.create(false);
+  await dispatchOutbox(app.store);
   const row: any = app.store.db.prepare('SELECT state,last_status,attempts FROM outbox').get();
   assert.deepEqual(row, { state: 'rejected', last_status: 422, attempts: 1 });
 });
@@ -197,4 +201,70 @@ test('legacy outbox migration preserves an existing rejected HTTP status', async
     assert.deepEqual(reopened.db.prepare('SELECT state,last_status,attempts FROM outbox').get(), { state: 'rejected', last_status: 422, attempts: 1 });
     assert.deepEqual(reopened.db.pragma('foreign_key_check'), []);
   } finally { reopened.close(); }
+});
+
+test('hanging DNS lookup aborts after WEBHOOK_DNS_TIMEOUT_MS and later delivery succeeds', async t => {
+  const app = await setup(t);
+  let calls = 0;
+  const sink = http.createServer(async (req, res) => { calls++; for await (const _ of req) { /* Drain local fixture. */ } res.writeHead(204); res.end(); });
+  await new Promise<void>(resolve => sink.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => sink.close(() => resolve())));
+  const target = `http://fixture-hang.invalid:${(sink.address() as { port: number }).port}/hook`;
+  app.store.webhookPut({ trigger: 'VIDEO_CREATED', webhookUrl: target });
+  app.create(false);
+  const original = process.env.WEBHOOK_DNS_TIMEOUT_MS;
+  try {
+    process.env.WEBHOOK_DNS_TIMEOUT_MS = '200';
+    const start = Date.now();
+    await dispatchOutbox(app.store, { lookup: () => new Promise<any>(() => {}) });
+    assert.ok(Date.now() - start < 2000, 'hanging lookup must abort well below 2s');
+    assert.equal(calls, 0);
+    let row: any = app.store.db.prepare('SELECT state,attempts,last_error FROM outbox').get();
+    assert.deepEqual(row, { state: 'pending', attempts: 1, last_error: 'delivery_failed' });
+    app.advance(60_000);
+    await dispatchOutbox(app.store, { lookup: async () => [{ address: '127.0.0.1', family: 4 }] });
+    assert.equal(calls, 1);
+    row = app.store.db.prepare('SELECT state FROM outbox').get();
+    assert.deepEqual(row, { state: 'delivered' });
+  } finally { if (original === undefined) delete process.env.WEBHOOK_DNS_TIMEOUT_MS; else process.env.WEBHOOK_DNS_TIMEOUT_MS = original; }
+});
+
+test('late DNS answer after timeout sends nothing and leaves outbox unchanged', async t => {
+  const app = await setup(t);
+  let calls = 0;
+  const sink = http.createServer(async (req, res) => { calls++; for await (const _ of req) { /* Drain local fixture. */ } res.writeHead(204); res.end(); });
+  await new Promise<void>(resolve => sink.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => sink.close(() => resolve())));
+  const target = `http://fixture-late.invalid:${(sink.address() as { port: number }).port}/hook`;
+  app.store.webhookPut({ trigger: 'VIDEO_CREATED', webhookUrl: target });
+  app.create(false);
+  const original = process.env.WEBHOOK_DNS_TIMEOUT_MS;
+  try {
+    process.env.WEBHOOK_DNS_TIMEOUT_MS = '200';
+    await dispatchOutbox(app.store, { lookup: () => new Promise<any>(resolve => setTimeout(() => resolve([{ address: '127.0.0.1', family: 4 }]), 500)) });
+    assert.equal(calls, 0);
+    const before: any = app.store.db.prepare('SELECT state,attempts,last_error FROM outbox').get();
+    assert.deepEqual(before, { state: 'pending', attempts: 1, last_error: 'delivery_failed' });
+    await new Promise(resolve => setTimeout(resolve, 800));
+    assert.equal(calls, 0);
+    const after: any = app.store.db.prepare('SELECT state,attempts,last_error FROM outbox').get();
+    assert.deepEqual(after, before);
+  } finally { if (original === undefined) delete process.env.WEBHOOK_DNS_TIMEOUT_MS; else process.env.WEBHOOK_DNS_TIMEOUT_MS = original; }
+});
+
+test('WEBHOOK_DNS_TIMEOUT_MS rejects invalid values at startup and accepts boundaries', async t => {
+  const original = process.env.WEBHOOK_DNS_TIMEOUT_MS;
+  try {
+    for (const value of ['abc', '50', '70000', ' 200 ', '100.5']) {
+      process.env.WEBHOOK_DNS_TIMEOUT_MS = value;
+      assert.throws(() => createApp({ dataDir: testDir('dns-timeout'), publicBaseUrl: 'http://localhost', apiKeys: [key], workerToken, internalViewToken: 'ops-internal', previewSecret: 'ops-preview', dispatch: false }),
+        /WEBHOOK_DNS_TIMEOUT_MS must be an integer between 100 and 60000/, value);
+    }
+    for (const value of ['100', '60000', '', undefined]) {
+      if (value === undefined) delete process.env.WEBHOOK_DNS_TIMEOUT_MS;
+      else process.env.WEBHOOK_DNS_TIMEOUT_MS = value;
+      const app = createApp({ dataDir: testDir('dns-timeout'), publicBaseUrl: 'http://localhost', apiKeys: [key], workerToken, internalViewToken: 'ops-internal', previewSecret: 'ops-preview', dispatch: false });
+      app.store.db.close();
+    }
+  } finally { if (original === undefined) delete process.env.WEBHOOK_DNS_TIMEOUT_MS; else process.env.WEBHOOK_DNS_TIMEOUT_MS = original; }
 });

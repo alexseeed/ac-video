@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { Campaign, DEFAULT_DATA_DIR } from '../src/model.js';
-import { Store } from '../src/store.js';
+import { Store, UNREACHABLE_BACKOFF_MS } from '../src/store.js';
 import { createApp } from '../src/server.js';
 import { campaignFixture, testDir } from './helpers.js';
 
@@ -33,6 +33,7 @@ function failAll(state: State, id: string, reason: string): string {
   for (let attempt = 1; attempt <= 3; attempt++) {
     const job = state.store.claim(1)[0]; assert.equal(job.id, id);
     status = state.store.fail(job.id, reason, job.leaseToken).status;
+    if (reason === 'website_unreachable' && attempt < 3) state.advance(UNREACHABLE_BACKOFF_MS[attempt - 1]);
   }
   return status;
 }
@@ -52,7 +53,7 @@ test('listed campaign defers after three render failures and still looks waiting
   assert.deepEqual(store.db.prepare('SELECT count(*) n FROM events WHERE video_id=?').get(video.id), { n: 1 });
   assert.equal(store.platformVideo('fallback', video.id).status, 'deferred');
   assert.equal(store.platformVideos('fallback', { status: 'deferred' }).videos[0].id, video.id);
-  assert.deepEqual(store.platformCampaign('fallback').counts, { total: 1, created: 0, queued: 0, rendering: 0, rendered: 0, failed: 0, cancelled: 0, deferred: 1, expired: 0 });
+  assert.deepEqual(store.platformCampaign('fallback').counts, { total: 1, created: 0, queued: 0, retryWaiting: 0, rendering: 0, rendered: 0, failed: 0, cancelled: 0, deferred: 1, expired: 0 });
   assert.equal(store.platformStats('fallback').videos.deferred, 1);
   assert.deepEqual(store.platformOps().queue.deferred, 1);
   assert.equal(store.platformOps().queue.oldestDeferredAt, stored.deferredAt);
@@ -174,7 +175,7 @@ test('campaign detail exposes per-campaign oldestDeferredAt, null without deferr
     assert.equal(store.platformCampaign('other').oldestDeferredAt, secondAt);
     assert.deepEqual(store.platformCampaign('fallback').counts.deferred, 1);
     assert.deepEqual(Object.keys(store.platformCampaign('fallback').counts).sort(),
-      ['total', 'created', 'queued', 'rendering', 'rendered', 'failed', 'cancelled', 'deferred', 'expired'].sort());
+      ['total', 'created', 'queued', 'retryWaiting', 'rendering', 'rendered', 'failed', 'cancelled', 'deferred', 'expired'].sort());
     for (const row of store.platformCampaigns()) assert.equal('oldestDeferredAt' in row, false);
   } finally {
     if (current === undefined) delete process.env.DEFERRED_RETRY_CAMPAIGNS;

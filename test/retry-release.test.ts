@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { Store } from '../src/store.js';
+import { campaignFixture, testDir } from './helpers.js';
 
 const script = path.resolve(import.meta.dirname, '../deploy/ac-video-retry-release.py');
 const plist = path.resolve(import.meta.dirname, '../deploy/com.agentur-consulting.ac-video-retry-release.plist');
@@ -21,6 +25,35 @@ test('retry-release Selbsttest prüft Last, Vorrang und Freigabe ohne Netz', asy
   const result = await run([script, '--self-test']);
   assert.equal(result.code, 0, result.stderr);
   assert.match(result.stdout, /Selbsttest: \d+ Pruefungen bestanden/);
+});
+
+test('retry-release sieht wartende Backoff-Videos nicht als Stau', async t => {
+  const now = Date.parse('2026-11-28T10:00:00.000Z');
+  const store = new Store({ dataDir: testDir('retry-release-backoff'), publicBaseUrl: 'http://localhost', now: () => now });
+  t.after(() => store.close());
+  const id = campaignFixture().id;
+  store.campaignPut(campaignFixture(), 12);
+  const video = store.upsertVideo(id, { variables: { capture_url: 'http://localhost' } });
+  const job = store.claim(1)[0]; assert.equal(job.id, video.id);
+  store.fail(job.id, 'website_unreachable', job.leaseToken);
+  const detail = store.platformCampaign(id);
+  assert.equal(detail.counts.retryWaiting, 1);
+  const server = createServer((request, response) => {
+    if (request.method === 'GET' && request.url === `/api/platform/v1/campaigns/${id}`) {
+      response.setHeader('content-type', 'application/json'); response.end(JSON.stringify(detail));
+    } else { response.statusCode = 404; response.end('{}'); }
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const envFile = path.join(testDir('retry-release-env'), 'controller.env');
+  await writeFile(envFile, `SERVER_URL=${baseUrl}\nAPI_KEY=retry-release-backoff-fixture\n`);
+  const result = await run([script, '--env-file', envFile, '--campaign', id, '--batch', '4', '--max-load', '1000000']);
+  assert.equal(result.code, 0, result.stderr);
+  const line = JSON.parse(result.stdout.trim());
+  assert.deepEqual({ released: line.released, remaining: line.remaining, skipped: line.skipped, forced: line.forced },
+    { released: 0, remaining: 0, skipped: null, forced: false });
+  assert.doesNotMatch(result.stdout + result.stderr, /retry-release-backoff-fixture/);
 });
 
 test('retry-release plist läuft alle 10 Minuten aus ~/ac-video-worker ins Log', async () => {

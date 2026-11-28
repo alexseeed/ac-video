@@ -5,7 +5,8 @@ import { spawn } from 'node:child_process';
 import { chmod, readFile, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
-import { testDir } from './helpers.js';
+import { campaignFixture, testDir } from './helpers.js';
+import { Store } from '../src/store.js';
 
 const script = path.resolve(import.meta.dirname, '../deploy/ac-video-waechter.py');
 const key = 'waechter-fixture-key';
@@ -176,6 +177,24 @@ test('scheiternder Versand: Fehlercode, Zustand unverändert, nächster Lauf mel
   assert.equal(await readFile(app.statePath, 'utf8'), '{"sentinel":true}');
   assert.equal((await app.run()).code, 0);
   assert.deepEqual(await app.alerts(), [stalled(1, 20)]);
+});
+
+test('waechter meldet keinen Stillstand, wenn nur Backoff-Videos warten', async t => {
+  const app = await setup(t);
+  const now = Date.parse('2026-11-28T10:00:00.000Z');
+  const store = new Store({ dataDir: testDir('waechter-backoff'), publicBaseUrl: 'http://localhost', now: () => now });
+  t.after(() => store.close());
+  const id = campaignFixture().id;
+  store.campaignPut(campaignFixture(), 12);
+  const video = store.upsertVideo(id, { variables: { capture_url: 'http://localhost' } });
+  const job = store.claim(1)[0]; assert.equal(job.id, video.id);
+  store.fail(job.id, 'website_unreachable', job.leaseToken);
+  const ops = store.platformOps();
+  assert.equal(ops.queue.retryWaiting, 1);
+  const stale = new Date(Date.now() - 2 * 24 * 60 * 60_000).toISOString();
+  app.serve({ ...ops, worker: { lastClaimAt: stale, lastCompleteAt: stale } });
+  assert.equal((await app.run()).code, 0);
+  assert.deepEqual(await app.alerts(), []);
 });
 
 test('waechter meldet keinen Stillstand, wenn nur zurückgestellte Videos warten', async t => {

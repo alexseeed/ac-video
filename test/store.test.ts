@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Store, HttpError, TRIGGERS, maskUrl } from '../src/store.js';
+import { Store, HttpError, TRIGGERS, maskUrl, UNREACHABLE_BACKOFF_MS } from '../src/store.js';
 import { Campaign, DEFAULT_DATA_DIR } from '../src/model.js';
 
 const research = fileURLToPath(new URL('../../research/', import.meta.url));
@@ -117,13 +117,13 @@ test('render failures retry exactly three times without emitting VIDEO_UNRENDERA
   assert.equal(state.store.video(job.id).attempts, 3);
 });
 
-test('an unreachable website retains its failure reason and emits VIDEO_UNRENDERABLE once across retries', t => {
+test('an unreachable website backs off twice and emits VIDEO_UNRENDERABLE once when finally failed', t => {
   const state = setup(t); let job = imported(state.store, state.id);
   for (let attempt = 1; attempt <= 3; attempt++) {
     state.store.fail(job.id, 'website_unreachable', job.leaseToken);
     assert.equal(state.store.video(job.id).failureReason, 'website_unreachable');
-    assert.equal((state.store.db.prepare("SELECT count(*) AS n FROM events WHERE video_id=? AND trigger='VIDEO_UNRENDERABLE'").get(job.id) as any).n, 1);
-    if (attempt < 3) { state.restart(); job = state.store.claim(1)[0]; }
+    assert.equal((state.store.db.prepare("SELECT count(*) AS n FROM events WHERE video_id=? AND trigger='VIDEO_UNRENDERABLE'").get(job.id) as any).n, attempt < 3 ? 0 : 1);
+    if (attempt < 3) { state.advance(UNREACHABLE_BACKOFF_MS[attempt - 1]); state.restart(); job = state.store.claim(1)[0]; }
   }
   assert.equal(state.store.video(job.id).status, 'failed');
   assert.deepEqual(state.store.claim(1), []);
@@ -138,10 +138,13 @@ test('completion is durable and idempotent for an acknowledged lease', t => {
 });
 
 test('all ten triggers preserve native event envelopes and untouched DFY routing data', t => {
-  const { store, id } = setup(t); const job = imported(store, id); complete(store, job);
+  const state = setup(t); const { store, id } = state; const job = imported(store, id); complete(store, job);
   store.track(job.shortId, 'VIEWED', 'session-1'); store.track(job.shortId, 'STARTED', 'session-1'); store.track(job.shortId, 'FINISHED', 'session-1');
   store.importVideos(id, { videos: [{ ...lead, originalUid: 'failing', email: 'bad@example.invalid' }], queueAllVideosForRender: true });
-  const failure = store.claim(1)[0]; store.fail(failure.id, 'website_unreachable', failure.leaseToken);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const failure = store.claim(1)[0]; store.fail(failure.id, 'website_unreachable', failure.leaseToken);
+    if (attempt < 3) state.advance(UNREACHABLE_BACKOFF_MS[attempt - 1]);
+  }
   const events = store.db.prepare('SELECT trigger,payload FROM events').all() as any[];
   assert.deepEqual([...new Set(events.map(e => e.trigger))].sort(), [...TRIGGERS].sort());
   for (const row of events) {

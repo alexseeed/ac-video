@@ -65,7 +65,7 @@ test('campaign/video endpoints project safe contract fields, filter and paginate
   app.store.db.prepare('UPDATE videos SET data=? WHERE id=?').run(JSON.stringify(stored), video.id);
   const list = await (await app.request('/api/platform/v1/campaigns')).json();
   const campaign = list.find((c: any) => c.id === campaignId);
-  assert.deepEqual(campaign.counts, { total: 2, created: 1, queued: 0, rendering: 0, rendered: 1, failed: 0, cancelled: 0, deferred: 0, expired: 0 });
+  assert.deepEqual(campaign.counts, { total: 2, created: 1, queued: 0, retryWaiting: 0, rendering: 0, rendered: 1, failed: 0, cancelled: 0, deferred: 0, expired: 0 });
   assert.equal(campaign.pageCount, 3); assert.equal(campaign.durationSec, 12);
   assert.equal(campaign.domain, null);
   assert.doesNotMatch(JSON.stringify(list), /base\.mp4|page2\.png|private/);

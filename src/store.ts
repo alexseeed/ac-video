@@ -10,6 +10,7 @@ export class HttpError extends Error {
 }
 export type StoredVideo = Record<string, any> & { id: string; shortId: string; campaignId: string; variables: Record<string, any>; originalRow: Record<string, any> | string; status: string };
 const LEASE_MS = 30 * 60_000;
+export const UNREACHABLE_BACKOFF_MS = [15 * 60_000, 2 * 3_600_000];
 const RETENTION_MS = 90 * 24 * 60 * 60_000;
 const RETRIES = [60_000, 300_000, 1_800_000, 7_200_000, 43_200_000];
 const VIDEO_STATUSES = ['created', 'queued', 'rendering', 'rendered', 'failed', 'cancelled', 'deferred'];
@@ -122,9 +123,12 @@ export class Store {
     });
   }
   private platformCampaignRow(campaign: Campaign & { durationSec: number }) {
-    const counts: any = this.db.prepare(`SELECT count(*) total,coalesce(sum(status='created'),0) created,coalesce(sum(status='queued'),0) queued,
+    const nowIso = new Date(this.now()).toISOString();
+    const counts: any = this.db.prepare(`SELECT count(*) total,coalesce(sum(status='created'),0) created,
+      coalesce(sum(status='queued' AND (json_extract(data,'$.retryAt') IS NULL OR json_extract(data,'$.retryAt')<=?)),0) queued,
+      coalesce(sum(status='queued' AND json_extract(data,'$.retryAt')>?),0) retryWaiting,
       coalesce(sum(status='rendering'),0) rendering,coalesce(sum(status='rendered'),0) rendered,coalesce(sum(status='failed'),0) failed,
-      coalesce(sum(status='cancelled'),0) cancelled,coalesce(sum(status='deferred'),0) deferred,coalesce(sum(status='expired'),0) expired FROM videos WHERE campaign_id=?`).get(campaign.id);
+      coalesce(sum(status='cancelled'),0) cancelled,coalesce(sum(status='deferred'),0) deferred,coalesce(sum(status='expired'),0) expired FROM videos WHERE campaign_id=?`).get(nowIso, nowIso, campaign.id);
     return { id: campaign.id, name: campaign.name, createdAt: campaign.createdAt, domain: campaign.domain ?? null, durationSec: campaign.durationSec, pageCount: campaign.pages.length, counts };
   }
   platformCampaigns() {
@@ -235,8 +239,11 @@ export class Store {
         if (row.status !== 'failed' && row.status !== 'deferred' && !(row.status === 'created' && !video.queuedAt)) throw new HttpError(409, { message: 'Only failed, deferred or unqueued created videos can be retried' });
         const at = new Date(this.now()).toISOString();
         Object.assign(video, { status: 'queued', attempts: 0, queuedAt: at, queuedForRenderingAt: at, failureReason: null });
-        delete video.deferredAt;
+        delete video.deferredAt; delete video.retryAt;
         this.db.prepare("UPDATE videos SET status='queued',attempts=0,lease_until=NULL,lease_token=NULL,data=? WHERE id=?").run(JSON.stringify(video), video.id);
+      } else if (video.retryAt !== undefined) {
+        delete video.retryAt;
+        this.db.prepare('UPDATE videos SET data=? WHERE id=?').run(JSON.stringify(video), video.id);
       }
       return { id: video.id, status: video.status, attempts: video.attempts, queuedAt: video.queuedAt ?? null };
     })();
@@ -265,6 +272,7 @@ export class Store {
       for (const row of rows) {
         const video = this.rowVideo(row)!;
         Object.assign(video, { status: 'queued', attempts: 2, queuedAt: at, queuedForRenderingAt: at, deferredRetryAt: at });
+        delete video.retryAt;
         update.run(JSON.stringify(video), row.id);
       }
       const remaining = (this.db.prepare("SELECT count(*) n FROM videos WHERE campaign_id=? AND status='deferred'").get(campaignId) as any).n;
@@ -275,12 +283,16 @@ export class Store {
     return reason !== 'website_unreachable' && !video.deferredRetryAt && deferredRetryCampaigns().has(video.campaignId);
   }
   platformOps() {
-    const queue: any = this.db.prepare(`SELECT coalesce(sum(status='created'),0) created,coalesce(sum(status='queued'),0) queued,
+    const nowIso = new Date(this.now()).toISOString();
+    const queue: any = this.db.prepare(`SELECT coalesce(sum(status='created'),0) created,
+      coalesce(sum(status='queued' AND (json_extract(data,'$.retryAt') IS NULL OR json_extract(data,'$.retryAt')<=?)),0) queued,
+      coalesce(sum(status='queued' AND json_extract(data,'$.retryAt')>?),0) retryWaiting,
       coalesce(sum(status='rendering'),0) rendering,coalesce(sum(status='failed'),0) failed,coalesce(sum(status='cancelled'),0) cancelled,
       coalesce(sum(status='deferred'),0) deferred,coalesce(sum(status='expired'),0) expired,
       min(CASE WHEN status='created' THEN json_extract(data,'$.createdAt') END) oldestCreatedAt,
-      min(CASE WHEN status='queued' THEN json_extract(data,'$.queuedAt') END) oldestQueuedAt,
-      min(CASE WHEN status='deferred' THEN json_extract(data,'$.deferredAt') END) oldestDeferredAt FROM videos`).get();
+      min(CASE WHEN status='queued' AND (json_extract(data,'$.retryAt') IS NULL OR json_extract(data,'$.retryAt')<=?) THEN json_extract(data,'$.queuedAt') END) oldestQueuedAt,
+      min(CASE WHEN status='queued' AND json_extract(data,'$.retryAt')>? THEN json_extract(data,'$.retryAt') END) nextRetryAt,
+      min(CASE WHEN status='deferred' THEN json_extract(data,'$.deferredAt') END) oldestDeferredAt FROM videos`).get(nowIso, nowIso, nowIso, nowIso);
     const activity: any = this.db.prepare('SELECT last_claim_at lastClaimAt,last_complete_at lastCompleteAt FROM worker_activity WHERE id=1').get();
     const outbox: any = this.db.prepare(`SELECT coalesce(sum(o.state IN ('pending','sending')),0) pending,coalesce(sum(o.state='dead'),0) dead,
       coalesce(sum(o.state='rejected'),0) rejected,min(CASE WHEN o.state IN ('pending','sending') THEN e.event_at END) oldestPendingAt
@@ -547,11 +559,12 @@ export class Store {
         }
       }
       this.db.prepare("UPDATE videos SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,lease_until=NULL,lease_token=NULL WHERE status='rendering' AND lease_until<=?").run(now);
-      const rows = this.db.prepare("SELECT v.* FROM videos v JOIN campaigns c ON c.id=v.campaign_id WHERE v.status='queued' AND v.attempts<3 ORDER BY coalesce(json_extract(c.data,'$.priority'),0) DESC,json_extract(v.data,'$.deferredRetryAt') IS NOT NULL,v.created_ms,v.id LIMIT ?").all(limit) as any[];
-      if (rows.length) this.db.prepare('UPDATE worker_activity SET last_claim_at=? WHERE id=1').run(new Date(now).toISOString());
+      const nowIso = new Date(now).toISOString();
+      const rows = this.db.prepare("SELECT v.* FROM videos v JOIN campaigns c ON c.id=v.campaign_id WHERE v.status='queued' AND v.attempts<3 AND (json_extract(v.data,'$.retryAt') IS NULL OR json_extract(v.data,'$.retryAt')<=?) ORDER BY coalesce(json_extract(c.data,'$.priority'),0) DESC,json_extract(v.data,'$.deferredRetryAt') IS NOT NULL,v.created_ms,v.id LIMIT ?").all(nowIso, limit) as any[];
+      if (rows.length) this.db.prepare('UPDATE worker_activity SET last_claim_at=? WHERE id=1').run(nowIso);
       return rows.map(row => {
         const video = this.rowVideo(row)!; const token = randomId(32); const at = new Date(now).toISOString();
-        video.startedProcessingAt ??= at; video.startedRenderingAt = at;
+        video.startedProcessingAt ??= at; video.startedRenderingAt = at; delete video.retryAt;
         this.db.prepare("UPDATE videos SET status='rendering',attempts=attempts+1,lease_until=?,lease_token=?,data=? WHERE id=?").run(now + LEASE_MS, token, JSON.stringify(video), video.id);
         return { ...video, status: 'rendering', attempts: row.attempts + 1, campaign: this.campaign(video.campaignId), leaseToken: token, leaseExpiresAt: new Date(now + LEASE_MS).toISOString() };
       });
@@ -645,8 +658,9 @@ export class Store {
       let status = row.attempts >= 3 ? 'failed' : 'queued';
       if (status === 'failed' && this.shouldDefer(video, reason)) { status = 'deferred'; video.deferredAt = new Date(this.now()).toISOString(); }
       video.status = status;
+      if (reason === 'website_unreachable' && status === 'queued') video.retryAt = new Date(this.now() + UNREACHABLE_BACKOFF_MS[row.attempts - 1]).toISOString();
       this.db.prepare('UPDATE videos SET status=?,data=?,lease_until=NULL,lease_token=NULL WHERE id=?').run(status, JSON.stringify(video), id);
-      if (reason === 'website_unreachable' && !this.db.prepare("SELECT 1 FROM events WHERE video_id=? AND trigger='VIDEO_UNRENDERABLE'").get(id)) this.emit(video, 'VIDEO_UNRENDERABLE');
+      if (reason === 'website_unreachable' && status === 'failed' && !this.db.prepare("SELECT 1 FROM events WHERE video_id=? AND trigger='VIDEO_UNRENDERABLE'").get(id)) this.emit(video, 'VIDEO_UNRENDERABLE');
       return { success: true, status };
     })();
   }

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { Campaign, DEFAULT_DATA_DIR } from '../src/model.js';
-import { Store } from '../src/store.js';
+import { Store, UNREACHABLE_BACKOFF_MS } from '../src/store.js';
 
 function campaign(id = 'platform'): Campaign {
   return { id, name: `Campaign ${id}`, baseVideo: 'private/base.mp4', domain: 'videos.example.invalid',
@@ -42,7 +42,7 @@ test('platform campaign projections contain exact safe fields and all status cou
   store.db.prepare("UPDATE videos SET status='failed' WHERE id=?").run(failed.id);
   const summary = store.platformCampaigns().find(row => row.id === id)!;
   assert.deepEqual(Object.keys(summary).sort(), ['id', 'name', 'createdAt', 'domain', 'durationSec', 'pageCount', 'counts'].sort());
-  assert.deepEqual(summary.counts, { total: 5, created: 1, queued: 1, rendering: 1, rendered: 1, failed: 1, cancelled: 0, deferred: 0, expired: 0 });
+  assert.deepEqual(summary.counts, { total: 5, created: 1, queued: 1, retryWaiting: 0, rendering: 1, rendered: 1, failed: 1, cancelled: 0, deferred: 0, expired: 0 });
   assert.equal(summary.pageCount, 1); assert.equal(summary.domain, 'videos.example.invalid');
   const detail = store.platformCampaign(id); assert.deepEqual(detail.leadSchemaMapping, { website: 'capture_url' });
   assert.deepEqual(detail.variableSchema, store.schema(id, 'schema').variableSchema);
@@ -119,7 +119,7 @@ test('platform retry preserves video identity, resets failed attempts and reject
   const queued = state.store.retryVideo(state.id, created.id); assert.deepEqual(queued, { id: created.id, status: 'queued', attempts: 0, queuedAt: '2026-10-15T10:00:00.000Z' });
   state.advance(1000); assert.deepEqual(state.store.retryVideo(state.id, created.id), queued);
   let job = state.store.claim(1)[0]; assert.throws(() => state.store.retryVideo(state.id, job.id), httpStatus(409));
-  for (let index = 1; index <= 3; index++) { state.store.fail(job.id, 'website_unreachable', job.leaseToken); if (index < 3) job = state.store.claim(1)[0]; }
+  for (let index = 1; index <= 3; index++) { state.store.fail(job.id, 'website_unreachable', job.leaseToken); if (index < 3) { state.advance(UNREACHABLE_BACKOFF_MS[index - 1]); job = state.store.claim(1)[0]; } }
   assert.equal(state.store.video(job.id).attempts, 3);
   state.restart(); const retried = state.store.retryVideo(state.id, job.id); assert.equal(retried.status, 'queued'); assert.equal(retried.attempts, 0);
   assert.equal(state.store.video(job.id).shortId, created.shortId); assert.equal(state.store.video(job.id).failureReason, null);

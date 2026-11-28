@@ -154,3 +154,52 @@ test('release endpoint validates, frees and reports per campaign', async t => {
   assert.deepEqual(await (await request(route, 'POST', { limit: 5 })).json(), { released: 1, remaining: 0 });
   assert.equal(app.store.video(video.id).status, 'queued');
 });
+
+test('campaign detail exposes per-campaign oldestDeferredAt, null without deferred, list stays numeric', t => {
+  const state = setup(t); const { store } = state;
+  assert.equal(store.platformCampaign('fallback').oldestDeferredAt, null);
+  assert.equal(store.platformCampaign('other').oldestDeferredAt, null);
+  const current = process.env.DEFERRED_RETRY_CAMPAIGNS;
+  process.env.DEFERRED_RETRY_CAMPAIGNS = 'fallback,other';
+  try {
+    const first = store.upsertVideo('fallback', { variables: lead('oldest-a') });
+    failAll(state, first.id, 'render_failed');
+    const firstAt = store.video(first.id).deferredAt;
+    state.advance(60_000);
+    const second = store.upsertVideo('other', { variables: lead('youngest-b') });
+    failAll(state, second.id, 'render_failed');
+    const secondAt = store.video(second.id).deferredAt;
+    assert.ok(firstAt < secondAt);
+    assert.equal(store.platformCampaign('fallback').oldestDeferredAt, firstAt);
+    assert.equal(store.platformCampaign('other').oldestDeferredAt, secondAt);
+    assert.deepEqual(store.platformCampaign('fallback').counts.deferred, 1);
+    assert.deepEqual(Object.keys(store.platformCampaign('fallback').counts).sort(),
+      ['total', 'created', 'queued', 'rendering', 'rendered', 'failed', 'cancelled', 'deferred', 'expired'].sort());
+    for (const row of store.platformCampaigns()) assert.equal('oldestDeferredAt' in row, false);
+  } finally {
+    if (current === undefined) delete process.env.DEFERRED_RETRY_CAMPAIGNS;
+    else process.env.DEFERRED_RETRY_CAMPAIGNS = current;
+  }
+});
+
+test('campaign detail HTTP returns the same per-campaign oldestDeferredAt', async t => {
+  const id = campaignFixture().id;
+  const before = process.env.DEFERRED_RETRY_CAMPAIGNS;
+  process.env.DEFERRED_RETRY_CAMPAIGNS = `${id},other-http`;
+  t.after(() => { if (before === undefined) delete process.env.DEFERRED_RETRY_CAMPAIGNS; else process.env.DEFERRED_RETRY_CAMPAIGNS = before; });
+  let time = Date.parse('2026-11-06T10:00:00.000Z');
+  const app = createApp({ dataDir: testDir('deferred-http-oldest'), publicBaseUrl: 'http://localhost', apiKeys: ['deferred-fixture'], workerToken: 'worker', internalViewToken: 'internal', previewSecret: 'preview', dispatch: false, now: () => time });
+  app.store.campaignPut(campaignFixture(), 12);
+  app.store.campaignPut(campaign('other-http'), 1);
+  await new Promise<void>(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => app.close());
+  const base = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
+  const request = (route: string) => fetch(base + route, { headers: { 'x-api-key': 'deferred-fixture' } });
+  assert.equal((await (await request(`/api/platform/v1/campaigns/${id}`)).json()).oldestDeferredAt, null);
+  const video = app.store.upsertVideo(id, { variables: { capture_url: 'http://localhost' } });
+  for (let attempt = 1; attempt <= 3; attempt++) { const job = app.store.claim(1)[0]; app.store.fail(job.id, 'render_failed', job.leaseToken); time += 1000; }
+  const deferredAt = app.store.video(video.id).deferredAt;
+  assert.equal(app.store.platformCampaign(id).oldestDeferredAt, deferredAt);
+  assert.equal((await (await request(`/api/platform/v1/campaigns/${id}`)).json()).oldestDeferredAt, deferredAt);
+  assert.equal((await (await request('/api/platform/v1/campaigns/other-http')).json()).oldestDeferredAt, null);
+});

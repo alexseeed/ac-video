@@ -137,7 +137,8 @@ export class Store {
     for (const key of ['ctaUrl', 'calendlyEmbedUrl', 'logoUrl', 'imprintUrl', 'privacyUrl']) if (landing[key]) {
       const url = new URL(landing[key]); url.search = ''; url.hash = ''; landing[key] = url.toString();
     }
-    return { ...this.platformCampaignRow(campaign), variableSchema: deriveSchema(campaign), leadSchemaMapping: clone(campaign.leadSchemaMapping ?? {}), landing };
+    const oldest = (this.db.prepare("SELECT min(json_extract(data,'$.deferredAt')) at FROM videos WHERE campaign_id=? AND status='deferred'").get(id) as any).at;
+    return { ...this.platformCampaignRow(campaign), oldestDeferredAt: oldest ?? null, variableSchema: deriveSchema(campaign), leadSchemaMapping: clone(campaign.leadSchemaMapping ?? {}), landing };
   }
   private examples(schema: Record<string, any>) {
     return Object.fromEntries(Object.entries(schema).map(([key, value]) => [key, value.validator?.type === 'url' ? 'https://example.com' : 'exampledata']));
@@ -518,6 +519,7 @@ export class Store {
       return { video: { id: video.id, ...Object.fromEntries(fields.map(key => [key, (document as any)[key]])) }, rawVideo: raw, event, eventAt: at };
     }
     Object.assign(raw, { triggeredWebhooks: document.triggeredWebhooks, campaignName: document.campaignName });
+    if (/VIEWED|STARTED|FINISHED/.test(event)) raw.id = video.id;
     const viewerUrl = video.status === 'rendered' && video.playbackId ? `${videoBaseUrl(this.campaign(video.campaignId), this.publicBaseUrl)}/video/${video.shortId}` : null;
     return { video: raw, eventAt: at, event, viewerUrl, ...(/VIEWED|STARTED|FINISHED/.test(event) ? { viewedAt: at } : {}) };
   }

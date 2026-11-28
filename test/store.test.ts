@@ -160,10 +160,13 @@ test('all ten triggers preserve native event envelopes and untouched DFY routing
         if (row.trigger === 'VIDEO_CREATED') assert.equal(payload.video[key], null);
       }
     } else {
-      assert.equal('id' in video, false); assert.equal('thumbnailUrlPNG' in video, false);
+      assert.equal('thumbnailUrlPNG' in video, false);
       if (/VIEWED|STARTED|FINISHED/.test(row.trigger)) {
+        assert.equal(video.id, video._id); assert.equal(video.id, job.id);
         assert.deepEqual(Object.keys(payload).sort(), ['event', 'eventAt', 'video', 'viewedAt', 'viewerUrl']);
         assert.equal(payload.viewedAt, payload.eventAt); assert.equal(payload.viewerUrl, `http://localhost:4321/video/${job.shortId}`);
+      } else {
+        assert.equal('id' in video, false);
       }
     }
     if (row.trigger === 'VIDEO_RENDERED') {
@@ -211,7 +214,12 @@ test('every one of the eighteen native captures has exact key, nesting and value
     const trigger = capture.payload.event;
     counts.set(trigger, (counts.get(trigger) ?? 0) + 1);
     const actual = trigger === 'VIDEO_CREATED' ? created : trigger === 'VIDEO_RENDERED' ? rendered : emitted[trigger];
-    assert.deepEqual(payloadTypes(actual), payloadTypes(capture.payload), capture.name);
+    if (/VIEWED|STARTED|FINISHED/.test(trigger)) {
+      assert.deepEqual(payloadTypes(actual), { ...payloadTypes(capture.payload), 'video.id': 'string' }, capture.name);
+      assert.equal(actual.video.id, actual.video._id, capture.name);
+    } else {
+      assert.deepEqual(payloadTypes(actual), payloadTypes(capture.payload), capture.name);
+    }
     if (capture.payload.video.triggeredWebhooks) {
       const nativeTriggers: Record<string, string> = { WOLIU_cMr4a5wi: 'VIDEO_RENDERED', '6tT8E_bk4up_1tZJ1q': 'VIDEO_FIRST_VIEWED' };
       assert.deepEqual(actual.video.triggeredWebhooks, capture.payload.video.triggeredWebhooks.map((value: string) => nativeTriggers[value]), capture.name);

@@ -1,4 +1,7 @@
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import https from 'node:https';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import type { LookupFunction } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -32,22 +35,78 @@ function json(res: ServerResponse, value: unknown, status = 200, maxBytes = /^\/
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(serialized);
 }
-export async function dispatchOutbox(store: Store): Promise<void> {
+export type WebhookLookup = (hostname: string) => Promise<{ address: string; family: number }[]>;
+export function webhookDnsTimeoutMs(): number {
+  const raw = process.env.WEBHOOK_DNS_TIMEOUT_MS;
+  if (raw === undefined || raw === '') return 5000;
+  if (!/^\d+$/.test(raw)) throw Error('WEBHOOK_DNS_TIMEOUT_MS must be an integer between 100 and 60000');
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 100 || value > 60000) throw Error('WEBHOOK_DNS_TIMEOUT_MS must be an integer between 100 and 60000');
+  return value;
+}
+function postWebhook(target: string, payload: string, resolveAll: WebhookLookup): Promise<number> {
+  let url: URL;
+  try { url = new URL(target); } catch { return Promise.reject(Error('invalid webhook url')); }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return Promise.reject(Error('unsupported webhook protocol'));
+  return new Promise<number>((resolve, reject) => {
+    let dnsTimeoutMs: number;
+    try { dnsTimeoutMs = webhookDnsTimeoutMs(); } catch (error) { reject(error); return; }
+    const lookup = ((hostname: string, options: any, callback: any) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        callback(Object.assign(Error('webhook lookup timeout'), { code: 'ETIMEOUT' }), '', 0);
+      }, dnsTimeoutMs);
+      timer.unref();
+      resolveAll(hostname).then(records => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!records || records.length === 0) {
+          callback(Object.assign(Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }), '', 0);
+          return;
+        }
+        if (options?.all) callback(null, records);
+        else callback(null, records[0].address, records[0].family);
+      }, error => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        callback(error, '', 0);
+      });
+    }) as LookupFunction;
+    const secure = url.protocol === 'https:';
+    // Direkter Agent umgeht einen Env-Proxy, damit das DNS-Timeout immer greift.
+    const request = (secure ? https : http).request(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }, timeout: 60_000, lookup,
+      agent: secure ? new https.Agent() : new http.Agent(),
+    }, response => {
+      response.on('error', () => {});
+      response.destroy();
+      resolve(response.statusCode ?? 0);
+    });
+    request.on('timeout', () => request.destroy(Error('webhook timeout')));
+    request.on('error', reject);
+    request.end(payload);
+  });
+}
+export async function dispatchOutbox(store: Store, options: { lookup?: WebhookLookup } = {}): Promise<void> {
   if (!dispatchEnabled()) return;
+  const resolveAll = options.lookup ?? (hostname => dnsLookup(hostname, { all: true }));
   const rows = store.dueOutbox(20);
   await Promise.allSettled(rows.map(async (row: any) => {
     try {
-      const response = await fetch(row.webhookUrl, { method: 'POST', body: typeof row.payload === 'string' ? row.payload : JSON.stringify(row.payload),
-        headers: { 'Content-Type': 'application/json' }, redirect: 'manual', signal: AbortSignal.timeout(60_000) });
-      await response.body?.cancel().catch(() => {});
-      if (response.status >= 200 && response.status < 300) store.outboxSuccess(row.id);
-      else store.outboxFailure(row.id, `http_${response.status}`);
+      const status = await postWebhook(row.webhookUrl, typeof row.payload === 'string' ? row.payload : JSON.stringify(row.payload), resolveAll);
+      if (status >= 200 && status < 300) store.outboxSuccess(row.id);
+      else store.outboxFailure(row.id, `http_${status}`);
     } catch { store.outboxFailure(row.id, 'transport_error'); }
   }));
 }
 export function createApp(options: AppOptions) {
   if (!safeHttpUrl(options.publicBaseUrl)) throw Error('PUBLIC_BASE_URL must be an HTTP(S) URL without credentials');
   if (!options.previewSecret?.trim()) throw Error('PREVIEW_SECRET is required');
+  webhookDnsTimeoutMs();
   const dataDir = ensureDataDirectory(options.dataDir);
   const store = new Store({ dataDir, publicBaseUrl: options.publicBaseUrl, now: options.now });
   store.cleanup();

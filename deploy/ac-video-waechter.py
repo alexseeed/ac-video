@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wacht auf dem VPS ueber den ac-video-Worker auf dem Air.
+"""Wacht auf dem VPS ueber die ac-video-Worker.
 
 Fragt GET /api/platform/v1/ops ab und meldet ueber ops-alert, wenn Videos
 warten, aber keine Bewegung stattfindet, oder wenn der Server nicht antwortet.
@@ -15,11 +15,11 @@ import urllib.request
 from datetime import datetime, timezone
 
 MSG_STALLED = ("ac-video steht: {n} Videos warten, seit {m} Minuten keine Bewegung. "
-               "Bitte den Worker auf dem Air prüfen.")
+               "Bitte die Worker prüfen.")
 MSG_UNREACHABLE = ("ac-video antwortet nicht. Videos können gerade nicht erstellt werden. "
                    "Bitte den Server prüfen.")
 MSG_DEFERRED = ("ac-video: {n} Videos warten seit über 24 Stunden auf einen freien Rechner. "
-                "Bitte den Freigabe-Timer auf dem Air prüfen.")
+                "Bitte den Freigabe-Timer prüfen.")
 MSG_RECOVERED = "ac-video läuft wieder."
 MSG_VIEWER_OUTBOX = ("ac-video: {n} Zuschauer-Signal(e) nicht zugestellt "
                      "(Bridge lehnte ab oder war nicht erreichbar). "

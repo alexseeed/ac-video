@@ -7,17 +7,17 @@ import type { Browser } from 'playwright';
 import { brandTokens, hasParkingMarker, matchesBrandToken, RenderError, Screenshotter } from '../src/render.js';
 import { requireEnv, testDir } from './helpers.js';
 
-test('brand tokens drop TLD, subdomains, short and generic parts and normalize umlauts', () => {
+test('brand tokens drop TLD, subdomains, short and generic parts, normalize umlauts and add the glued spelling', () => {
   const cases: [string, string[]][] = [
-    ['www.muster-bau.de', ['muster']],
-    ['muster-bau.example', ['muster']],
-    ['shop.muster-bau.de', ['muster']],
-    ['WWW.MUSTER-BAU.DE', ['muster']],
-    ['muster-bau.example:8443', ['muster']],
+    ['www.muster-bau.de', ['muster', 'musterbau']],
+    ['muster-bau.example', ['muster', 'musterbau']],
+    ['shop.muster-bau.de', ['muster', 'musterbau']],
+    ['WWW.MUSTER-BAU.DE', ['muster', 'musterbau']],
+    ['muster-bau.example:8443', ['muster', 'musterbau']],
     ['online-shop.example', []],
     ['team-web.digital', []],
     ['agentur-musterfrau.de', ['musterfrau']],
-    ['müller-bau.de', ['mueller']],
+    ['müller-bau.de', ['mueller', 'muellerbau']],
     ['grüezi-service123.ch', ['grueezi']],
     ['haus-und-hof-24.de', []],
     ['a.de', []],
@@ -47,7 +47,7 @@ test('parking markers match whole words and phrases only', () => {
   for (const [title, text, expected] of cases) assert.equal(hasParkingMarker(title, text), expected, `${title} / ${text}`);
 });
 
-test('brand match accepts host, title or imprint text and rejects empty tokens', () => {
+test('brand match accepts host, title or imprint text as whole words and rejects empty tokens', () => {
   const cases: [string[], string, string, string | undefined, boolean][] = [
     [['muster'], 'muster-bau-neu.example', 'Neu', '', true],
     [['muster'], 'fremde-firma.example', 'Muster Bau – Neu', '', true],
@@ -57,6 +57,12 @@ test('brand match accepts host, title or imprint text and rejects empty tokens',
     [[], 'muster-bau.example', 'Muster Bau', undefined, false],
     [['mueller'], 'fremde-firma.example', 'Müller Bau GmbH', undefined, true],
     [['grueezi'], 'grueezi.example', 'Firma', undefined, true],
+    [['bau'], 'fremde-firma.example', 'Muster Bau GmbH', '', true],
+    [['muster'], 'mustermann.example', 'Mustermann Immobilien', 'Impressum der Mustermann Immobilien GmbH', false],
+    [['muster', 'musterbau'], 'mustermann.example', 'Mustermann Immobilien', '', false],
+    [['muster'], 'musterbau.example', 'Musterbau GmbH', '', false],
+    [['muster', 'bau'], 'musterbau.example', 'Musterbau GmbH', '', true],
+    [['muster', 'musterbau'], 'musterbau.example', 'Musterbau GmbH', '', true],
   ];
   for (const [tokens, host, title, imprint, expected] of cases) {
     assert.equal(matchesBrandToken(tokens, host, title, imprint), expected, `${tokens} / ${host} / ${title} / ${imprint}`);
@@ -113,7 +119,7 @@ test('a working https capture makes exactly one navigation and reports no fallba
   } finally { await screenshots.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
-const RESOLVER_RULES = ['muster-bau.example', 'muster-bau-neu.example', 'fremde-firma.example', 'online-shop.example'].map(host => `MAP ${host} 127.0.0.1`).join(', ');
+const RESOLVER_RULES = ['muster-bau.example', 'muster-bau-neu.example', 'mustermann.example', 'musterbau.example', 'fremde-firma.example', 'online-shop.example'].map(host => `MAP ${host} 127.0.0.1`).join(', ');
 function useResolverRules(t: { after: (fn: () => void) => void }) {
   const before = process.env.CHROMIUM_HOST_RESOLVER_RULES;
   process.env.CHROMIUM_HOST_RESOLVER_RULES = RESOLVER_RULES;
@@ -219,6 +225,58 @@ test('a foreign redirect is accepted when its imprint names the old brand', asyn
     const capture = await screenshotter.capture(`https://muster-bau.example:${(server.address() as { port: number }).port}/`, path.join(dir, 'page.png'));
     assert.equal(capture.fallback, 'http');
     assert.equal(capture.fallbackHost, 'fremde-firma.example');
+  } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('an http redirect to a lookalike brand is rejected when only a substring matches', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
+  useResolverRules(t);
+  const dir = testDir('ssl-fallback-lookalike');
+  const hits: string[] = [];
+  const server = createServer((request, response) => {
+    hits.push(`${request.headers.host}${request.url}`);
+    const port = (server.address() as { port: number }).port;
+    response.setHeader('content-type', 'text/html');
+    if ((request.headers.host ?? '').startsWith('muster-bau.example')) {
+      response.writeHead(302, { location: `http://mustermann.example:${port}/` });
+      response.end();
+      return;
+    }
+    if (request.url === '/impressum') { response.end(companyPage('Impressum', 'Impressum der Mustermann Immobilien GmbH, Beispielstraße 1, 10115 Berlin.')); return; }
+    response.end(companyPage('Mustermann Immobilien', 'Willkommen bei Mustermann Immobilien. <a href="/impressum">Impressum</a>'));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const screenshotter = new Screenshotter(dir, 1, 30_000);
+  try {
+    await assert.rejects(screenshotter.capture(`https://muster-bau.example:${(server.address() as { port: number }).port}/`, path.join(dir, 'page.png')),
+      (error: unknown) => error instanceof RenderError && error.reason === 'website_unreachable');
+    assert.ok(hits.some(hit => hit.endsWith('/impressum')), 'the lookalike imprint was checked before rejecting');
+  } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('an http redirect to the glued brand spelling is accepted', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
+  useResolverRules(t);
+  const dir = testDir('ssl-fallback-glued');
+  const hits: string[] = [];
+  const server = createServer((request, response) => {
+    hits.push(`${request.headers.host}${request.url}`);
+    const port = (server.address() as { port: number }).port;
+    if ((request.headers.host ?? '').startsWith('muster-bau.example')) {
+      response.writeHead(302, { location: `http://musterbau.example:${port}/` });
+      response.end();
+      return;
+    }
+    response.setHeader('content-type', 'text/html');
+    response.end(companyPage('Musterbau GmbH', 'Willkommen bei der Musterbau GmbH.'));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const screenshotter = new Screenshotter(dir, 1, 60_000);
+  try {
+    const capture = await screenshotter.capture(`https://muster-bau.example:${(server.address() as { port: number }).port}/`, path.join(dir, 'page.png'));
+    assert.equal(capture.fallback, 'http');
+    assert.equal(capture.fallbackHost, 'musterbau.example');
+    assert.ok(hits.some(hit => hit.startsWith('musterbau.example')), 'the glued brand host was captured');
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 

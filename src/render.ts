@@ -109,7 +109,7 @@ export async function chromiumExecutable(): Promise<string | undefined> {
 
 export interface ScreenshotCapture { path: string; headerPath?: string; headerHeight?: number; recordedAt?: string; fallback?: 'http'; fallbackHost?: string }
 
-// Brand tokens are the registrant's words: lowercase, umlauts expanded, split on hyphens, dots and digits.
+// Brand tokens are the registrant's words: lowercase, umlauts expanded, split on hyphens, dots and digits, plus the glued spelling.
 // shortcut: multi-part public suffixes (co.uk) read the wrong label; use a PSL when samples show it.
 const GENERIC_BRAND_WORDS = new Set(['online', 'shop', 'info', 'home', 'gmbh', 'group', 'service', 'web', 'media', 'design', 'agentur', 'consulting', 'digital', 'team', 'haus']);
 function normalizeBrand(value: string): string {
@@ -118,12 +118,25 @@ function normalizeBrand(value: string): string {
 export function brandTokens(hostname: string): string[] {
   const labels = hostname.replace(/:\d+$/, '').toLowerCase().split('.').filter(Boolean);
   const registrable = labels.length > 1 ? labels[labels.length - 2] : labels[0] ?? '';
-  return normalizeBrand(registrable).split(/[-.0-9]+/).filter(token => token.length >= 4 && !GENERIC_BRAND_WORDS.has(token));
+  const parts = normalizeBrand(registrable).split(/[-.0-9]+/).filter(Boolean);
+  const tokens = parts.filter(token => token.length >= 4 && !GENERIC_BRAND_WORDS.has(token));
+  // The glued spelling counts too, so muster-bau also matches musterbau; brands without a kept word stay empty.
+  const glued = parts.filter(part => !GENERIC_BRAND_WORDS.has(part)).join('');
+  if (tokens.length && glued.length >= 4 && !GENERIC_BRAND_WORDS.has(glued) && !tokens.includes(glued)) tokens.push(glued);
+  return tokens;
 }
 export function matchesBrandToken(tokens: string[], targetHost: string, title: string, imprintText = ''): boolean {
   if (!tokens.length) return false;
-  const pages = [targetHost, title, imprintText].map(normalizeBrand);
-  return tokens.some(token => pages.some(page => page.includes(token)));
+  const gluedInput = tokens.join('');
+  const candidates = tokens.includes(gluedInput) ? tokens : [...tokens, gluedInput];
+  const labels = targetHost.replace(/:\d+$/, '').toLowerCase().split('.').filter(Boolean);
+  const kept = labels.length > 1 ? labels.slice(0, -1) : labels;
+  const parts = kept.flatMap(label => normalizeBrand(label).split('-')).filter(Boolean);
+  const hostForms = new Set<string>();
+  for (let i = 0; i < parts.length; i++) { let run = ''; for (let j = i; j < parts.length; j++) { run += parts[j]; hostForms.add(run); } }
+  if (candidates.some(token => hostForms.has(token))) return true;
+  const words = [title, imprintText].flatMap(text => normalizeBrand(text).split(/[^a-z0-9]+/).filter(Boolean));
+  return candidates.some(token => words.includes(token));
 }
 
 const PARKING_PATTERNS = ['domain is for sale', 'domain kaufen', 'diese domain', 'this domain', 'sedo', 'parked', 'coming soon', 'under construction', 'baustelle', 'website coming soon', 'dan', 'bodis', 'parkingcrew']

@@ -4,7 +4,7 @@ import { createReadStream } from 'node:fs';
 import { readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { domainToUnicode, fileURLToPath } from 'node:url';
 import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'playwright';
 import { DEFAULT_DATA_DIR, type Campaign, ensureDataDirectory, safeHttpUrl, validateCampaign } from './model.js';
 
@@ -109,34 +109,39 @@ export async function chromiumExecutable(): Promise<string | undefined> {
 
 export interface ScreenshotCapture { path: string; headerPath?: string; headerHeight?: number; recordedAt?: string; fallback?: 'http'; fallbackHost?: string }
 
-// Brand tokens are the registrant's words: lowercase, umlauts expanded, split on hyphens, dots and digits, plus the glued spelling.
+// Brand tokens are the registrant's words: IDN decoded, lowercase, umlauts expanded, split on hyphens, dots and digits, plus the glued spelling.
 // shortcut: multi-part public suffixes (co.uk) read the wrong label; use a PSL when samples show it.
 const GENERIC_BRAND_WORDS = new Set(['online', 'shop', 'info', 'home', 'gmbh', 'group', 'service', 'web', 'media', 'design', 'agentur', 'consulting', 'digital', 'team', 'haus']);
+const GENRE_BRAND_WORDS = new Set(['werbeagentur', 'werbedesign', 'webdesign', 'grafik', 'grafikdesign', 'medien', 'marketing', 'kommunikation', 'studio', 'kreativ', 'werbung', 'fotografie', 'film', 'video', 'software', 'solutions', 'systems', 'beratung', 'immobilien', 'handwerk', 'bau']);
 function normalizeBrand(value: string): string {
   return value.toLowerCase().replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss');
 }
+function isGenericBrandWord(token: string): boolean {
+  return GENERIC_BRAND_WORDS.has(token) || GENRE_BRAND_WORDS.has(token);
+}
 export function brandTokens(hostname: string): string[] {
-  const labels = hostname.replace(/:\d+$/, '').toLowerCase().split('.').filter(Boolean);
+  const labels = domainToUnicode(hostname.replace(/:\d+$/, '')).toLowerCase().split('.').filter(Boolean);
   const registrable = labels.length > 1 ? labels[labels.length - 2] : labels[0] ?? '';
   const parts = normalizeBrand(registrable).split(/[-.0-9]+/).filter(Boolean);
-  const tokens = parts.filter(token => token.length >= 4 && !GENERIC_BRAND_WORDS.has(token));
-  // The glued spelling counts too, so muster-bau also matches musterbau; brands without a kept word stay empty.
+  const tokens = parts.filter(token => token.length >= 4 && !isGenericBrandWord(token));
+  // The glued spelling counts too, so muster-bau also matches musterbau; genre words stay in it but never count alone.
   const glued = parts.filter(part => !GENERIC_BRAND_WORDS.has(part)).join('');
-  if (tokens.length && glued.length >= 4 && !GENERIC_BRAND_WORDS.has(glued) && !tokens.includes(glued)) tokens.push(glued);
+  if (tokens.length && glued.length >= 4 && !isGenericBrandWord(glued) && !tokens.includes(glued)) tokens.push(glued);
   return tokens;
 }
 export function matchesBrandToken(tokens: string[], targetHost: string, title: string, imprintText = ''): boolean {
   if (!tokens.length) return false;
   const gluedInput = tokens.join('');
   const candidates = tokens.includes(gluedInput) ? tokens : [...tokens, gluedInput];
-  const labels = targetHost.replace(/:\d+$/, '').toLowerCase().split('.').filter(Boolean);
+  const labels = domainToUnicode(targetHost.replace(/:\d+$/, '')).toLowerCase().split('.').filter(Boolean);
   const kept = labels.length > 1 ? labels.slice(0, -1) : labels;
   const parts = kept.flatMap(label => normalizeBrand(label).split('-')).filter(Boolean);
   const hostForms = new Set<string>();
   for (let i = 0; i < parts.length; i++) { let run = ''; for (let j = i; j < parts.length; j++) { run += parts[j]; hostForms.add(run); } }
-  if (candidates.some(token => hostForms.has(token))) return true;
   const words = [title, imprintText].flatMap(text => normalizeBrand(text).split(/[^a-z0-9]+/).filter(Boolean));
-  return candidates.some(token => words.includes(token));
+  // Generic words never count as single hits; short tokens (<5) need a second, different hit anywhere.
+  const hits = new Set(candidates.filter(token => !isGenericBrandWord(token) && (hostForms.has(token) || words.includes(token))));
+  return hits.size > 0 && ([...hits].some(hit => hit.length >= 5) || hits.size > 1);
 }
 
 const PARKING_PATTERNS = ['domain is for sale', 'domain kaufen', 'diese domain', 'this domain', 'sedo', 'parked', 'coming soon', 'under construction', 'baustelle', 'website coming soon', 'dan', 'bodis', 'parkingcrew']

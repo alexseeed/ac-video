@@ -20,6 +20,11 @@ test('brand tokens drop TLD, subdomains, short and generic parts, normalize umla
     ['müller-bau.de', ['mueller', 'muellerbau']],
     ['grüezi-service123.ch', ['grueezi']],
     ['haus-und-hof-24.de', []],
+    ['mueller-werbedesign.example', ['mueller', 'muellerwerbedesign']],
+    ['xn--mller-werbedesign-22b.example', ['mueller', 'muellerwerbedesign']],
+    ['ayla-grafik.example', ['ayla', 'aylagrafik']],
+    ['paul-muster.example', ['paul', 'muster', 'paulmuster']],
+    ['werbedesign-marketing.example', []],
     ['a.de', []],
     ['127.0.0.1', []],
   ];
@@ -57,15 +62,34 @@ test('brand match accepts host, title or imprint text as whole words and rejects
     [[], 'muster-bau.example', 'Muster Bau', undefined, false],
     [['mueller'], 'fremde-firma.example', 'Müller Bau GmbH', undefined, true],
     [['grueezi'], 'grueezi.example', 'Firma', undefined, true],
-    [['bau'], 'fremde-firma.example', 'Muster Bau GmbH', '', true],
+    [['bau'], 'fremde-firma.example', 'Muster Bau GmbH', '', false],
     [['muster'], 'mustermann.example', 'Mustermann Immobilien', 'Impressum der Mustermann Immobilien GmbH', false],
     [['muster', 'musterbau'], 'mustermann.example', 'Mustermann Immobilien', '', false],
     [['muster'], 'musterbau.example', 'Musterbau GmbH', '', false],
     [['muster', 'bau'], 'musterbau.example', 'Musterbau GmbH', '', true],
     [['muster', 'musterbau'], 'musterbau.example', 'Musterbau GmbH', '', true],
+    [['mueller', 'muellerwerbedesign'], 'schmidt-werbedesign.example', 'Schmidt Werbedesign', 'Impressum der Schmidt Werbedesign GbR', false],
+    [['mueller', 'muellerwerbedesign'], 'xn--mller-werbedesign-22b.example', 'Firma', '', true],
+    [['werbedesign'], 'schmidt-werbedesign.example', 'Schmidt Werbedesign', '', false],
+    [['paul', 'muster', 'paulmuster'], 'fremde-firma.example', 'Fremde Firma', 'Impressum: Paul Beispiel', false],
+    [['paul', 'muster', 'paulmuster'], 'fremde-firma.example', 'Fremde Firma', 'Impressum: Paul Muster', true],
+    [['paul', 'zauder', 'paulzauder'], 'fremde-firma.example', 'Fremde Firma', 'Impressum: Paul Zauder', true],
+    [['ayla', 'paul', 'aylapaul'], 'fremde-firma.example', 'Fremde Firma', 'Impressum: Ayla Paul', true],
   ];
   for (const [tokens, host, title, imprint, expected] of cases) {
     assert.equal(matchesBrandToken(tokens, host, title, imprint), expected, `${tokens} / ${host} / ${title} / ${imprint}`);
+  }
+});
+
+test('genre words never match alone, IDN hosts decode, short tokens need a second hit', () => {
+  const cases: [string, string, string, string, boolean][] = [
+    ['mueller-werbedesign.example', 'schmidt-werbedesign.example', 'Schmidt Werbedesign', 'Impressum der Schmidt Werbedesign GbR', false],
+    ['mueller-werbedesign.example', 'xn--mller-werbedesign-22b.example', 'Firma', '', true],
+    ['paul-muster.example', 'fremde-firma.example', 'Fremde Firma', 'Impressum: Paul Beispiel', false],
+    ['paul-muster.example', 'fremde-firma.example', 'Fremde Firma', 'Impressum: Paul Muster', true],
+  ];
+  for (const [oldHost, targetHost, title, imprint, expected] of cases) {
+    assert.equal(matchesBrandToken(brandTokens(oldHost), targetHost, title, imprint), expected, `${oldHost} -> ${targetHost} / ${title} / ${imprint}`);
   }
 });
 

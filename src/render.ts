@@ -112,7 +112,12 @@ export interface ScreenshotCapture { path: string; headerPath?: string; headerHe
 // Brand tokens are the registrant's words: IDN decoded, lowercase, umlauts expanded, split on hyphens, dots and digits, plus the glued spelling.
 // shortcut: multi-part public suffixes (co.uk) read the wrong label; use a PSL when samples show it.
 const GENERIC_BRAND_WORDS = new Set(['online', 'shop', 'info', 'home', 'gmbh', 'group', 'service', 'web', 'media', 'design', 'agentur', 'consulting', 'digital', 'team', 'haus']);
-const GENRE_BRAND_WORDS = new Set(['werbeagentur', 'werbedesign', 'webdesign', 'grafik', 'grafikdesign', 'medien', 'marketing', 'kommunikation', 'studio', 'kreativ', 'werbung', 'fotografie', 'film', 'video', 'software', 'solutions', 'systems', 'beratung', 'immobilien', 'handwerk', 'bau']);
+// shortcut: fixed list of larger places and regions only; smaller places can still match alone, extend when a case shows up in website_fallback_http pairs.
+const GENRE_BRAND_WORDS = new Set(['werbeagentur', 'werbedesign', 'webdesign', 'grafik', 'grafikdesign', 'medien', 'marketing', 'kommunikation', 'studio', 'kreativ', 'werbung', 'fotografie', 'film', 'video', 'software', 'solutions', 'systems', 'beratung', 'immobilien', 'handwerk', 'bau',
+  'berlin', 'hamburg', 'muenchen', 'koeln', 'frankfurt', 'duesseldorf', 'leipzig', 'stuttgart', 'dortmund', 'bremen', 'essen', 'dresden', 'nuernberg', 'hannover', 'duisburg', 'bochum', 'wuppertal', 'bielefeld', 'bonn', 'mannheim', 'karlsruhe', 'muenster', 'augsburg', 'wiesbaden', 'moenchengladbach', 'gelsenkirchen', 'aachen', 'braunschweig', 'kiel', 'chemnitz', 'magdeburg', 'freiburg', 'krefeld', 'halle', 'mainz', 'erfurt', 'luebeck', 'oberhausen', 'rostock', 'kassel', 'hagen', 'potsdam', 'saarbruecken', 'hamm', 'oldenburg', 'ludwigshafen', 'muelheim', 'leverkusen', 'darmstadt', 'osnabrueck', 'solingen', 'herne', 'heidelberg', 'paderborn', 'neuss', 'regensburg', 'ingolstadt', 'pforzheim', 'wuerzburg', 'offenbach', 'heilbronn', 'fuerth', 'goettingen', 'ulm', 'wolfsburg', 'reutlingen', 'bremerhaven', 'bottrop', 'erlangen', 'recklinghausen', 'remscheid', 'koblenz', 'bergisch', 'gladbach', 'bergischgladbach', 'jena', 'trier', 'salzgitter', 'siegen', 'moers', 'kaiserslautern', 'hildesheim', 'cottbus',
+  'wien', 'graz', 'linz', 'salzburg', 'innsbruck', 'klagenfurt',
+  'zuerich', 'genf', 'geneve', 'basel', 'lausanne', 'bern', 'winterthur',
+  'rhein', 'main', 'ruhr', 'nord', 'sued', 'ost', 'west', 'bayern', 'sachsen', 'allgaeu', 'bodensee', 'ostsee', 'nordsee']);
 function normalizeBrand(value: string): string {
   return value.toLowerCase().replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss');
 }

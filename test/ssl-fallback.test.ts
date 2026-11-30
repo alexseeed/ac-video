@@ -25,6 +25,11 @@ test('brand tokens drop TLD, subdomains, short and generic parts, normalize umla
     ['ayla-grafik.example', ['ayla', 'aylagrafik']],
     ['paul-muster.example', ['paul', 'muster', 'paulmuster']],
     ['werbedesign-marketing.example', []],
+    ['berlin-werbung.example', []],
+    ['koeln.example', []],
+    ['muenchen-immobilien.example', []],
+    ['zuerich.example', []],
+    ['musterhaus-berlin.example', ['musterhaus', 'musterhausberlin']],
     ['a.de', []],
     ['127.0.0.1', []],
   ];
@@ -71,6 +76,8 @@ test('brand match accepts host, title or imprint text as whole words and rejects
     [['mueller', 'muellerwerbedesign'], 'schmidt-werbedesign.example', 'Schmidt Werbedesign', 'Impressum der Schmidt Werbedesign GbR', false],
     [['mueller', 'muellerwerbedesign'], 'xn--mller-werbedesign-22b.example', 'Firma', '', true],
     [['werbedesign'], 'schmidt-werbedesign.example', 'Schmidt Werbedesign', '', false],
+    [['berlin'], 'berlin-xyz.example', 'Berlin XYZ', '', false],
+    [['berlin'], 'fremde-firma.example', 'Fremde Firma', 'Impressum: Sitz in Berlin', false],
     [['paul', 'muster', 'paulmuster'], 'fremde-firma.example', 'Fremde Firma', 'Impressum: Paul Beispiel', false],
     [['paul', 'muster', 'paulmuster'], 'fremde-firma.example', 'Fremde Firma', 'Impressum: Paul Muster', true],
     [['paul', 'zauder', 'paulzauder'], 'fremde-firma.example', 'Fremde Firma', 'Impressum: Paul Zauder', true],
@@ -81,12 +88,15 @@ test('brand match accepts host, title or imprint text as whole words and rejects
   }
 });
 
-test('genre words never match alone, IDN hosts decode, short tokens need a second hit', () => {
+test('place and genre words never match alone, IDN hosts decode, short tokens need a second hit', () => {
   const cases: [string, string, string, string, boolean][] = [
     ['mueller-werbedesign.example', 'schmidt-werbedesign.example', 'Schmidt Werbedesign', 'Impressum der Schmidt Werbedesign GbR', false],
     ['mueller-werbedesign.example', 'xn--mller-werbedesign-22b.example', 'Firma', '', true],
     ['paul-muster.example', 'fremde-firma.example', 'Fremde Firma', 'Impressum: Paul Beispiel', false],
     ['paul-muster.example', 'fremde-firma.example', 'Fremde Firma', 'Impressum: Paul Muster', true],
+    ['berlin-werbung.example', 'fremde-firma.example', 'Fremde Firma', 'Impressum: Fremde Firma AG, Beispielstraße 1, 10115 Berlin', false],
+    ['berlin-werbung.example', 'berlin-xyz.example', 'Berlin XYZ', '', false],
+    ['musterhaus-berlin.example', 'musterhaus.example', 'Musterhaus GmbH', '', true],
   ];
   for (const [oldHost, targetHost, title, imprint, expected] of cases) {
     assert.equal(matchesBrandToken(brandTokens(oldHost), targetHost, title, imprint), expected, `${oldHost} -> ${targetHost} / ${title} / ${imprint}`);

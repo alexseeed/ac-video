@@ -5,7 +5,7 @@ import { readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:f
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, type Browser } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'playwright';
 import { DEFAULT_DATA_DIR, type Campaign, ensureDataDirectory, safeHttpUrl, validateCampaign } from './model.js';
 
 const FFMPEG = ['-hide_banner', '-nostdin', '-y', '-loglevel', 'warning'];
@@ -107,7 +107,63 @@ export async function chromiumExecutable(): Promise<string | undefined> {
   return undefined;
 }
 
-export interface ScreenshotCapture { path: string; headerPath?: string; headerHeight?: number; recordedAt?: string }
+export interface ScreenshotCapture { path: string; headerPath?: string; headerHeight?: number; recordedAt?: string; fallback?: 'http'; fallbackHost?: string }
+
+// Brand tokens are the registrant's words: lowercase, umlauts expanded, split on hyphens, dots and digits.
+// shortcut: multi-part public suffixes (co.uk) read the wrong label; use a PSL when samples show it.
+const GENERIC_BRAND_WORDS = new Set(['online', 'shop', 'info', 'home', 'gmbh', 'group', 'service', 'web', 'media', 'design', 'agentur', 'consulting', 'digital', 'team', 'haus']);
+function normalizeBrand(value: string): string {
+  return value.toLowerCase().replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss');
+}
+export function brandTokens(hostname: string): string[] {
+  const labels = hostname.replace(/:\d+$/, '').toLowerCase().split('.').filter(Boolean);
+  const registrable = labels.length > 1 ? labels[labels.length - 2] : labels[0] ?? '';
+  return normalizeBrand(registrable).split(/[-.0-9]+/).filter(token => token.length >= 4 && !GENERIC_BRAND_WORDS.has(token));
+}
+export function matchesBrandToken(tokens: string[], targetHost: string, title: string, imprintText = ''): boolean {
+  if (!tokens.length) return false;
+  const pages = [targetHost, title, imprintText].map(normalizeBrand);
+  return tokens.some(token => pages.some(page => page.includes(token)));
+}
+
+const PARKING_PATTERNS = ['domain is for sale', 'domain kaufen', 'diese domain', 'this domain', 'sedo', 'parked', 'coming soon', 'under construction', 'baustelle', 'website coming soon', 'dan', 'bodis', 'parkingcrew']
+  .map(marker => new RegExp(`\\b${marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`));
+export function hasParkingMarker(title: string, text: string): boolean {
+  const page = `${title}\n${text}`.toLowerCase();
+  return PARKING_PATTERNS.some(pattern => pattern.test(page));
+}
+
+async function httpFallback(context: BrowserContext, url: string, remaining: () => number): Promise<{ page: Page; response: Response | null; host: string }> {
+  // A fresh page avoids the failed navigation's error page; anything unverified stays unreachable.
+  const page = await context.newPage();
+  const response = await page.goto('http://' + url.slice('https://'.length), { waitUntil: 'domcontentloaded', timeout: remaining() }).catch(() => null);
+  if (!response || response.status() >= 400) throw new RenderError('website_unreachable');
+  const target = page.url();
+  if (!safeHttpUrl(target)) throw new RenderError('website_unreachable');
+  const host = new URL(target).hostname;
+  const title = await page.title().catch(() => '');
+  const text = await page.evaluate(() => document.body?.innerText ?? '').catch(() => '');
+  if (hasParkingMarker(title, text)) throw new RenderError('website_unreachable');
+  const tokens = brandTokens(new URL(url).hostname);
+  if (!tokens.length) throw new RenderError('website_unreachable');
+  if (!matchesBrandToken(tokens, host, title)) {
+    const href = await page.evaluate((): string | null => {
+      const link = [...document.querySelectorAll('a')].find(anchor => /^\s*(impressum|imprint)\s*$/i.test(anchor.textContent ?? ''));
+      return link?.href ?? null;
+    }).catch(() => null);
+    if (!href || !safeHttpUrl(href)) throw new RenderError('website_unreachable');
+    const imprint = await context.newPage();
+    try {
+      const imprintResponse = await imprint.goto(href, { waitUntil: 'domcontentloaded', timeout: remaining() }).catch(() => null);
+      if (!imprintResponse || imprintResponse.status() >= 400) throw new RenderError('website_unreachable');
+      const imprintText = await imprint.evaluate(() => document.body?.innerText ?? '').catch(() => '');
+      if (!matchesBrandToken(tokens, '', '', imprintText)) throw new RenderError('website_unreachable');
+    } finally {
+      await imprint.close().catch(() => {});
+    }
+  }
+  return { page, response, host };
+}
 export class Screenshotter {
   private browser?: Promise<Browser>;
   private queue: Semaphore;
@@ -121,7 +177,8 @@ export class Screenshotter {
       ensureDataDirectory(temp);
       // Playwright itself creates its profile and artifacts with os.tmpdir().
       process.env.TMPDIR = temp;
-      return await chromium.launch({ headless: true, timeout: this.timeoutMs, executablePath: await chromiumExecutable(), downloadsPath: temp, artifactsDir: temp, args: [`--disk-cache-dir=${path.join(temp, 'chromium-cache')}`], env: { ...process.env, TMPDIR: temp } });
+      const resolverRules = process.env.CHROMIUM_HOST_RESOLVER_RULES ? [`--host-resolver-rules=${process.env.CHROMIUM_HOST_RESOLVER_RULES}`] : [];
+      return await chromium.launch({ headless: true, timeout: this.timeoutMs, executablePath: await chromiumExecutable(), downloadsPath: temp, artifactsDir: temp, args: [`--disk-cache-dir=${path.join(temp, 'chromium-cache')}`, ...resolverRules], env: { ...process.env, TMPDIR: temp } });
     })();
     return this.browser;
   }
@@ -138,8 +195,15 @@ export class Screenshotter {
       const expired = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => { reject(new RenderError('render_failed')); void context.close().catch(() => {}); }, this.timeoutMs); });
       try {
         return await Promise.race([(async () => {
-        const page = await context.newPage();
-        const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: remaining() }).catch((error: Error) => {
+        let page = await context.newPage();
+        let fallback: 'http' | undefined, fallbackHost: string | undefined;
+        const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: remaining() }).catch(async (error: Error) => {
+          // An https-only TLS failure retries once over plain http with parking and brand checks.
+          if (/net::ERR_(SSL_\w+|CERT_\w+)\b/.test(error.message) && url.startsWith('https://')) {
+            const accepted = await httpFallback(context, url, remaining);
+            page = accepted.page; fallback = 'http'; fallbackHost = accepted.host;
+            return accepted.response;
+          }
           // Navigation timeouts can be slow assets or CPU contention on an otherwise reachable page.
           if (/net::ERR_(NAME_NOT_RESOLVED|CONNECTION_\w+|ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|INTERNET_DISCONNECTED|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|EMPTY_RESPONSE|INVALID_RESPONSE|SSL_\w+|CERT_\w+)\b/.test(error.message)) throw new RenderError('website_unreachable');
           throw new RenderError('render_failed');
@@ -184,7 +248,7 @@ export class Screenshotter {
         });
         try { await page.waitForLoadState('networkidle', { timeout: Math.min(800, remaining()) }); } catch { remaining(); }
         await page.addStyleTag({ content: '*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}' });
-        const capture: ScreenshotCapture = { path: output };
+        const capture: ScreenshotCapture = { path: output, ...(fallback ? { fallback, fallbackHost } : {}) };
         if (headerHeight > 0) {
           capture.headerPath = output + '.header.png'; capture.headerHeight = headerHeight;
           await page.evaluate(() => {
@@ -300,7 +364,8 @@ export class Screenshotter {
           }
         })().catch(() => {});
         capture.recordedAt = new Date().toISOString();
-        await writeFile(output + '.capture.json', JSON.stringify({ ...(capture.headerHeight ? { headerHeight: capture.headerHeight } : {}), recordedAt: capture.recordedAt }));
+        await writeFile(output + '.capture.json', JSON.stringify({ ...(capture.headerHeight ? { headerHeight: capture.headerHeight } : {}), ...(capture.fallback ? { fallback: capture.fallback, fallbackHost: capture.fallbackHost } : {}), recordedAt: capture.recordedAt }));
+        if (capture.fallback) console.log(JSON.stringify({ event: 'website_fallback_http', fromHost: new URL(url).hostname, toHost: capture.fallbackHost }));
         return capture;
         })(), expired]);
       } finally { clearTimeout(timer!); await context.close().catch(() => {}); }

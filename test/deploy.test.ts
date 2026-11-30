@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { campaignFixture, testDir } from './helpers.js';
+import { campaignFixture, requireEnv, testDir } from './helpers.js';
 import { migrateWebhooks } from '../scripts/migrate-webhooks.js';
 import { mediaCommand } from '../src/render.js';
 
@@ -48,7 +48,8 @@ test('webhook migration defaults to dry-run, applies idempotently, preserves sco
   } finally { await app.close(); }
 });
 
-test('local E2E shell completes a real local render using Fake-Mux and no external requests', { timeout: 300_000 }, async () => {
+test('local E2E shell completes a real local render using Fake-Mux and no external requests', { timeout: 300_000 }, async t => {
+  if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'chromium', 'h264_videotoolbox')) return;
   const dataDir = testDir('e2e-script'), campaign = campaignFixture({ domain: 'video.example.invalid', output: { width: 640, height: 360, fps: 24 }, pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
   const campaignsDir = path.join(dataDir, 'campaigns'), campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
   await writeFile(path.join(campaignDir, 'campaign.json'), JSON.stringify(campaign));

@@ -1,0 +1,90 @@
+{
+ "video": {
+  "_id": "aXajoKI9Iw_y2WQJP2fte",
+  "shortId": "53OCChaQyhnh",
+  "title": "IH8JVo pd0Su FV5 99op7 y7h3CcR",
+  "campaignId": "eaS6zzIpXyin174HRwHYj",
+  "meta": {},
+  "storagePaths": {
+   "thumbnail": "1FBY7pXDEFU2Le2NMtBhp.gif",
+   "thumbnail_png": "biwKautQaolbuy7NV7Xrf.png",
+   "video": "cMcVwVnEQ9vkIP62D_bDe.mp4",
+   "video_mp4": "cMcVwVnEQ9vkIP62D_bDe.mp4"
+  },
+  "importId": "MmR FuzWbD",
+  "createdAt": "2026-10-12T16:51:09.337Z",
+  "userId": "8WU81Y-YBRJzP|gZ45wb9S2Nulgax5Aq8WU",
+  "originalRow": {
+   "capture_url": "https://www.example.com/",
+   "originalUid": "n8aeiuvyxvFQ0Dn6wZ0k-ROj-HUnURnwn8aeiuvyx"
+  },
+  "overrideRow": {
+   "capture_url": "https://www.example.com/"
+  },
+  "originalRowIndex": null,
+  "importSource": "API",
+  "_backupVariables": {
+   "website_0": "https://www.example.com/",
+   "website_4": "https://www.example.com/"
+  },
+  "queuedAt": "2026-10-12T18:36:52.694Z",
+  "renderingState": {
+   "executionStatus": "COMPLETED",
+   "stage": "completed",
+   "lastError": null,
+   "updatedAt": "2026-10-12T19:08:35.244Z",
+   "workflowId": "DIY8x-xtK6ks/P43kWYh5exL1jREV8YJDI/8xzxtK6ksV_43kWYh5exL/jREV8YJDIY8xzxtK6ksVP43kWYh5exL1/R",
+   "runId": "MHF5JlaS-525E-CU6q-ALgd-eUm8VYFFMHF5"
+  },
+  "renderingStatus": "RENDERED",
+  "temporalRunId": "MHF5JlaS-525E-CU6q-ALgd-eUm8VYFFMHF5",
+  "temporalWorkflowId": "DIY8x-xtK6ks/P43kWYh5exL1jREV8YJDI/8xzxtK6ksV_43kWYh5exL/jREV8YJDIY8xzxtK6ksVP43kWYh5exL1/R",
+  "startedProcessingAt": "2026-10-12T18:56:32.217Z",
+  "recordingOutputs": {
+   "pageResults": {
+    "0": {
+     "pageResult": {
+      "scrollableElementResult": {
+       "found": false
+      },
+      "hasMotionGraphics": false,
+      "usedGPU": false,
+      "receivedFrames": 36,
+      "queuedFrames": 36,
+      "html": null,
+      "languagePreference": "de",
+      "proxyServer": null
+     }
+    },
+    "4": {
+     "pageResult": {
+      "scrollableElementResult": {
+       "found": false
+      },
+      "hasMotionGraphics": false,
+      "usedGPU": false,
+      "receivedFrames": 48,
+      "queuedFrames": 48,
+      "html": null,
+      "languagePreference": "de",
+      "proxyServer": null
+     }
+    }
+   }
+  },
+  "backgroundRecordedAt": "2026-10-12T18:57:55.041Z",
+  "queuedForRenderingAt": "2026-10-12T18:57:55.041Z",
+  "startedRenderingAt": "2026-10-12T18:58:54.047Z",
+  "finalVideoDurationMS": 110875,
+  "renderedAt": "2026-10-12T19:08:10.914Z",
+  "triggeredWebhooks": [
+   "WOLIU_cMr4a5wi",
+   "6tT8E_bk4up_1tZJ1q"
+  ],
+  "campaignName": "9r - q1gda25 1yVn - l02kxpnGabzG9 Z0Y"
+ },
+ "viewedAt": "2026-10-15T15:24:01.673Z",
+ "eventAt": "2026-10-15T15:24:01.673Z",
+ "viewerUrl": "https://garantie.agentur-consulting.de/video/53OCChaQyhnh",
+ "event": "VIDEO_STARTED"
+}

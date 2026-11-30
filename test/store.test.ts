@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { Store, HttpError, TRIGGERS, maskUrl, UNREACHABLE_BACKOFF_MS } from '../src/store.js';
 import { Campaign, DEFAULT_DATA_DIR } from '../src/model.js';
 
-const research = fileURLToPath(new URL('../../research/', import.meta.url));
+const research = fileURLToPath(new URL('./fixtures/research/', import.meta.url));
 const fixture = JSON.parse(readFileSync(join(research, 'pl-schema-tciwZz9Kl8bSS12tOOFkg.json'), 'utf8'));
 function template(id = 'tciwZz9Kl8bSS12tOOFkg'): Campaign {
   return { id, name: 'Test campaign', baseVideo: 'base.mp4', output: { width: 1920, height: 1080, fps: 30 }, bubble: { corner: 'bottom-right', diameterPct: 30, marginPct: 4 },

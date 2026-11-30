@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { realpathSync } from 'node:fs';
 import { readFile, writeFile, mkdir, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { errors, type Browser } from 'playwright';
-import { campaignFixture, testDir } from './helpers.js';
+import { DEFAULT_DATA_DIR } from '../src/model.js';
+import { campaignFixture, requireEnv, testDir } from './helpers.js';
 import { MuxClient, Worker, type UploadSlot } from '../src/worker.js';
 import { dataDirectory, localAsset, mediaCommand, probe, RenderError, Screenshotter, Semaphore, segmentArguments, segmentFrames } from '../src/render.js';
 import { createApp } from '../src/server.js';
@@ -79,6 +81,13 @@ test('asset paths and output data root prevent directory and symlink escapes', a
   await assert.rejects(dataDirectory(path.resolve(import.meta.dirname, '..')), /DATA_DIR/);
 });
 
+test('dataDirectory without DATA_DIR resolves to the single model data root', async t => {
+  const previous = process.env.DATA_DIR;
+  t.after(() => { if (previous === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = previous; });
+  delete process.env.DATA_DIR;
+  assert.equal(await dataDirectory(), realpathSync(DEFAULT_DATA_DIR));
+});
+
 test('website capture has one deadline across navigation and screenshot work', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
   const dataDir = testDir('capture-timeout'), screenshots = new Screenshotter(dataDir, 1, 45_000);
@@ -145,7 +154,8 @@ test('screenshot timeout defaults to 45 seconds and accepts only positive intege
   }
 });
 
-test('website capture includes full body scroll height and caps the image at 8000 pixels', { timeout: 180_000 }, async () => {
+test('website capture includes full body scroll height and caps the image at 8000 pixels', { timeout: 180_000 }, async t => {
+  if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'chromium')) return;
   const dataDir = testDir('capture-full-height'), output = path.join(dataDir, 'full.png');
   const server = await localServer((_request, response) => { response.setHeader('content-type', 'text/html'); response.end('<!doctype html><style>body{margin:0}main{height:9500px;background:linear-gradient(white,blue)}.band{position:absolute;left:100px;top:7900px;width:200px;height:1600px;background:#000}</style><main>Long local website</main><div class="band"></div>'); });
   const screenshots = new Screenshotter(dataDir, 1, 120_000);
@@ -341,7 +351,8 @@ test('worker once keeps other jobs alive, passes lease token, resumes before ren
   finally { await worker.close(); await server.close(); }
 });
 
-test('real server claimed campaign metadata remains compatible with local assets and Worker completion', async () => {
+test('real server claimed campaign metadata remains compatible with local assets and Worker completion', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'h264_videotoolbox')) return;
   const dataDir = testDir('worker-app'), campaignsDir = path.join(dataDir, 'campaigns');
   const campaign = campaignFixture({ pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
   const campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
@@ -358,6 +369,7 @@ test('real server claimed campaign metadata remains compatible with local assets
 });
 
 test('worker refills six jobs while Fake-Mux processing is blocked without holding upload slots', { timeout: 180_000 }, async t => {
+  if (!requireEnv(t, 'ffmpeg', 'h264_videotoolbox')) return;
   const dataDir = testDir('worker-throughput'), campaignsDir = path.join(dataDir, 'campaigns');
   const campaign = campaignFixture({ pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
   const campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
@@ -429,7 +441,8 @@ test('worker refills six jobs while Fake-Mux processing is blocked without holdi
   } finally { clearTimeout(watchdog); await worker.close(); await server.close(); await muxServer.close(); }
 });
 
-test('worker uploads the mail GIF before completing and sends none on resume', async () => {
+test('worker uploads the mail GIF before completing and sends none on resume', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'h264_videotoolbox')) return;
   const dataDir = testDir('worker-gif'), campaignsDir = path.join(dataDir, 'campaigns');
   const campaign = campaignFixture({ pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
   const campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
@@ -465,7 +478,8 @@ test('worker uploads the mail GIF before completing and sends none on resume', a
   } finally { await worker.close(); await server.close(); }
 });
 
-test('mail GIF failures never fail the video', async () => {
+test('mail GIF failures never fail the video', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'h264_videotoolbox')) return;
   const dataDir = testDir('worker-gif-failure'), campaignsDir = path.join(dataDir, 'campaigns');
   const campaign = campaignFixture({ pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
   const campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
@@ -503,7 +517,8 @@ test('mail GIF failures never fail the video', async () => {
   } finally { await worker.close(); await server.close(); }
 });
 
-test('worker logs one JSON timing line per video with null stages on resume', async () => {
+test('worker logs one JSON timing line per video with null stages on resume', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'h264_videotoolbox')) return;
   const dataDir = testDir('worker-timing'), campaignsDir = path.join(dataDir, 'campaigns');
   const campaign = campaignFixture({ pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
   const campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });

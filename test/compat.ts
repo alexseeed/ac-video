@@ -90,7 +90,7 @@ try {
   await app.close();
 }
 payloads.OBSERVED_VIEWED = JSON.parse(await readFile(path.join(fixtures, 'pitchlane-viewed-observed.json'), 'utf8'));
-const nativeDirectory = fileURLToPath(new URL('../../research/native-payloads/', import.meta.url));
+const nativeDirectory = path.join(fixtures, 'research/native-payloads/');
 const nativeNames: string[] = [];
 for (const filename of (await readdir(nativeDirectory)).filter(name => name.endsWith('.json')).sort()) {
   const name = `NATIVE_${filename.replace(/\.json$/, '')}`;

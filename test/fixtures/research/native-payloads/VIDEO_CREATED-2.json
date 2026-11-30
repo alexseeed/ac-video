@@ -1,0 +1,54 @@
+{
+ "video": {
+  "id": "Bic54WYUehIxQw6Xbqefr",
+  "shortId": "BJ46dc2J4uud",
+  "title": "IH8JVo pd0Su FV5 99op7 y7h3CcR",
+  "createdAt": "2026-10-15T15:49:08.798Z",
+  "meta": {},
+  "importId": "MmR FuzWbD",
+  "campaignId": "eaS6zzIpXyin174HRwHYj",
+  "campaignName": "9r - q1gda25 1yVn - l02kxpnGabzG9 Z0Y",
+  "thumbnailUrl": null,
+  "thumbnailStorageUrl": null,
+  "thumbnailUrlPNG": null,
+  "thumbnailStorageUrlPNG": null,
+  "thumbnailEmbed": null,
+  "thumbnailStorageEmbed": null,
+  "thumbnailEmbedPNG": null,
+  "thumbnailStorageEmbedPNG": null,
+  "videoFileUrl": null,
+  "videoUrl": null,
+  "originalRow": {
+   "capture_url": "https://www.example.com/",
+   "originalUid": "fcqMUbCuXHiQ5XuuZLAs-Hyb-zahWtbtfcqMUbCuX"
+  },
+  "overrideRow": {
+   "capture_url": "https://www.example.com/"
+  }
+ },
+ "rawVideo": {
+  "_id": "Bic54WYUehIxQw6Xbqefr",
+  "shortId": "BJ46dc2J4uud",
+  "title": "IH8JVo pd0Su FV5 99op7 y7h3CcR",
+  "campaignId": "eaS6zzIpXyin174HRwHYj",
+  "meta": {},
+  "storagePaths": {},
+  "importId": "MmR FuzWbD",
+  "createdAt": "2026-10-15T15:49:08.798Z",
+  "userId": "8WU81Y-YBRJzP|gZ45wb9S2Nulgax5Aq8WU",
+  "originalRow": {
+   "capture_url": "https://www.example.com/",
+   "originalUid": "fcqMUbCuXHiQ5XuuZLAs-Hyb-zahWtbtfcqMUbCuX"
+  },
+  "overrideRow": {
+   "capture_url": "https://www.example.com/"
+  },
+  "importSource": "API",
+  "_backupVariables": {
+   "website_0": "https://www.example.com/",
+   "website_4": "https://www.example.com/"
+  }
+ },
+ "event": "VIDEO_CREATED",
+ "eventAt": "2026-10-15T15:49:09.095Z"
+}

@@ -8,7 +8,7 @@ import { campaignFixture, testDir } from './helpers.js';
 
 test('campaign schema matches research fixture exactly; invalid timeline, asset, URL and CSS rejected', () => {
   const c = campaignFixture(); validateCampaign(c, 12);
-  const fixture = JSON.parse(readFileSync(new URL('../../research/pl-schema-tciwZz9Kl8bSS12tOOFkg.json', import.meta.url), 'utf8'));
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/research/pl-schema-tciwZz9Kl8bSS12tOOFkg.json', import.meta.url), 'utf8'));
   assert.deepEqual(deriveSchema(c), fixture.variableSchema);
   for (const mutate of [
     (v: any) => v.pages[0].start = 1, (v: any) => v.pages[1].start = 5,

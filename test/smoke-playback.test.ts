@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DEFAULT_DATA_DIR } from '../src/model.js';
 import { mediaCommand } from '../src/render.js';
-import { testDir } from './helpers.js';
+import { requireEnv, testDir } from './helpers.js';
 
 const script = path.resolve(import.meta.dirname, '../scripts/smoke-playback.mjs');
 const { smokePlayback } = await import(new URL('../scripts/smoke-playback.mjs', import.meta.url).href);
@@ -59,6 +59,7 @@ async function cli(url: string, t: any) {
 }
 
 test('playback smoke CLI uses Chromium, samples eight muted seconds and saves desktop/mobile evidence', { timeout: 300_000 }, async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium', 'h264_videotoolbox')) return;
   const base = await fixture(t, true), result = await cli(base + '/good', t);
   assert.equal(result.code, 0, result.stderr + result.stdout);
   const report = JSON.parse(result.stdout);
@@ -74,6 +75,7 @@ test('playback smoke CLI uses Chromium, samples eight muted seconds and saves de
 });
 
 test('playback smoke detects missing definition with CSP evidence and a stalled player', { timeout: 300_000 }, async t => {
+  if (!requireEnv(t, 'chromium')) return;
   const base = await fixture(t);
   for (const route of ['blocked', 'stalled']) {
     const report = await smokePlayback(`${base}/${route}?internal=offline-private-query`, { outputDir: testDir(`smoke-${route}`), timeoutMs: 2000 });
@@ -86,6 +88,7 @@ test('playback smoke detects missing definition with CSP evidence and a stalled 
 });
 
 test('playback smoke CLI exits one for a local page without a player', { timeout: 300_000 }, async t => {
+  if (!requireEnv(t, 'chromium')) return;
   const base = await fixture(t), result = await cli(base + '/missing', t);
   assert.equal(result.code, 1, result.stderr + result.stdout);
   assert.equal(JSON.parse(result.stdout).passed, false);

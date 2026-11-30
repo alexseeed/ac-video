@@ -4,7 +4,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { copyFile, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { LocalRenderer, RenderError, Screenshotter, bubbleMaskFilter, campaignCacheKey, mediaCommand, probe, renderMailGif, scrollExpression, segmentArguments } from '../src/render.js';
-import { campaignFixture, testDir } from './helpers.js';
+import { campaignFixture, requireEnv, testDir } from './helpers.js';
 
 async function samplePixels(file: string, points: [number, number][], output: string, prep: string, channels: number): Promise<number[]> {
   const [[x, y]] = points;
@@ -29,7 +29,8 @@ async function captureRGB(file: string, points: [number, number][], output: stri
   return samplePixels(file, points, output, 'format=rgb24', 3);
 }
 
-test('lazy images are activated by scrolling, and fixed headers have a reusable separate capture', async () => {
+test('lazy images are activated by scrolling, and fixed headers have a reusable separate capture', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'chromium')) return;
   const dir = testDir('lazy-screenshot');
   let imageFinishedAt = 0;
   const server = createServer((request, response) => {
@@ -64,7 +65,8 @@ test('lazy images are activated by scrolling, and fixed headers have a reusable 
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('scroll reveals are captured without exposing menus, dialogs, overlays or hidden content', async () => {
+test('scroll reveals are captured without exposing menus, dialogs, overlays or hidden content', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'chromium')) return;
   const dir = testDir('scroll-reveals');
   const server = createServer((_request, response) => {
     response.setHeader('content-type', 'text/html');
@@ -128,7 +130,8 @@ test('scroll reveals are captured without exposing menus, dialogs, overlays or h
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('transparent backdrop headers are isolated from the page while preserving their own content', async () => {
+test('transparent backdrop headers are isolated from the page while preserving their own content', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
   const dir = testDir('isolated-header');
   const server = createServer((request, response) => {
     response.setHeader('content-type', 'text/html');
@@ -160,7 +163,8 @@ test('transparent backdrop headers are isolated from the page while preserving t
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('a pill header composites transparently over the scrolling page', async () => {
+test('a pill header composites transparently over the scrolling page', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium', 'h264_videotoolbox')) return;
   const dir = testDir('pill-header');
   const server = createServer((_request, response) => {
     response.setHeader('content-type', 'text/html');
@@ -194,7 +198,8 @@ test('a pill header composites transparently over the scrolling page', async () 
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('frosted headers turn almost opaque while plain translucent headers stay see-through', async () => {
+test('frosted headers turn almost opaque while plain translucent headers stay see-through', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
   const dir = testDir('frosted-header');
   const server = createServer((request, response) => {
     response.setHeader('content-type', 'text/html');
@@ -217,7 +222,8 @@ test('frosted headers turn almost opaque while plain translucent headers stay se
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('blank websites fail while image-only and late-loading pages capture', async () => {
+test('blank websites fail while image-only and late-loading pages capture', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
   const dir = testDir('blank-website');
   const server = createServer((request, response) => {
     if (request.url === '/dot.svg') {
@@ -241,7 +247,8 @@ test('blank websites fail while image-only and late-loading pages capture', asyn
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('slow assets are captured while 404 and unfinished HTML still fail', async () => {
+test('slow assets are captured while 404 and unfinished HTML still fail', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
   const dir = testDir('slow-page');
   const hanging: ServerResponse[] = [];
   const server = createServer((request, response) => {
@@ -263,7 +270,8 @@ test('slow assets are captured while 404 and unfinished HTML still fail', async 
   } finally { await screenshotter.close(); for (const response of hanging) response.destroy(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('a single-color first screen fails while a normal page with text and image captures', async () => {
+test('a single-color first screen fails while a normal page with text and image captures', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
   const dir = testDir('blank-first-screen');
   const server = createServer((request, response) => {
     if (request.url === '/dot.svg') {
@@ -288,7 +296,8 @@ test('a single-color first screen fails while a normal page with text and image 
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('height:100% pages paint content far below the fold', async () => {
+test('height:100% pages paint content far below the fold', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'chromium')) return;
   const dir = testDir('full-height-page');
   const server = createServer((_request, response) => {
     response.setHeader('content-type', 'text/html');
@@ -304,7 +313,8 @@ test('height:100% pages paint content far below the fold', async () => {
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('captures end at content plus 80 px, within 1080 px and full height', async () => {
+test('captures end at content plus 80 px, within 1080 px and full height', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'chromium')) return;
   const dir = testDir('trimmed-footer');
   const server = createServer((request, response) => {
     response.setHeader('content-type', 'text/html');
@@ -337,7 +347,8 @@ test('explicit scroll preserves pauses and signed eased moves; omitted scroll re
   assert.match(args[args.indexOf('-filter_complex') + 1], /\[3:v\]scale=1920:-1,format=rgba\[header\]/);
 });
 
-test('mail GIF is a 448x252 timelapse with 10 frames over 5 seconds', async () => {
+test('mail GIF is a 448x252 timelapse with 10 frames over 5 seconds', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'h264_videotoolbox')) return;
   const dir = testDir('mail-gif');
   try {
     const video = path.join(dir, 'video.mp4'), gif = path.join(dir, 'mail.gif');
@@ -351,7 +362,8 @@ test('mail GIF is a 448x252 timelapse with 10 frames over 5 seconds', async () =
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test('bubble alpha has intermediate coverage within a two-pixel circumference', async () => {
+test('bubble alpha has intermediate coverage within a two-pixel circumference', async t => {
+  if (!requireEnv(t, 'ffmpeg')) return;
   const dir = testDir('soft-mask'), mask = path.join(dir, 'mask.pgm');
   try {
     await mediaCommand(['-hide_banner','-nostdin','-y','-loglevel','error','-f','lavfi','-i',bubbleMaskFilter(100),'-frames:v','1','-update','1',mask]);
@@ -362,7 +374,8 @@ test('bubble alpha has intermediate coverage within a two-pixel circumference', 
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test('image pages keep a fixed header above the scrolling image; header edits change the cache key', async () => {
+test('image pages keep a fixed header above the scrolling image; header edits change the cache key', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'h264_videotoolbox')) return;
   const dir = testDir('image-header');
   const campaign = campaignFixture({ output: { width: 64, height: 64, fps: 30 }, pages: [{ type: 'image', start: 0, end: 1, src: 'still.png', header: 'header.png' }] });
   await writeFile(path.join(dir, 'campaign.json'), JSON.stringify(campaign));
@@ -384,6 +397,7 @@ test('image pages keep a fixed header above the scrolling image; header edits ch
 });
 
 test('a cached website background preserves its capture completion time after renderer restart', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'h264_videotoolbox')) return;
   const dir = testDir('capture-cache-time'), recordedAt = '2026-10-15T12:34:56.789Z';
   const campaign = campaignFixture({ output: { width: 64, height: 64, fps: 30 }, pages: [{ type: 'url', start: 0, end: .5, url: 'http://capture.invalid' }, { type: 'image', start: .5, end: 1, src: 'still.png' }] });
   await writeFile(path.join(dir, 'campaign.json'), JSON.stringify(campaign));

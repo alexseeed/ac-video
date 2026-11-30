@@ -1,0 +1,32 @@
+{
+ "variableSchema": {
+  "website_0": {
+   "label": "Page 1: Company Website",
+   "required": true,
+   "validator": {
+    "type": "url",
+    "domain": null
+   }
+  },
+  "website_4": {
+   "label": "Page 5: Company Website",
+   "required": true,
+   "validator": {
+    "type": "url",
+    "domain": null
+   }
+  }
+ },
+ "exampleVariableSchemaPayload": {
+  "website_0": "https://example.com",
+  "website_4": "https://example.com"
+ },
+ "leadSchemaMapping": {
+  "website": "capture_url",
+  "originalUid": "originalUid"
+ },
+ "exampleLeadSchemaMappingPayload": {
+  "capture_url": "https://www.example.com",
+  "originalUid": "exampleData"
+ }
+}

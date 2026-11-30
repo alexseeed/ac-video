@@ -6,9 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser } from 'playwright';
-import { type Campaign, ensureDataDirectory, safeHttpUrl, validateCampaign } from './model.js';
+import { DEFAULT_DATA_DIR, type Campaign, ensureDataDirectory, safeHttpUrl, validateCampaign } from './model.js';
 
-const DEFAULT_DATA = process.env.DATA_ROOT_DIR || path.resolve(import.meta.dirname, '../../data');
 const FFMPEG = ['-hide_banner', '-nostdin', '-y', '-loglevel', 'warning'];
 export class RenderError extends Error {
   constructor(public reason: string) { super(reason); }
@@ -28,7 +27,7 @@ export class Semaphore {
   }
 }
 
-export async function dataDirectory(value = process.env.DATA_DIR || DEFAULT_DATA): Promise<string> {
+export async function dataDirectory(value = process.env.DATA_DIR || DEFAULT_DATA_DIR): Promise<string> {
   return ensureDataDirectory(value);
 }
 

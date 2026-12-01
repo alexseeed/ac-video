@@ -8,7 +8,7 @@ export interface Campaign {
   bubble: { corner: 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right'; diameterPct: number; marginPct: number; shadowBlurPx?: number; shadowOpacity?: number };
   // Movements use page-local seconds and signed pixels; an empty list keeps the page static.
   pages: ({ start: number; end: number; scroll?: [number, number, number][] } & (
-    { type: 'website'; variable: string; label?: string } |
+    { type: 'website'; variable: string; label?: string; fallbackVariable?: string } |
     { type: 'image'; src: string; header?: string } | { type: 'url'; url: string } | { type: 'video'; src: string }
   ))[];
   leadSchemaMapping?: Record<string, string | null>;
@@ -46,8 +46,15 @@ export function interpolate(template: string, variables: Record<string, unknown>
   return template.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, (_, key) => String(variables[key] ?? ''));
 }
 export function deriveSchema(campaign: Campaign) {
-  return Object.fromEntries(campaign.pages.flatMap((page, i) => page.type === 'website'
-    ? [[page.variable, { label: page.label ?? `Page ${i + 1}: Company Website`, required: true, validator: { type: 'url', domain: null } }]] : []));
+  const websites = campaign.pages.filter(page => page.type === 'website');
+  const fallbacks = new Set(websites.map(page => page.fallbackVariable).filter((name): name is string => !!name));
+  const schema: Record<string, { label: string; required: boolean; validator: { type: 'url'; domain: null } }> = {};
+  campaign.pages.forEach((page, i) => {
+    if (page.type !== 'website') return;
+    schema[page.variable] = { label: page.label ?? `Page ${i + 1}: Company Website`, required: !page.fallbackVariable || fallbacks.has(page.variable), validator: { type: 'url', domain: null } };
+    if (page.fallbackVariable && !schema[page.fallbackVariable]) schema[page.fallbackVariable] = { label: page.label ?? `Page ${i + 1}: Company Website`, required: true, validator: { type: 'url', domain: null } };
+  });
+  return schema;
 }
 export function videoBaseUrl(campaign: Campaign, publicBaseUrl: string): string {
   return campaign.domain ? `https://${campaign.domain}` : publicBaseUrl.replace(/\/$/, '');
@@ -86,7 +93,7 @@ export function validateCampaign(value: unknown, durationSec: number): asserts v
         previous = end;
       }
     }
-    if (page.type === 'website') { require(page.label === undefined || typeof page.label === 'string', 'website label must be a string'); require(typeof page.variable === 'string' && page.variable.length > 0 && !['__proto__', 'constructor', 'prototype'].includes(page.variable), 'website variable required'); }
+    if (page.type === 'website') { require(page.label === undefined || typeof page.label === 'string', 'website label must be a string'); require(typeof page.variable === 'string' && page.variable.length > 0 && !['__proto__', 'constructor', 'prototype'].includes(page.variable), 'website variable required'); require(page.fallbackVariable === undefined || (typeof page.fallbackVariable === 'string' && page.fallbackVariable.length > 0 && page.fallbackVariable !== page.variable && !['__proto__', 'constructor', 'prototype'].includes(page.fallbackVariable)), 'website fallbackVariable invalid'); }
     else if (page.type === 'image') { require(asset(page.src), 'relative image src required'); require(page.header === undefined || asset(page.header), 'relative image header required'); }
     else if (page.type === 'url') require(safeHttpUrl(page.url), 'valid page URL required');
     else if (page.type === 'video') { require(asset(page.src), 'relative video src required'); require(page.scroll === undefined, 'scroll is not supported for video'); }

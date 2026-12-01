@@ -32,6 +32,7 @@ function captureBrowser(screenshots: Screenshotter, overrides: Record<string, un
     async goto() { return { status: () => 200 }; },
     async addStyleTag() {}, async evaluate() { return 0; },
     async waitForTimeout() {}, async waitForLoadState() {}, async screenshot() { return Buffer.alloc(0); },
+    viewportSize: () => ({ width: 1920, height: 1080 }), mouse: { async move() {} },
     ...overrides
   };
   const browser = { async newContext() { return { async newPage() { return page; }, async close() { contextCloses++; } }; }, async close() {} };

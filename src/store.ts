@@ -316,13 +316,19 @@ export class Store {
       if (typeof source === 'string' && variables[key] == null && row[source] != null) variables[key] = row[source];
     }
     for (const page of campaign.pages) if (page.type === 'website' && variables[page.variable] == null && variables.website != null) variables[page.variable] = variables.website;
+    for (const page of campaign.pages) if (page.type === 'website' && page.fallbackVariable) {
+      const value = variables[page.variable];
+      if (value == null || (typeof value === 'string' && value.trim() === '')) variables[page.variable] = variables[page.fallbackVariable];
+    }
     return variables;
   }
   private issues(campaign: Campaign, variables: Record<string, any>) {
     const errors: Record<string, string[]> = {};
     for (const [field, definition] of Object.entries(deriveSchema(campaign))) {
-      if (definition.required && (variables[field] == null || variables[field] === '')) errors[field] = [`${field} is required`];
-      else if (definition.validator?.type === 'url' && !safeHttpUrl(variables[field])) errors[field] = [`Invalid URL for ${field}`];
+      const value = variables[field];
+      const empty = value == null || (typeof value === 'string' && value.trim() === '');
+      if (definition.required && (value == null || value === '')) errors[field] = [`${field} is required`];
+      else if (definition.validator?.type === 'url' && !safeHttpUrl(value) && (definition.required || !empty)) errors[field] = [`Invalid URL for ${field}`];
     }
     return errors;
   }

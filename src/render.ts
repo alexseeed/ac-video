@@ -341,6 +341,9 @@ export class Screenshotter {
         });
         try { await page.waitForLoadState('networkidle', { timeout: Math.min(800, remaining()) }); } catch { remaining(); }
         await page.addStyleTag({ content: '*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}' });
+        // Park the pointer in a neutral corner so no hover tooltip is captured.
+        const viewport = page.viewportSize() ?? { width: 1920, height: 1080 };
+        await page.mouse.move(viewport.width - 1, viewport.height - 1);
         const capture: ScreenshotCapture = { path: output, ...(fallback ? { fallback, fallbackHost } : {}) };
         if (headerHeight > 0) {
           capture.headerPath = output + '.header.png'; capture.headerHeight = headerHeight;

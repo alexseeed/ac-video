@@ -109,6 +109,7 @@ function mockBrowser(screenshots: Screenshotter, goto: (url: string) => Promise<
     async goto(url: string) { gotos.push(url); return await goto(url); },
     async addStyleTag() {}, async evaluate() { return 0; },
     async waitForTimeout() {}, async waitForLoadState() {}, async screenshot() { return Buffer.alloc(0); },
+    viewportSize: () => ({ width: 1920, height: 1080 }), mouse: { async move() {} },
   };
   const browser = { async newContext() { return { async newPage() { return page; }, async close() {} }; }, async close() {} };
   // Exercise the fallback trigger without browser startup; the mock never reaches rendering.

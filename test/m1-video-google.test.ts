@@ -300,6 +300,78 @@ test('a google page showing recaptcha fails as google_captcha', async t => {
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
+test('a consent return after an aborted intermediate download still captures', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
+  useGoogleResolver(t);
+  const dir = testDir('google-consent-abort');
+  const clicks: string[] = [], hits: string[] = [];
+  const server = createServer((request, response) => {
+    const host = (request.headers.host ?? '').split(':')[0];
+    const url = new URL(request.url ?? '/', 'http://placeholder');
+    const port = (server.address() as { port: number }).port;
+    if (url.pathname === '/click') { clicks.push(url.searchParams.get('name') ?? ''); response.end('ok'); return; }
+    if (host === 'consent.google.com' && url.pathname === '/m') {
+      // Field behavior 01.12.: after the click Google hops to a second consent URL whose navigation
+      // aborts (ERR_ABORTED) while only the later return lands on Maps. A download aborts the
+      // navigation the same way but keeps the consent page (and its return timer) alive.
+      hits.push('consent/m');
+      response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="m.bin"' });
+      response.end('not-a-page');
+      return;
+    }
+    response.setHeader('content-type', 'text/html');
+    if (host === 'www.google.com' && url.pathname === '/maps/place') {
+      response.writeHead(302, { location: `http://consent.google.com:${port}/consent?continue=${encodeURIComponent(`http://www.google.com:${port}/maps/target`)}` });
+      response.end(); return;
+    }
+    if (host === 'www.google.com' && url.pathname === '/maps/target') { hits.push('maps/target'); response.end(mapsTargetPage()); return; }
+    if (host === 'consent.google.com' && url.pathname === '/consent') {
+      response.end(`<!doctype html><title>Bevor Sie zu Google weitergehen</title><h1>Bevor Sie zu Google weitergehen</h1><button onclick="fetch('/click?name=reject').finally(()=>{location='http://consent.google.com:${port}/m';setTimeout(()=>{location='http://www.google.com:${port}/maps/target'},800)})">Alle ablehnen</button>`);
+      return;
+    }
+    response.statusCode = 404; response.end('nf');
+  });
+  const port = await listen(server);
+  const screenshotter = new Screenshotter(dir, 1, 60_000);
+  try {
+    const capture = await screenshotter.capture(`http://www.google.com:${port}/maps/place`, path.join(dir, 'page.png'));
+    assert.deepEqual(clicks, ['reject']);
+    assert.deepEqual(hits, ['consent/m', 'maps/target']);
+    assert.ok(await sampleGray(capture.path, 150, 400, path.join(dir, 'px.pgm')) < 10, 'the capture shows the maps target page');
+  } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a consent click navigating synchronously still captures', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
+  useGoogleResolver(t);
+  const dir = testDir('google-consent-sync-submit');
+  const targets: string[] = [];
+  const server = createServer((request, response) => {
+    const host = (request.headers.host ?? '').split(':')[0];
+    const url = new URL(request.url ?? '/', 'http://placeholder');
+    const port = (server.address() as { port: number }).port;
+    response.setHeader('content-type', 'text/html');
+    if (host === 'www.google.com' && url.pathname === '/maps/place') {
+      response.writeHead(302, { location: `http://consent.google.com:${port}/consent` });
+      response.end(); return;
+    }
+    if (host === 'www.google.com' && url.pathname === '/maps/target') { targets.push(url.search); response.end(mapsTargetPage()); return; }
+    if (host === 'consent.google.com' && url.pathname === '/consent') {
+      // A submit navigation can start while the click evaluate is still resolving
+      // ("Execution context was destroyed"); that still counts as a performed click.
+      response.end(`<!doctype html><title>Bevor Sie zu Google weitergehen</title><h1>Bevor Sie zu Google weitergehen</h1><form action="http://www.google.com:${port}/maps/target" method="get"><input type="hidden" name="from" value="reject"><button type="submit">Alle ablehnen</button></form>`);
+      return;
+    }
+    response.statusCode = 404; response.end('nf');
+  });
+  const port = await listen(server);
+  const screenshotter = new Screenshotter(dir, 1, 60_000);
+  try {
+    await screenshotter.capture(`http://www.google.com:${port}/maps/place`, path.join(dir, 'page.png'));
+    assert.deepEqual(targets, ['?from=reject']);
+  } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
 test('a non-google page with a reject-all button gets no click', async t => {
   if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
   const before = process.env.CHROMIUM_HOST_RESOLVER_RULES;

@@ -191,23 +191,35 @@ async function dismissGoogleConsent(page: Page, url: string, remaining: () => nu
   if (isGoogleSorryUrl(current) || await hasRecaptcha(page)) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'google_captcha' });
   if (!isGoogleConsentHost(current.hostname)) return;
   // No function definitions here: the transpiler would wrap them in a helper the browser cannot see.
-  const clicked = await page.evaluate(() => {
-    for (const el of document.querySelectorAll('button,[role="button"]')) {
-      const button = el as HTMLElement;
-      if (!button.offsetWidth && !button.offsetHeight && !el.getClientRects().length) continue;
-      const text = el.textContent?.trim();
-      if (text !== 'Alle ablehnen' && text !== 'Reject all') continue;
-      button.click();
-      return true;
-    }
-    return false;
-  });
+  let clicked: boolean;
+  try {
+    clicked = await page.evaluate(() => {
+      for (const el of document.querySelectorAll('button,[role="button"]')) {
+        const button = el as HTMLElement;
+        if (!button.offsetWidth && !button.offsetHeight && !el.getClientRects().length) continue;
+        const text = el.textContent?.trim();
+        if (text !== 'Alle ablehnen' && text !== 'Reject all') continue;
+        button.click();
+        return true;
+      }
+      return false;
+    });
+  } catch (error) {
+    // A navigation starting mid-click destroys the context after the click happened.
+    if (error instanceof Error && error.message.includes('Execution context was destroyed')) clicked = true;
+    else throw error;
+  }
   if (!clicked) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'google_consent' });
   // shortcut: the return target is any Google host off the consent page; revisit when samples show a different target.
+  // Aborted intermediate hops end a waitForURL but never commit, so poll the committed URL instead.
   // The wait leaves a second for the verdict: a later return could not finish the capture anyway.
-  await page.waitForURL(target => {
-    try { const next = new URL(target); return isGoogleHost(next.hostname) && !isGoogleConsentHost(next.hostname); } catch { return false; }
-  }, { timeout: Math.max(1, remaining() - 1000), waitUntil: 'domcontentloaded' }).catch(() => {});
+  const end = Date.now() + Math.max(1, remaining() - 1000);
+  while (Date.now() < end) {
+    const next = new URL(page.url());
+    if (isGoogleHost(next.hostname) && !isGoogleConsentHost(next.hostname)) break;
+    await page.waitForTimeout(Math.min(200, Math.max(1, end - Date.now())));
+  }
+  try { await page.waitForLoadState('domcontentloaded', { timeout: Math.max(1, remaining()) }); } catch { remaining(); }
   const returned = new URL(page.url());
   if (isGoogleSorryUrl(returned) || await hasRecaptcha(page)) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'google_captcha' });
   if (isGoogleConsentHost(returned.hostname)) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'google_consent' });

@@ -84,7 +84,7 @@ export async function loadCampaign(dir: string): Promise<{ campaign: Campaign; d
   const durationSec = Number(info.format.duration);
   if (!Number.isFinite(durationSec) || durationSec <= 0 || info.streams.filter((s: any) => s.codec_type === 'video').length !== 1 || info.streams.filter((s: any) => s.codec_type === 'audio').length !== 1) throw new Error('Base video needs one video and one audio stream');
   validateCampaign(candidate, durationSec);
-  for (const page of candidate.pages) if (page.type === 'image') { await localAsset(actual, page.src); if (page.header !== undefined) await localAsset(actual, page.header); }
+  for (const page of candidate.pages) if (page.type === 'image') { await localAsset(actual, page.src); if (page.header !== undefined) await localAsset(actual, page.header); } else if (page.type === 'video') { await localAsset(actual, page.src); }
   return { campaign: candidate, durationSec, dir: actual };
 }
 
@@ -96,11 +96,11 @@ async function fileHash(file: string): Promise<string> {
 
 export async function campaignCacheKey(campaign: Campaign, dir: string): Promise<string> {
   const digest = createHash('sha256').update('ac-video-render-v6-frosted-header\n').update(JSON.stringify(campaign));
-  for (const relative of [campaign.baseVideo, ...campaign.pages.flatMap(page => page.type === 'image' ? [page.src, ...(page.header ? [page.header] : [])] : [])]) digest.update(relative).update(await fileHash(await localAsset(dir, relative)));
+  for (const relative of [campaign.baseVideo, ...campaign.pages.flatMap(page => page.type === 'image' ? [page.src, ...(page.header ? [page.header] : [])] : page.type === 'video' ? [page.src] : [])]) digest.update(relative).update(await fileHash(await localAsset(dir, relative)));
   return digest.digest('hex');
 }
 
-// These selectors only hide known consent layers; no consent is granted and no button is clicked.
+// These selectors only hide known consent layers; no consent is granted. Nothing is clicked except one "Reject all" on Google's own consent page (see dismissGoogleConsent).
 // Visible body overflow keeps height:100% pages painting below the fold instead of trapping them in a viewport-high scroll box.
 // shortcut: pages with their own inner scroll area under body overflow:hidden stay a still frame; revisit when samples show it.
 export const CMP_CSS = `#usercentrics-root,#usercentrics-cmp-ui,#CybotCookiebotDialog,#CybotCookiebotDialogBodyUnderlay,#BorlabsCookieBox,.borlabs-cookie,#onetrust-consent-sdk,#onetrust-banner-sdk,.onetrust-pc-dark-filter,.cmplz-cookiebanner,.cmplz-popup-overlay,.rcb-banner,.rcb-consent,.cky-consent-container,.cky-overlay,#cookie-law-info-bar,.cli-modal-backdrop,[data-cookiebanner],#CookiebotWidget{display:none!important;visibility:hidden!important}html{overflow:auto!important;scroll-behavior:auto!important}body{overflow:visible!important;scroll-behavior:auto!important}`;
@@ -166,6 +166,51 @@ const PARKING_PATTERNS = ['domain is for sale', 'domain kaufen', 'diese domain',
 export function hasParkingMarker(title: string, text: string): boolean {
   const page = `${title}\n${text}`.toLowerCase();
   return PARKING_PATTERNS.some(pattern => pattern.test(page));
+}
+
+export function isGoogleHost(hostname: string): boolean {
+  const host = hostname.split(':')[0].toLowerCase().replace(/\.$/, '');
+  return /^(www\.|maps\.|consent\.)?google\.[a-z0-9-]+$/.test(host);
+}
+
+function isGoogleConsentHost(hostname: string): boolean {
+  return isGoogleHost(hostname) && hostname.split(':')[0].toLowerCase().startsWith('consent.google.');
+}
+
+function isGoogleSorryUrl(target: URL): boolean {
+  return isGoogleHost(target.hostname) && (target.pathname === '/sorry' || target.pathname.startsWith('/sorry/'));
+}
+
+const hasRecaptcha = (page: Page): Promise<boolean> => page.evaluate(() => !!document.querySelector('iframe[src*="recaptcha" i],.g-recaptcha'));
+
+// The only click the renderer makes: one "Reject all" when a Google URL lands on Google's consent page.
+// shortcut: consent reached by a late client-side redirect after this check stays unhandled; revisit when samples show it.
+async function dismissGoogleConsent(page: Page, url: string, remaining: () => number): Promise<void> {
+  if (!isGoogleHost(new URL(url).hostname)) return;
+  const current = new URL(page.url());
+  if (isGoogleSorryUrl(current) || await hasRecaptcha(page)) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'google_captcha' });
+  if (!isGoogleConsentHost(current.hostname)) return;
+  // No function definitions here: the transpiler would wrap them in a helper the browser cannot see.
+  const clicked = await page.evaluate(() => {
+    for (const el of document.querySelectorAll('button,[role="button"]')) {
+      const button = el as HTMLElement;
+      if (!button.offsetWidth && !button.offsetHeight && !el.getClientRects().length) continue;
+      const text = el.textContent?.trim();
+      if (text !== 'Alle ablehnen' && text !== 'Reject all') continue;
+      button.click();
+      return true;
+    }
+    return false;
+  });
+  if (!clicked) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'google_consent' });
+  // shortcut: the return target is any Google host off the consent page; revisit when samples show a different target.
+  // The wait leaves a second for the verdict: a later return could not finish the capture anyway.
+  await page.waitForURL(target => {
+    try { const next = new URL(target); return isGoogleHost(next.hostname) && !isGoogleConsentHost(next.hostname); } catch { return false; }
+  }, { timeout: Math.max(1, remaining() - 1000), waitUntil: 'domcontentloaded' }).catch(() => {});
+  const returned = new URL(page.url());
+  if (isGoogleSorryUrl(returned) || await hasRecaptcha(page)) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'google_captcha' });
+  if (isGoogleConsentHost(returned.hostname)) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'google_consent' });
 }
 
 async function httpFallback(context: BrowserContext, url: string, remaining: () => number): Promise<{ page: Page; response: Response | null; host: string }> {
@@ -244,6 +289,7 @@ export class Screenshotter {
           throw new RenderError('render_failed', { stage: 'capture', detail: error.message });
         });
         if (!response || response.status() >= 400) throw new RenderError('website_unreachable', { stage: 'capture', detail: !response ? 'no_response' : `http_${response.status()}` });
+        await dismissGoogleConsent(page, url, remaining);
         // Hanging trackers or huge images delay the load event for tens of seconds; capture anyway after a short grace period.
         // shortcut: images still loading after this wait are missing from the capture; adjust the limit when samples show it.
         try { await page.waitForLoadState('load', { timeout: Math.min(15_000, this.timeoutMs * 0.4, remaining()) }); } catch { remaining(); }
@@ -439,8 +485,10 @@ export function segmentArguments(campaign: Campaign, pageIndex: number, backgrou
   const shadow = (campaign.bubble.shadowBlurPx || 0) > 0 && (campaign.bubble.shadowOpacity ?? .25) > 0;
   const padding = Math.ceil((campaign.bubble.shadowBlurPx || 0) * 3), shadowSize = diameter + padding * 2;
   const shadowGraph = shadow ? `[2:v]split[alpha][rawshadow];[rawshadow]pad=${shadowSize}:${shadowSize}:${padding}:${padding}:color=black,gblur=sigma=${campaign.bubble.shadowBlurPx}[shadowalpha];color=black:size=${shadowSize}x${shadowSize}:r=${fps},format=rgba[black];[black][shadowalpha]alphamerge,colorchannelmixer=aa=${campaign.bubble.shadowOpacity ?? .25}[shadow];[bg][shadow]overlay=x=${left ? margin - padding : `W-w-${margin - padding}`}:y=${top ? margin - padding : `H-h-${margin - padding}`}[canvas]` : '[2:v]null[alpha];[bg]null[canvas]';
-  const graph = `[0:v]scale=${width}:-2,pad=${width}:max(ih\\,${height}):0:0:color=white,format=yuv420p,loop=loop=-1:size=1:start=0,setpts=N/(${fps}*TB),crop=${width}:${height}:0:'${scrollExpression(page, duration)}'[background];${fixed};[1:v]setpts=PTS-STARTPTS,scale=${diameter}:${diameter}:force_original_aspect_ratio=increase,crop=${diameter}:${diameter}[small];${shadowGraph};[small][alpha]alphamerge,format=yuva420p[cam];[canvas][cam]overlay=x=${left ? margin : `W-w-${margin}`}:y=${top ? margin : `H-h-${margin}`}:format=yuv420:shortest=1[v]`;
-  return [...FFMPEG, '-threads', '2', '-framerate', String(fps), '-i', background, '-ss', String(page.start), '-threads', '2', '-i', base, '-i', mask, ...(header?.headerPath ? ['-i', header.headerPath] : []), '-filter_complex_threads', '2', '-filter_complex', graph, '-map', '[v]', '-an', '-frames:v', String(frames), '-r', String(fps), '-fps_mode', 'cfr', '-c:v', 'h264_videotoolbox', '-allow_sw', '0', '-b:v', `${campaign.output.videoBitrateKbps ?? 4500}k`, '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level:v', '4.1', '-g', String(fps * 2), '-bf', '0', '-force_key_frames', '0', '-video_track_timescale', '90000', '-movflags', '+faststart', output];
+  const still = `[0:v]scale=${width}:-2,pad=${width}:max(ih\\,${height}):0:0:color=white,format=yuv420p,loop=loop=-1:size=1:start=0,setpts=N/(${fps}*TB),crop=${width}:${height}:0:'${scrollExpression(page, duration)}'[background]`;
+  const clip = `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase:flags=lanczos,crop=${width}:${height},setsar=1,fps=${fps},format=yuv420p,tpad=stop_mode=clone:stop_duration=${duration},trim=end=${duration},setpts=N/(${fps}*TB)[background]`;
+  const graph = `${page.type === 'video' ? clip : still};${fixed};[1:v]setpts=PTS-STARTPTS,scale=${diameter}:${diameter}:force_original_aspect_ratio=increase,crop=${diameter}:${diameter}[small];${shadowGraph};[small][alpha]alphamerge,format=yuva420p[cam];[canvas][cam]overlay=x=${left ? margin : `W-w-${margin}`}:y=${top ? margin : `H-h-${margin}`}:format=yuv420:shortest=1[v]`;
+  return [...FFMPEG, '-threads', '2', ...(page.type === 'video' ? [] : ['-framerate', String(fps)]), '-i', background, '-ss', String(page.start), '-threads', '2', '-i', base, '-i', mask, ...(header?.headerPath ? ['-i', header.headerPath] : []), '-filter_complex_threads', '2', '-filter_complex', graph, '-map', '[v]', '-an', '-frames:v', String(frames), '-r', String(fps), '-fps_mode', 'cfr', '-c:v', 'h264_videotoolbox', '-allow_sw', '0', '-b:v', `${campaign.output.videoBitrateKbps ?? 4500}k`, '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level:v', '4.1', '-g', String(fps * 2), '-bf', '0', '-force_key_frames', '0', '-video_track_timescale', '90000', '-movflags', '+faststart', output];
 }
 
 export async function validateRender(file: string, campaign: Campaign, durationSec: number): Promise<any> {
@@ -484,6 +532,7 @@ export class LocalRenderer {
         if (page.type === 'website') return;
         let background: string, capture: ScreenshotCapture | undefined;
         if (page.type === 'image') { background = await localAsset(dir, page.src); imageTimes.push((await stat(background)).mtime.toISOString()); if (page.header !== undefined) capture = { path: background, headerPath: await localAsset(dir, page.header) }; }
+        else if (page.type === 'video') { background = await localAsset(dir, page.src); imageTimes.push((await stat(background)).mtime.toISOString()); }
         else {
           if (!captures.has(page.url)) captures.set(page.url, (async () => {
             const screenshot = path.join(cache, `fixed-${index}.png`); return await this.screenshots.capture(page.url, screenshot);

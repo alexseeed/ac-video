@@ -184,10 +184,21 @@ export class MuxClient {
   }
 }
 
-export interface WorkerJob { id: string; campaignId: string; variables: Record<string, unknown>; campaign: Campaign; leaseToken: string }
+export interface WorkerJob { id: string; campaignId: string; variables: Record<string, unknown>; campaign: Campaign; leaseToken: string; attempts?: number }
 interface Renderer { render(options: { campaignDir: string; variables: Record<string, unknown>; outputPath?: string }): Promise<RenderResult>; close?(): Promise<void> }
 export interface WorkerOptions { serverUrl: string; workerToken: string; campaignsDir: string; dataDir: string; renderParallel?: number; screenshotParallel?: number; uploadParallel?: number; batchSize?: number; keepOutput?: boolean; mux: Pick<MuxClient, 'resume' | 'upload'>; renderer?: Renderer; log?: (message: string) => void }
 class WorkerEnvironmentError extends Error {}
+
+// One choke point before logging: customer data never reaches the log line.
+export function sanitizeDetail(detail: string): string {
+  return detail
+    .replace(/(?:https?|file|ws|wss):\/\/\S+/g, '<url>')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
+    .replace(/(^|[\s"'`([=])(\/(?:[\w.-]+\/)+[\w.-]+|~\/[\w./~-]+)/g, '$1<path>')
+    .replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g, '<host>')
+    .replace(/\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}(?::\d+)?\b(?![:(])/g, '<host>')
+    .slice(0, 300);
+}
 
 export class Worker {
   private renderer: Renderer;
@@ -263,12 +274,16 @@ export class Worker {
         try { await this.server(`/worker/${encodeURIComponent(job.id)}/release`, { leaseToken: job.leaseToken }); }
         catch { this.options.log?.(`lease release deferred ${job.id}`); }
         this.options.log?.(`environment unavailable ${job.id}: ${error.message}; claims paused 60s`);
+        this.options.log?.(JSON.stringify({ event: 'video_released', id: job.id, campaignId: job.campaignId, reason: error.message }));
         return;
       }
       const reason = error instanceof RenderError ? error.reason : error instanceof Error && /^[a-z_]+(?:_[0-9]+)?$/.test(error.message) ? error.message : 'worker_error';
+      const stage = error instanceof RenderError ? error.stage : undefined;
+      const rawDetail = error instanceof RenderError ? error.detail : error instanceof Error ? error.message : String(error ?? '');
+      const detail = rawDetail ? sanitizeDetail(rawDetail) : undefined;
+      this.options.log?.(JSON.stringify({ event: 'video_failed', id: job.id, campaignId: job.campaignId, ...(Number.isInteger(job.attempts) ? { attempt: job.attempts } : {}), reason, ...(stage ? { stage } : {}), ...(detail && detail !== reason ? { detail } : {}), elapsedSec: (performance.now() - started) / 1000 }));
       try { await this.server(`/worker/${encodeURIComponent(job.id)}/fail`, { reason, leaseToken: job.leaseToken }); }
       catch { this.options.log?.(`lease completion deferred ${job.id}`); }
-      this.options.log?.(JSON.stringify({ event: 'video_failed', id: job.id, campaignId: job.campaignId, reason, totalSec: (performance.now() - started) / 1000 }));
       if (!this.options.keepOutput) await rm(output, { force: true });
     }
   }

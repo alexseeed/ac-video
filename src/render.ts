@@ -9,8 +9,15 @@ import { chromium, type Browser, type BrowserContext, type Page, type Response }
 import { DEFAULT_DATA_DIR, type Campaign, ensureDataDirectory, safeHttpUrl, validateCampaign } from './model.js';
 
 const FFMPEG = ['-hide_banner', '-nostdin', '-y', '-loglevel', 'warning'];
+export type RenderStage = 'capture' | 'encode' | 'validate' | 'gif' | 'upload' | 'fallback';
 export class RenderError extends Error {
-  constructor(public reason: string) { super(reason); }
+  public stage?: RenderStage;
+  public detail?: string;
+  constructor(public reason: string, init?: { stage?: RenderStage; detail?: string }) {
+    super(init?.detail ? `${reason}: ${init.detail}` : reason);
+    this.stage = init?.stage;
+    this.detail = init?.detail;
+  }
 }
 
 export class Semaphore {
@@ -31,30 +38,35 @@ export async function dataDirectory(value = process.env.DATA_DIR || DEFAULT_DATA
   return ensureDataDirectory(value);
 }
 
-export async function mediaCommand(args: string[], binary = 'ffmpeg'): Promise<string> {
+export async function mediaCommand(args: string[], binary = 'ffmpeg', stage?: RenderStage): Promise<string> {
   const dataDir = await dataDirectory();
   const temp = path.join(dataDir, 'tmp');
   ensureDataDirectory(temp);
   return await new Promise<string>((resolve, reject) => {
     const process = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...globalThis.process.env, TMPDIR: temp } });
     let out = '', error = '';
-    const timer = setTimeout(() => { process.kill('SIGKILL'); reject(new RenderError('media_timeout')); }, 20 * 60_000);
+    const timer = setTimeout(() => { process.kill('SIGKILL'); reject(new RenderError('media_timeout', { stage, detail: 'deadline' })); }, 20 * 60_000);
     process.stdout.on('data', chunk => { out += chunk; });
     process.stderr.on('data', chunk => { error = (error + chunk).slice(-10_000); });
     process.on('error', cause => { clearTimeout(timer); reject(cause); });
-    process.on('close', code => { clearTimeout(timer); code === 0 ? resolve(out) : reject(new Error(`${binary} failed (${code}): ${error}`)); });
+    process.on('close', code => {
+      clearTimeout(timer);
+      if (code === 0) { resolve(out); return; }
+      const lastLine = error.split('\n').map(line => line.trim()).filter(Boolean).at(-1) ?? '';
+      reject(new RenderError('render_failed', { stage, detail: `${binary} exit ${code}${lastLine ? `: ${lastLine}` : ''}` }));
+    });
   });
 }
 
-export async function probe(file: string): Promise<any> {
-  return JSON.parse(await mediaCommand(['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file], 'ffprobe'));
+export async function probe(file: string, stage?: RenderStage): Promise<any> {
+  return JSON.parse(await mediaCommand(['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file], 'ffprobe', stage));
 }
 
 export async function renderMailGif(video: string, output: string): Promise<void> {
   const overlay = fileURLToPath(new URL('./gif-play.png', import.meta.url));
   await mediaCommand([...FFMPEG, '-t', '10', '-i', video, '-i', overlay, '-filter_complex',
     '[0:v]fps=1,scale=448:252:flags=lanczos,setpts=N/2/TB[v];[v][1:v]overlay=0:0:format=auto,split[a][b];[a]palettegen=max_colors=128:stats_mode=full[p];[b][p]paletteuse=dither=bayer:bayer_scale=4',
-    '-r', '2', '-frames:v', '10', '-loop', '0', output]);
+    '-r', '2', '-frames:v', '10', '-loop', '0', output], 'ffmpeg', 'gif');
 }
 
 export async function localAsset(dir: string, relative: string): Promise<string> {
@@ -160,27 +172,27 @@ async function httpFallback(context: BrowserContext, url: string, remaining: () 
   // A fresh page avoids the failed navigation's error page; anything unverified stays unreachable.
   const page = await context.newPage();
   const response = await page.goto('http://' + url.slice('https://'.length), { waitUntil: 'domcontentloaded', timeout: remaining() }).catch(() => null);
-  if (!response || response.status() >= 400) throw new RenderError('website_unreachable');
+  if (!response || response.status() >= 400) throw new RenderError('website_unreachable', { stage: 'fallback', detail: !response ? 'no_response' : `http_${response.status()}` });
   const target = page.url();
-  if (!safeHttpUrl(target)) throw new RenderError('website_unreachable');
+  if (!safeHttpUrl(target)) throw new RenderError('website_unreachable', { stage: 'fallback', detail: 'invalid_url' });
   const host = new URL(target).hostname;
   const title = await page.title().catch(() => '');
   const text = await page.evaluate(() => document.body?.innerText ?? '').catch(() => '');
-  if (hasParkingMarker(title, text)) throw new RenderError('website_unreachable');
+  if (hasParkingMarker(title, text)) throw new RenderError('website_unreachable', { stage: 'fallback', detail: 'parking' });
   const tokens = brandTokens(new URL(url).hostname);
-  if (!tokens.length) throw new RenderError('website_unreachable');
+  if (!tokens.length) throw new RenderError('website_unreachable', { stage: 'fallback', detail: 'no_brand_tokens' });
   if (!matchesBrandToken(tokens, host, title)) {
     const href = await page.evaluate((): string | null => {
       const link = [...document.querySelectorAll('a')].find(anchor => /^\s*(impressum|imprint)\s*$/i.test(anchor.textContent ?? ''));
       return link?.href ?? null;
     }).catch(() => null);
-    if (!href || !safeHttpUrl(href)) throw new RenderError('website_unreachable');
+    if (!href || !safeHttpUrl(href)) throw new RenderError('website_unreachable', { stage: 'fallback', detail: 'no_imprint' });
     const imprint = await context.newPage();
     try {
       const imprintResponse = await imprint.goto(href, { waitUntil: 'domcontentloaded', timeout: remaining() }).catch(() => null);
-      if (!imprintResponse || imprintResponse.status() >= 400) throw new RenderError('website_unreachable');
+      if (!imprintResponse || imprintResponse.status() >= 400) throw new RenderError('website_unreachable', { stage: 'fallback', detail: !imprintResponse ? 'imprint_no_response' : `imprint_http_${imprintResponse.status()}` });
       const imprintText = await imprint.evaluate(() => document.body?.innerText ?? '').catch(() => '');
-      if (!matchesBrandToken(tokens, '', '', imprintText)) throw new RenderError('website_unreachable');
+      if (!matchesBrandToken(tokens, '', '', imprintText)) throw new RenderError('website_unreachable', { stage: 'fallback', detail: 'brand_mismatch' });
     } finally {
       await imprint.close().catch(() => {});
     }
@@ -206,16 +218,16 @@ export class Screenshotter {
     return this.browser;
   }
   async capture(url: string, output: string): Promise<ScreenshotCapture> {
-    if (!safeHttpUrl(url)) throw new RenderError('website_unreachable');
+    if (!safeHttpUrl(url)) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'invalid_url' });
     ensureDataDirectory(path.dirname(path.resolve(output)));
     return await this.queue.run(async () => {
       const browser = await this.getBrowser();
       // Some sites answer the default HeadlessChrome user agent with an empty body.
       const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, serviceWorkers: 'block', locale: 'de-DE', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36' });
       const deadline = Date.now() + this.timeoutMs;
-      const remaining = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new RenderError('render_failed'); return ms; };
+      const remaining = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new RenderError('render_failed', { stage: 'capture', detail: 'deadline' }); return ms; };
       let timer: ReturnType<typeof setTimeout>;
-      const expired = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => { reject(new RenderError('render_failed')); void context.close().catch(() => {}); }, this.timeoutMs); });
+      const expired = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => { reject(new RenderError('render_failed', { stage: 'capture', detail: 'deadline' })); void context.close().catch(() => {}); }, this.timeoutMs); });
       try {
         return await Promise.race([(async () => {
         let page = await context.newPage();
@@ -228,10 +240,10 @@ export class Screenshotter {
             return accepted.response;
           }
           // Navigation timeouts can be slow assets or CPU contention on an otherwise reachable page.
-          if (/net::ERR_(NAME_NOT_RESOLVED|CONNECTION_\w+|ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|INTERNET_DISCONNECTED|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|EMPTY_RESPONSE|INVALID_RESPONSE|SSL_\w+|CERT_\w+)\b/.test(error.message)) throw new RenderError('website_unreachable');
-          throw new RenderError('render_failed');
+          if (/net::ERR_(NAME_NOT_RESOLVED|CONNECTION_\w+|ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|INTERNET_DISCONNECTED|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|EMPTY_RESPONSE|INVALID_RESPONSE|SSL_\w+|CERT_\w+)\b/.test(error.message)) throw new RenderError('website_unreachable', { stage: 'capture', detail: error.message });
+          throw new RenderError('render_failed', { stage: 'capture', detail: error.message });
         });
-        if (!response || response.status() >= 400) throw new RenderError('website_unreachable');
+        if (!response || response.status() >= 400) throw new RenderError('website_unreachable', { stage: 'capture', detail: !response ? 'no_response' : `http_${response.status()}` });
         // Hanging trackers or huge images delay the load event for tens of seconds; capture anyway after a short grace period.
         // shortcut: images still loading after this wait are missing from the capture; adjust the limit when samples show it.
         try { await page.waitForLoadState('load', { timeout: Math.min(15_000, this.timeoutMs * 0.4, remaining()) }); } catch { remaining(); }
@@ -242,7 +254,7 @@ export class Screenshotter {
         if (await page.evaluate(blank)) {
           // Late-loading SPAs get one grace period before the page counts as blank.
           await page.waitForTimeout(Math.min(1500, remaining()));
-          if (await page.evaluate(blank)) throw new RenderError('website_blank');
+          if (await page.evaluate(blank)) throw new RenderError('website_blank', { stage: 'capture', detail: 'empty_body' });
         }
         // Trigger JS and native lazy images without spending the screenshot's reserved deadline.
         for (let y = 800; y < 8000 && remaining() > 2000; y += 800) {
@@ -364,7 +376,7 @@ export class Screenshotter {
         // A single-color first screen must never become a finished video; unreadable probe values count as OK.
         const stats = await mediaCommand([...FFMPEG, '-i', output, '-vf', 'crop=1920:1080:0:0,scale=256:-1,signalstats,metadata=print:file=-', '-f', 'null', '-']).catch(() => '');
         const ymin = Number(/YMIN=([0-9.]+)/.exec(stats)?.[1]), ymax = Number(/YMAX=([0-9.]+)/.exec(stats)?.[1]);
-        if (Number.isFinite(ymin) && Number.isFinite(ymax) && ymax - ymin <= 12) throw new RenderError('website_blank');
+        if (Number.isFinite(ymin) && Number.isFinite(ymax) && ymax - ymin <= 12) throw new RenderError('website_blank', { stage: 'capture', detail: 'single_color' });
         // A solid footer would scroll into emptiness; end the capture at the last content row plus a margin.
         await (async () => {
           const rowsFile = output + '.rows.bin', cropped = output + '.trim.png';
@@ -392,7 +404,7 @@ export class Screenshotter {
         return capture;
         })(), expired]);
       } finally { clearTimeout(timer!); await context.close().catch(() => {}); }
-    }).catch(error => { throw error instanceof RenderError ? error : new RenderError('render_failed'); });
+    }).catch(error => { throw error instanceof RenderError ? error : new RenderError('render_failed', { stage: 'capture', detail: error instanceof Error ? error.message : String(error) }); });
   }
   async close(): Promise<void> { if (this.browser) await (await this.browser).close(); }
 }
@@ -432,18 +444,18 @@ export function segmentArguments(campaign: Campaign, pageIndex: number, backgrou
 }
 
 export async function validateRender(file: string, campaign: Campaign, durationSec: number): Promise<any> {
-  const info = await probe(file), video = info.streams.filter((s: any) => s.codec_type === 'video'), audio = info.streams.filter((s: any) => s.codec_type === 'audio');
+  const info = await probe(file, 'validate'), video = info.streams.filter((s: any) => s.codec_type === 'video'), audio = info.streams.filter((s: any) => s.codec_type === 'audio');
   const expected = Math.round(durationSec * campaign.output.fps);
-  if (video.length !== 1 || audio.length !== 1 || video[0].codec_name !== 'h264' || audio[0].codec_name !== 'aac' || video[0].width !== campaign.output.width || video[0].height !== campaign.output.height || Number(video[0].nb_frames) !== expected || video[0].r_frame_rate !== `${campaign.output.fps}/1` || Math.abs(Number(info.format.duration) - durationSec) > 0.1 || Math.abs(Number(audio[0].duration) - durationSec) > 0.1) throw new RenderError('render_validation_failed');
-  const packets = JSON.parse(await mediaCommand(['-v', 'error', '-select_streams', 'v:0', '-show_packets', '-show_entries', 'packet=pts_time,flags', '-of', 'json', file], 'ffprobe')).packets;
+  if (video.length !== 1 || audio.length !== 1 || video[0].codec_name !== 'h264' || audio[0].codec_name !== 'aac' || video[0].width !== campaign.output.width || video[0].height !== campaign.output.height || Number(video[0].nb_frames) !== expected || video[0].r_frame_rate !== `${campaign.output.fps}/1` || Math.abs(Number(info.format.duration) - durationSec) > 0.1 || Math.abs(Number(audio[0].duration) - durationSec) > 0.1) throw new RenderError('render_validation_failed', { stage: 'validate', detail: 'format' });
+  const packets = JSON.parse(await mediaCommand(['-v', 'error', '-select_streams', 'v:0', '-show_packets', '-show_entries', 'packet=pts_time,flags', '-of', 'json', file], 'ffprobe', 'validate')).packets;
   const times = packets.map((packet: any) => Number(packet.pts_time)).sort((a: number, b: number) => a - b);
-  if (times.length !== expected || times.some((value: number, index: number) => Math.abs(value - index / campaign.output.fps) > 0.001)) throw new RenderError('render_frame_gap');
+  if (times.length !== expected || times.some((value: number, index: number) => Math.abs(value - index / campaign.output.fps) > 0.001)) throw new RenderError('render_frame_gap', { stage: 'validate', detail: times.length !== expected ? `packets_${times.length}/${expected}` : 'timestamps' });
   for (const page of campaign.pages) {
     const start = Math.round(page.start * campaign.output.fps) / campaign.output.fps;
-    if (!packets.some((packet: any) => Math.abs(Number(packet.pts_time) - start) < 0.001 && packet.flags.includes('K'))) throw new RenderError('segment_missing_idr');
+    if (!packets.some((packet: any) => Math.abs(Number(packet.pts_time) - start) < 0.001 && packet.flags.includes('K'))) throw new RenderError('segment_missing_idr', { stage: 'validate', detail: `start_${start}` });
   }
-  const audioPackets = JSON.parse(await mediaCommand(['-v', 'error', '-select_streams', 'a:0', '-show_packets', '-show_entries', 'packet=pts_time,duration_time', '-of', 'json', file], 'ffprobe')).packets;
-  if (audioPackets.some((packet: any, index: number) => index > 0 && Math.abs(Number(packet.pts_time) - Number(audioPackets[index - 1].pts_time) - Number(audioPackets[index - 1].duration_time)) > 0.001)) throw new RenderError('render_audio_gap');
+  const audioPackets = JSON.parse(await mediaCommand(['-v', 'error', '-select_streams', 'a:0', '-show_packets', '-show_entries', 'packet=pts_time,duration_time', '-of', 'json', file], 'ffprobe', 'validate')).packets;
+  if (audioPackets.some((packet: any, index: number) => index > 0 && Math.abs(Number(packet.pts_time) - Number(audioPackets[index - 1].pts_time) - Number(audioPackets[index - 1].duration_time)) > 0.001)) throw new RenderError('render_audio_gap', { stage: 'validate', detail: 'timestamps' });
   return info;
 }
 
@@ -464,8 +476,8 @@ export class LocalRenderer {
       try { await stat(path.join(cache, 'ready.json')); return cache; } catch {}
       const base = await localAsset(dir, campaign.baseVideo);
       const diameter = Math.max(2, 2 * Math.round(campaign.output.width * campaign.bubble.diameterPct / 200));
-      await mediaCommand([...FFMPEG, '-f', 'lavfi', '-i', bubbleMaskFilter(diameter), '-frames:v', '1', '-update', '1', path.join(cache, 'mask.png')]);
-      await mediaCommand([...FFMPEG, '-i', base, '-vn', '-c:a', 'aac', '-b:a', '128k', path.join(cache, 'audio.m4a')]);
+      await mediaCommand([...FFMPEG, '-f', 'lavfi', '-i', bubbleMaskFilter(diameter), '-frames:v', '1', '-update', '1', path.join(cache, 'mask.png')], 'ffmpeg', 'encode');
+      await mediaCommand([...FFMPEG, '-i', base, '-vn', '-c:a', 'aac', '-b:a', '128k', path.join(cache, 'audio.m4a')], 'ffmpeg', 'encode');
       const captures = new Map<string, Promise<ScreenshotCapture>>();
       const recordedTimes: string[] = [], imageTimes: string[] = [];
       await settle(campaign.pages.map(async (page, index) => {
@@ -479,7 +491,7 @@ export class LocalRenderer {
           capture = await captures.get(page.url)!; background = capture.path;
           recordedTimes.push(capture.recordedAt!);
         }
-        await this.encoders.run(() => mediaCommand(segmentArguments(campaign, index, background, base, path.join(cache, 'mask.png'), path.join(cache, `segment-${index}.mp4`), capture)));
+        await this.encoders.run(() => mediaCommand(segmentArguments(campaign, index, background, base, path.join(cache, 'mask.png'), path.join(cache, `segment-${index}.mp4`), capture), 'ffmpeg', 'encode'));
       }));
       await writeFile(path.join(cache, 'ready.json'), JSON.stringify({ key, backgroundRecordedAt: recordedTimes.sort().at(-1) ?? null, imageSavedAt: imageTimes.sort().at(-1) ?? null }));
       return cache;
@@ -505,7 +517,7 @@ export class LocalRenderer {
     await settle(campaign.pages.map(async (page, index) => {
       if (page.type !== 'website') { segments[index] = path.join(cache, `segment-${index}.mp4`); return; }
       const url = options.variables[page.variable];
-      if (typeof url !== 'string' || !safeHttpUrl(url)) throw new RenderError('website_unreachable');
+      if (typeof url !== 'string' || !safeHttpUrl(url)) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'invalid_variable' });
       if (!captures.has(url)) captures.set(url, (async () => {
         const captureStart = performance.now();
         try {
@@ -537,14 +549,14 @@ export class LocalRenderer {
       segments[index] = path.join(runDir, `segment-${index}.mp4`);
       const base = await localAsset(dir, campaign.baseVideo);
       const encodeStart = performance.now();
-      await this.encoders.run(() => mediaCommand(segmentArguments(campaign, index, background, base, path.join(cache, 'mask.png'), segments[index], capture)));
+      await this.encoders.run(() => mediaCommand(segmentArguments(campaign, index, background, base, path.join(cache, 'mask.png'), segments[index], capture), 'ffmpeg', 'encode'));
       encodeMs += performance.now() - encodeStart;
     }));
     const list = path.join(runDir, 'concat.txt');
     await writeFile(list, segments.map(segment => `file '${segment.replaceAll("'", "'\\''")}'`).join('\n'));
     const partial = output + '.partial.mp4';
     const assemblyStart = performance.now();
-    await mediaCommand([...FFMPEG, '-f', 'concat', '-safe', '0', '-i', list, '-i', path.join(cache, 'audio.m4a'), '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-t', String(durationSec), '-movflags', '+faststart', partial]);
+    await mediaCommand([...FFMPEG, '-f', 'concat', '-safe', '0', '-i', list, '-i', path.join(cache, 'audio.m4a'), '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-t', String(durationSec), '-movflags', '+faststart', partial], 'ffmpeg', 'encode');
     await validateRender(partial, campaign, durationSec);
     encodeMs += performance.now() - assemblyStart;
     await rename(partial, output);

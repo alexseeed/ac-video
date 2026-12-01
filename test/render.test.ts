@@ -423,3 +423,17 @@ test('a cached website background preserves its capture completion time after re
     assert.equal(frozen.backgroundRecordedAt, recordedAt, 'a recently prepared image never overrides the frozen website capture time');
   } finally { await first.close(); await second.close(); await rm(dir, { recursive: true, force: true }); }
 });
+
+test('failed segment encode reports stage encode with the ffmpeg exit code', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'ffprobe')) return;
+  const dir = testDir('encode-failure');
+  const campaign = campaignFixture({ output: { width: 64, height: 64, fps: 30 }, pages: [{ type: 'image', start: 0, end: 1, src: 'still.png' }] });
+  await writeFile(path.join(dir, 'campaign.json'), JSON.stringify(campaign));
+  await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'mpeg4', '-c:a', 'aac', path.join(dir, 'base.mp4')]);
+  await writeFile(path.join(dir, 'still.png'), 'not-an-image');
+  const renderer = new LocalRenderer(dir);
+  try {
+    await assert.rejects(renderer.render({ campaignDir: dir, variables: {} }),
+      (error: unknown) => error instanceof RenderError && error.reason === 'render_failed' && error.stage === 'encode' && /exit [1-9]\d*/.test(error.detail ?? ''));
+  } finally { await renderer.close(); await rm(dir, { recursive: true, force: true }); }
+});

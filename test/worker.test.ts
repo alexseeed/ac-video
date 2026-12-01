@@ -7,7 +7,7 @@ import path from 'node:path';
 import { errors, type Browser } from 'playwright';
 import { DEFAULT_DATA_DIR } from '../src/model.js';
 import { campaignFixture, requireEnv, testDir } from './helpers.js';
-import { MuxClient, Worker, type UploadSlot } from '../src/worker.js';
+import { MuxClient, Worker, sanitizeDetail, type UploadSlot } from '../src/worker.js';
 import { dataDirectory, localAsset, mediaCommand, probe, RenderError, Screenshotter, Semaphore, segmentArguments, segmentFrames } from '../src/render.js';
 import { createApp } from '../src/server.js';
 import { main } from '../src/cli.js';
@@ -575,9 +575,116 @@ test('worker logs one JSON timing line per video with null stages on resume', as
       assert.equal(await failing.once(), 1);
       assert.equal(failedLogs.length, 1);
       const line = JSON.parse(failedLogs[0]);
-      assert.deepEqual({ ...line, totalSec: typeof line.totalSec }, { event: 'video_failed', id: 'failed-1', campaignId: campaign.id, reason: 'render_failed', totalSec: 'number' });
-      assert.ok(line.totalSec >= 0);
+      assert.deepEqual({ ...line, elapsedSec: typeof line.elapsedSec }, { event: 'video_failed', id: 'failed-1', campaignId: campaign.id, reason: 'render_failed', elapsedSec: 'number' });
+      assert.ok(line.elapsedSec >= 0);
       assert.doesNotMatch(failedLogs[0], /person\.invalid|acme/);
     } finally { await failing.close(); }
   } finally { await server.close(); }
+});
+
+test('failed render logs one sanitized video_failed line before the /fail call', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'ffprobe')) return;
+  const dataDir = testDir('worker-fail-log'), campaignsDir = path.join(dataDir, 'campaigns');
+  const campaign = campaignFixture({ pages: [{ start: 0, end: 1, type: 'website', variable: 'website_0' }] });
+  const campaignDir = path.join(campaignsDir, campaign.id); await mkdir(campaignDir, { recursive: true });
+  await writeFile(path.join(campaignDir, 'campaign.json'), JSON.stringify(campaign));
+  await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'mpeg4', '-c:a', 'aac', path.join(campaignDir, 'base.mp4')]);
+  const jobs = [{ id: 'fail-1', campaignId: campaign.id, variables: { website_0: 'http://person.invalid/acme' }, campaign, leaseToken: 'fail-1-lease', attempts: 2 }];
+  const sequence: string[] = []; let failed: any;
+  const server = await localServer(async (request, response) => {
+    const value = await body(request); response.setHeader('content-type', 'application/json');
+    if (request.url === '/worker/claim') response.end(JSON.stringify({ jobs }));
+    else { sequence.push('fail'); failed = value; response.end('{}'); }
+  });
+  const logs: string[] = [];
+  const worker = new Worker({ serverUrl: server.url, workerToken: 'fake-worker', campaignsDir, dataDir,
+    log: message => { sequence.push('log'); logs.push(message); },
+    mux: { async resume() { return undefined; }, async upload() { throw new Error('must not upload'); } },
+    renderer: { async render() { throw new RenderError('render_failed', { stage: 'capture', detail: 'Timeout 90000ms exceeded at https://muster-a.example/x' }); } } });
+  try {
+    assert.equal(await worker.once(), 1);
+    assert.deepEqual(sequence, ['log', 'fail']);
+    assert.equal(logs.length, 1);
+    const line = JSON.parse(logs[0]);
+    assert.deepEqual({ ...line, elapsedSec: typeof line.elapsedSec }, { event: 'video_failed', id: 'fail-1', campaignId: campaign.id, attempt: 2, reason: 'render_failed', stage: 'capture', detail: 'Timeout 90000ms exceeded at <url>', elapsedSec: 'number' });
+    assert.ok(line.elapsedSec >= 0);
+    assert.doesNotMatch(logs[0], /muster-a|person\.invalid|acme/);
+    assert.deepEqual(failed, { reason: 'render_failed', leaseToken: 'fail-1-lease' });
+  } finally { await worker.close(); await server.close(); }
+});
+
+test('successful video logs no video_failed line', async () => {
+  const dataDir = testDir('worker-success-clean');
+  const campaign = campaignFixture();
+  const jobs = [{ id: 'ok-1', campaignId: campaign.id, variables: {}, campaign, leaseToken: 'ok-1-lease' }];
+  const calls: string[] = [];
+  const server = await localServer(async (request, response) => {
+    await body(request); response.setHeader('content-type', 'application/json');
+    if (request.url !== '/worker/claim') calls.push(request.url!);
+    response.end(request.url === '/worker/claim' ? JSON.stringify({ jobs }) : '{}');
+  });
+  await mkdir(path.join(dataDir, 'worker-output'), { recursive: true });
+  await writeFile(path.join(dataDir, 'worker-output', 'ok-1.mp4.capture.json'), JSON.stringify({ backgroundRecordedAt: recordedAt }));
+  const logs: string[] = [];
+  const muxResult = { muxAssetId: 'asset', playbackId: 'playback', durationSec: 12, videoFileUrl: mp4('playback') };
+  const worker = new Worker({ serverUrl: server.url, workerToken: 'fake-worker', campaignsDir: path.join(dataDir, 'unused'), dataDir,
+    log: message => logs.push(message),
+    mux: { async resume() { return muxResult; }, async upload() { throw new Error('must not upload'); } },
+    renderer: { async render() { throw new Error('must not render'); } } });
+  try {
+    assert.equal(await worker.once(), 1);
+    assert.deepEqual(calls, ['/worker/ok-1/complete']);
+    assert.equal(logs.length, 1);
+    assert.equal(JSON.parse(logs[0]).event, 'video_completed');
+    assert.ok(logs.every(line => !line.includes('video_failed')));
+  } finally { await worker.close(); await server.close(); }
+});
+
+test('environment errors log a video_released line and keep the text line', async () => {
+  const dataDir = testDir('worker-released');
+  const campaign = campaignFixture();
+  const jobs = [{ id: 'env-1', campaignId: campaign.id, variables: {}, campaign, leaseToken: 'env-1-lease' }];
+  let released: any;
+  const server = await localServer(async (request, response) => {
+    const value = await body(request); response.setHeader('content-type', 'application/json');
+    if (request.url === '/worker/claim') response.end(JSON.stringify({ jobs }));
+    else { released = value; response.end('{}'); }
+  });
+  const logs: string[] = [];
+  const worker = new Worker({ serverUrl: server.url, workerToken: 'fake-worker', campaignsDir: path.join(dataDir, 'missing'), dataDir,
+    log: message => logs.push(message),
+    mux: { async resume() { return undefined; }, async upload() { throw new Error('must not upload'); } },
+    renderer: { async render() { throw new Error('must not render'); } } });
+  try {
+    assert.equal(await worker.once(), 1);
+    assert.deepEqual(released, { leaseToken: 'env-1-lease' });
+    assert.equal(logs.length, 2);
+    assert.match(logs[0], /environment unavailable env-1: worker_environment_unavailable; claims paused 60s/);
+    assert.deepEqual(JSON.parse(logs[1]), { event: 'video_released', id: 'env-1', campaignId: campaign.id, reason: 'worker_environment_unavailable' });
+  } finally { await worker.close(); await server.close(); }
+});
+
+test('sanitizeDetail masks urls, hosts, emails and paths and caps length', () => {
+  assert.equal(sanitizeDetail('Timeout 90000ms exceeded at https://muster-a.example/x'), 'Timeout 90000ms exceeded at <url>');
+  assert.equal(sanitizeDetail('page.goto: net::ERR_NAME_NOT_RESOLVED at muster-a.example'), 'page.goto: net::ERR_NAME_NOT_RESOLVED at <host>');
+  assert.equal(sanitizeDetail('notify me@example.com now'), 'notify <email> now');
+  assert.equal(sanitizeDetail("open '/data/renders/a.mp4' failed"), "open '<path>' failed");
+  assert.equal(sanitizeDetail('ffmpeg exit 1: Error opening /data/renders/seg.mp4'), 'ffmpeg exit 1: Error opening <path>');
+  assert.equal(sanitizeDetail('x'.repeat(500)), 'x'.repeat(300));
+  assert.equal(sanitizeDetail('<url> <host> <email> <path>'), '<url> <host> <email> <path>');
+});
+
+test('navigation failures carry stage capture with the playwright message', async () => {
+  const cases = [
+    { error: new Error('page.goto: Timeout 90000ms exceeded'), reason: 'render_failed' },
+    { error: new Error('page.goto: net::ERR_CONNECTION_REFUSED at http://site.invalid/'), reason: 'website_unreachable' },
+  ];
+  for (const fixture of cases) {
+    const dataDir = testDir('capture-detail'), screenshots = new Screenshotter(dataDir);
+    captureBrowser(screenshots, { async goto() { throw fixture.error; } });
+    try {
+      await assert.rejects(screenshots.capture('http://capture.invalid', path.join(dataDir, 'capture.png')),
+        (error: unknown) => error instanceof RenderError && error.reason === fixture.reason && error.stage === 'capture' && error.detail === fixture.error.message);
+    } finally { await screenshots.close(); }
+  }
 });

@@ -6,10 +6,10 @@ import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Store, HttpError, MUX_GIF_PARAMS, maskUrl, dispatchEnabled, normalizeDryRun } from './store.js';
+import { Store, HttpError, MUX_GIF_PARAMS, maskUrl, dispatchEnabled, normalizeDryRun, mailOpenIgnoreIps } from './store.js';
 export { maskUrl };
 import { ensureDataDirectory, randomId, safeHttpUrl, validateCampaign, videoBaseUrl } from './model.js';
-import { cookies, isBot, landingPage, secureEqual, sign, statusPage } from './landing.js';
+import { cookies, isBot, isThumbnailBot, landingPage, mailUaClass, secureEqual, sign, statusPage } from './landing.js';
 import { issuePreviewTicket, validPreviewTicket } from './preview.js';
 
 export interface AppOptions {
@@ -34,6 +34,15 @@ function json(res: ServerResponse, value: unknown, status = 200, maxBytes = /^\/
   if (Buffer.byteLength(serialized ?? '') > maxBytes) { status = 413; serialized = JSON.stringify({ error: 'response_too_large' }); }
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(serialized);
+}
+function clientIp(req: IncomingMessage): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0]?.trim();
+  if (first) return first;
+  const real = req.headers['x-real-ip'];
+  const realIp = (Array.isArray(real) ? real[0] : real)?.trim();
+  if (realIp) return realIp;
+  return req.socket.remoteAddress ?? '';
 }
 export type WebhookLookup = (hostname: string) => Promise<{ address: string; family: number }[]>;
 export function webhookDnsTimeoutMs(): number {
@@ -267,6 +276,12 @@ export function createApp(options: AppOptions) {
         const campaign = store.campaign(video.campaignId);
         if (thumbnailMatch) {
           if (!video.playbackId) throw new HttpError(404, { error: 'video_not_ready' });
+          // shortcut: Proxys wie Gmail cachen das Bild bis zu 30 Tage (GIF) bzw. 1 Jahr (JPG/PNG) und Apple Mail lädt Bilder vorab, deshalb zählt nur der erste Abruf und spätere Öffnungen bleiben unsichtbar; eigenen Tracking-Endpunkt bauen, sobald jede Öffnung zählen muss.
+          if (method === 'GET' && !internal && !isThumbnailBot(req.headers['user-agent'] ?? '') && !mailOpenIgnoreIps().has(clientIp(req))) {
+            try {
+              if (store.trackMailOpen(video.shortId).accepted) console.log(JSON.stringify({ event: 'mail_open', ua: mailUaClass(req.headers['user-agent'] ?? '') }));
+            } catch { console.error('{"event":"mail_open_error"}'); }
+          }
           if (thumbnailMatch[2] === 'gif') {
             try {
               const gif = await readFile(store.gifPath(video.shortId));

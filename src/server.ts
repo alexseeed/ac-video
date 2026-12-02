@@ -215,7 +215,12 @@ export function createApp(options: AppOptions) {
             if (method === 'POST') return json(res, store.upsertVideo(campaignId, await body(req)));
             if (method === 'GET') return json(res, store.listVideos(campaignId, Number(url.searchParams.get('limit') ?? 100), Number(url.searchParams.get('offset') ?? 0)));
           }
-          if (action.startsWith('videos/import') && method === 'POST') return json(res, store.importVideos(campaignId, await body(req), { legacy: action === 'videos/import' }));
+          if (action.startsWith('videos/import') && method === 'POST') {
+            const input = await body(req);
+            if (input.dryRun !== undefined && typeof input.dryRun !== 'boolean') throw new HttpError(400, { error: 'Invalid import request', variableIssues: null, duplicates: 0 });
+            const result = store.importVideos(campaignId, input, { legacy: action === 'videos/import', dryRun: input.dryRun === true });
+            return json(res, input.dryRun === true ? { ...result, dryRun: true } : result);
+          }
           if (action === 'webhooks') {
             if (method === 'POST') { const input = await body(req); delete input.id; return json(res, store.webhookPut(input, campaignId)); }
             if (method === 'DELETE') return json(res, store.webhookDelete(url.searchParams.get('webhookUrl'), url.searchParams.get('trigger'), campaignId), 204);

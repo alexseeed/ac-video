@@ -16,6 +16,8 @@ const RETRIES = [60_000, 300_000, 1_800_000, 7_200_000, 43_200_000];
 const VIDEO_STATUSES = ['created', 'queued', 'rendering', 'rendered', 'failed', 'cancelled', 'deferred'];
 export const dispatchEnabled = () => process.env.DISPATCH_ENABLED !== '0';
 export const deferredRetryCampaigns = () => new Set((process.env.DEFERRED_RETRY_CAMPAIGNS ?? '').split(',').map(id => id.trim()).filter(Boolean));
+export const mailOpenWebhookHosts = () => new Set((process.env.MAIL_OPEN_WEBHOOK_HOSTS ?? '').split(',').map(host => host.trim().toLowerCase()).filter(Boolean));
+export const mailOpenIgnoreIps = () => new Set((process.env.MAIL_OPEN_IGNORE_IPS ?? '').split(',').map(ip => ip.trim()).filter(Boolean));
 const DAY_MS = 24 * 60 * 60_000;
 const object = (value: any): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -541,10 +543,14 @@ export class Store {
     const viewerUrl = video.status === 'rendered' && video.playbackId ? `${videoBaseUrl(this.campaign(video.campaignId), this.publicBaseUrl)}/video/${video.shortId}` : null;
     return { video: raw, eventAt: at, event, viewerUrl, ...(/VIEWED|STARTED|FINISHED/.test(event) ? { viewedAt: at } : {}) };
   }
-  private emit(video: StoredVideo, event: Trigger, session: string | null = null) {
-    const targets = this.db.prepare('SELECT * FROM webhooks WHERE trigger=? AND (campaign_id IS NULL OR campaign_id=?)').all(event, video.campaignId) as any[];
+  private emit(video: StoredVideo, event: Trigger, session: string | null = null, options: { source?: string; hosts?: Set<string>; excludeWebhookIds?: Set<string> } = {}) {
+    let targets = this.db.prepare('SELECT * FROM webhooks WHERE trigger=? AND (campaign_id IS NULL OR campaign_id=?)').all(event, video.campaignId) as any[];
+    if (options.hosts) targets = targets.filter(target => {
+      try { return options.hosts!.has(new URL(target.target_url).hostname.toLowerCase()); } catch { return false; }
+    });
+    if (options.excludeWebhookIds?.size) targets = targets.filter(target => !options.excludeWebhookIds!.has(target.id));
     video.triggeredWebhooks = this.triggeredWebhooks(video);
-    const id = randomId(); const payload = this.payload(video, event); const json = JSON.stringify(payload);
+    const id = randomId(); const payload = options.source ? { ...this.payload(video, event), source: options.source } : this.payload(video, event); const json = JSON.stringify(payload);
     this.db.prepare('INSERT INTO events(id,video_id,trigger,event_at,session,payload) VALUES(?,?,?,?,?,?)').run(id, video.id, event, this.now(), session, json);
     const insert = this.db.prepare('INSERT INTO outbox(id,event_id,webhook_id,target_url,next_at) VALUES(?,?,?,?,?)');
     for (const target of targets) insert.run(randomId(), id, target.id, target.target_url, this.now());
@@ -681,6 +687,29 @@ export class Store {
       this.emit(video, event, session);
       const first = event.replace('VIDEO_', 'VIDEO_FIRST_') as Trigger;
       if (!this.db.prepare('SELECT 1 FROM events WHERE video_id=? AND trigger=? LIMIT 1').get(video.id, first)) this.emit(video, first, session);
+      else if (event === 'VIDEO_STARTED' && this.onlyMailOpenFirst(video.id)) {
+        const delivered = new Set((this.db.prepare('SELECT DISTINCT o.webhook_id id FROM outbox o JOIN events e ON e.id=o.event_id WHERE e.video_id=? AND e.trigger=?').all(video.id, first) as any[]).map(row => row.id));
+        const pending = (this.db.prepare('SELECT id FROM webhooks WHERE trigger=? AND (campaign_id IS NULL OR campaign_id=?)').all(first, video.campaignId) as any[]).some(row => !delivered.has(row.id));
+        if (pending) this.emit(video, first, session, { excludeWebhookIds: delivered });
+      }
+      return { accepted: true };
+    })();
+  }
+  private onlyMailOpenFirst(videoId: string): boolean {
+    const rows = this.db.prepare("SELECT payload FROM events WHERE video_id=? AND trigger='VIDEO_FIRST_STARTED'").all(videoId) as any[];
+    return rows.length > 0 && rows.every(row => {
+      if (row.payload == null) return false;
+      try { return JSON.parse(row.payload).source === 'mail_open'; } catch { return false; }
+    });
+  }
+  trackMailOpen(shortId: string) {
+    return this.db.transaction(() => {
+      const video = this.getVideo(shortId);
+      if (!video?.playbackId) return { accepted: false };
+      if (this.db.prepare("SELECT 1 FROM events WHERE video_id=? AND trigger='VIDEO_STARTED' LIMIT 1").get(video.id)) return { accepted: false };
+      const hosts = mailOpenWebhookHosts();
+      this.emit(video, 'VIDEO_STARTED', null, { source: 'mail_open', hosts });
+      if (!this.db.prepare("SELECT 1 FROM events WHERE video_id=? AND trigger='VIDEO_FIRST_STARTED' LIMIT 1").get(video.id)) this.emit(video, 'VIDEO_FIRST_STARTED', null, { source: 'mail_open', hosts });
       return { accepted: true };
     })();
   }

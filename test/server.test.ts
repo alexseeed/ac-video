@@ -315,3 +315,26 @@ test('public import accepts string dryRun; "false" and null import for real', as
   assert.equal(legacyReal.status, 200); assert.equal((await legacyReal.json()).inserted, 1);
   assert.equal(count('videos'), 3);
 });
+
+test('public import dry-run with already used importId replays flagged and writes nothing', async t => {
+  const app = await setup(t); const id = campaignFixture().id;
+  const auth = { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' };
+  app.store.webhookPut({ trigger: 'VIDEO_CREATED', webhookUrl: 'https://muster-a.example/hook' });
+  const row = (uid: string) => ({ capture_url: 'https://muster-a.example/', originalUid: uid });
+  const count = (table: string) => (app.store.db.prepare(`SELECT count(*) n FROM ${table}`).get() as any).n;
+  const post = (payload: unknown) => app.request(`/api/public/v1/campaigns/${id}/videos/import/v2`, { method: 'POST', headers: auth, body: JSON.stringify(payload) });
+  const real = await post({ importId: 'dry-used', videos: [row('used-a'), row('used-b')] });
+  assert.equal(real.status, 200);
+  const imported = await real.json();
+  assert.equal(imported.inserted, 2); assert.equal('alreadyImported' in imported, false);
+  const state = () => ({ videos: count('videos'), events: count('events'), imports: count('imports'), outbox: count('outbox') });
+  assert.deepEqual(state(), { videos: 2, events: 2, imports: 1, outbox: 2 });
+  const replay = await post({ importId: 'dry-used', dryRun: true, videos: [row('new-a'), row('new-b'), row('new-c'), row('new-d')] });
+  assert.equal(replay.status, 200);
+  const preview = await replay.json();
+  assert.equal(preview.alreadyImported, true); assert.equal(preview.dryRun, true); assert.equal(preview.inserted, 2);
+  assert.deepEqual(state(), { videos: 2, events: 2, imports: 1, outbox: 2 });
+  const fresh = await post({ importId: 'dry-fresh', dryRun: true, videos: [row('fresh-a')] });
+  assert.equal(fresh.status, 200); assert.equal('alreadyImported' in await fresh.json(), false);
+  assert.deepEqual(state(), { videos: 2, events: 2, imports: 1, outbox: 2 });
+});

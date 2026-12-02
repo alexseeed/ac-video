@@ -374,7 +374,7 @@ export class Store {
     const importId = body.importId ?? randomId();
     return this.db.transaction(() => {
       const prior: any = this.db.prepare('SELECT response FROM imports WHERE campaign_id=? AND import_id=?').get(campaignId, importId);
-      if (prior) return JSON.parse(prior.response);
+      if (prior) { const cached = JSON.parse(prior.response); return options?.dryRun ? { ...cached, alreadyImported: true } : cached; }
       const result = { importId, inserted: 0, upserted: 0, duplicates: 0, invalidRows: 0, variableIssues: null as any, testVideoQueued: false };
       const variableIssues: Record<string, any> = {};
       const field = body.duplicateIdentifierField ?? (campaign as any).duplicateIdentifierField ?? 'originalUid';

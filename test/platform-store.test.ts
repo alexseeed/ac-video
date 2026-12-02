@@ -143,7 +143,7 @@ test('platform import dry run shares v2 validation/dedupe/idempotency and change
   assert.equal((store.db.prepare('SELECT total_changes() n').get() as any).n, changes);
   assert.equal(store.platformVideos(id).count, 1); assert.deepEqual(store.claim(1), []); assert.equal(store.dueOutbox().length, 0);
   assert.deepEqual(store.platformImport(id, request), preview); assert.equal(store.platformVideos(id).count, 2); assert.equal(store.dueOutbox().length, 1);
-  state.restart(); assert.deepEqual(state.store.platformImport(id, { ...request, videos: [], dryRun: true }), preview);
+  state.restart(); assert.deepEqual(state.store.platformImport(id, { ...request, videos: [], dryRun: true }), { ...preview, alreadyImported: true });
   assert.deepEqual(state.store.importVideos(id, { ...request, videos: [] }), preview);
   const scalarRows = [1, '1', true, 'true', false, 'false', '', '', {}, {}].map((key, index) => ({ capture_url: 'https://example.invalid/', key, originalUid: String(index) }));
   const scalarRequest = { importId: 'scalars', duplicateIdentifierField: 'key', videos: scalarRows };
@@ -166,6 +166,21 @@ test('platform import accepts string dryRun and treats null as real import', t =
   assert.equal(nulled.inserted, 1); assert.equal(store.platformVideos(id).count, 2);
   for (const dryRun of ['ja', 1, {}]) assert.throws(() => store.platformImport(id, { videos: [row('dry-bad@example.invalid')], dryRun }), httpStatus(400));
   assert.equal(store.platformVideos(id).count, 2);
+});
+
+test('platform import dry-run with already used importId replays flagged and writes nothing', t => {
+  const state = setup(t); const { store, id } = state;
+  const row = (email: string) => ({ capture_url: 'https://example.invalid/', email });
+  store.webhookPut({ trigger: 'VIDEO_CREATED', webhookUrl: 'https://hooks.example.invalid/hook' });
+  const imported = store.platformImport(id, { importId: 'dry-used', videos: [row('used-a@example.invalid'), row('used-b@example.invalid')] });
+  assert.equal(imported.inserted, 2); assert.equal('alreadyImported' in imported, false);
+  const changes = (store.db.prepare('SELECT total_changes() n').get() as any).n;
+  const preview = store.platformImport(id, { importId: 'dry-used', dryRun: true,
+    videos: [row('new-a@example.invalid'), row('new-b@example.invalid'), row('new-c@example.invalid'), row('new-d@example.invalid')] });
+  assert.equal(preview.alreadyImported, true); assert.equal(preview.inserted, 2);
+  assert.equal((store.db.prepare('SELECT total_changes() n').get() as any).n, changes);
+  assert.equal('alreadyImported' in store.platformImport(id, { importId: 'dry-fresh', dryRun: true, videos: [row('fresh@example.invalid')] }), false);
+  assert.equal((store.db.prepare('SELECT total_changes() n').get() as any).n, changes);
 });
 
 test('platform webhook projection masks credentials and keeps durable safe delivery history', t => {

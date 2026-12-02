@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { Store, HttpError, MUX_GIF_PARAMS, maskUrl, dispatchEnabled, mailOpenIgnoreIps } from './store.js';
 export { maskUrl };
 import { ensureDataDirectory, randomId, safeHttpUrl, validateCampaign, videoBaseUrl } from './model.js';
-import { cookies, isBot, landingPage, secureEqual, sign, statusPage } from './landing.js';
+import { cookies, isBot, isThumbnailBot, landingPage, mailUaClass, secureEqual, sign, statusPage } from './landing.js';
 import { issuePreviewTicket, validPreviewTicket } from './preview.js';
 
 export interface AppOptions {
@@ -272,7 +272,11 @@ export function createApp(options: AppOptions) {
         if (thumbnailMatch) {
           if (!video.playbackId) throw new HttpError(404, { error: 'video_not_ready' });
           // shortcut: Proxys wie Gmail cachen das Bild bis zu 30 Tage (GIF) bzw. 1 Jahr (JPG/PNG) und Apple Mail lädt Bilder vorab, deshalb zählt nur der erste Abruf und spätere Öffnungen bleiben unsichtbar; eigenen Tracking-Endpunkt bauen, sobald jede Öffnung zählen muss.
-          if (method === 'GET' && !internal && !isBot(req.headers['user-agent'] ?? '') && !mailOpenIgnoreIps().has(clientIp(req))) store.trackMailOpen(video.shortId);
+          if (method === 'GET' && !internal && !isThumbnailBot(req.headers['user-agent'] ?? '') && !mailOpenIgnoreIps().has(clientIp(req))) {
+            try {
+              if (store.trackMailOpen(video.shortId).accepted) console.log(JSON.stringify({ event: 'mail_open', ua: mailUaClass(req.headers['user-agent'] ?? '') }));
+            } catch { console.error('{"event":"mail_open_error"}'); }
+          }
           if (thumbnailMatch[2] === 'gif') {
             try {
               const gif = await readFile(store.gifPath(video.shortId));

@@ -176,7 +176,7 @@ export class Store {
     const document = this.publicVideo(video, true);
     const row: any = this.db.prepare(`SELECT coalesce(sum(trigger='VIDEO_VIEWED'),0) views,coalesce(sum(trigger='VIDEO_STARTED'),0) starts,
       coalesce(sum(trigger='VIDEO_FINISHED'),0) finishes,min(CASE WHEN trigger='VIDEO_VIEWED' THEN event_at END) firstViewedAt,
-      max(CASE WHEN trigger='VIDEO_VIEWED' THEN event_at END) lastViewedAt FROM events WHERE video_id=?`).get(video.id);
+      max(CASE WHEN trigger='VIDEO_VIEWED' THEN event_at END) lastViewedAt FROM events WHERE video_id=? AND (session IS NULL OR session<>'mail_open')`).get(video.id);
     const text = (...keys: string[]) => { for (const key of keys) if (typeof video.variables[key] === 'string') return video.variables[key]; return null; };
     return { id: video.id, shortId: video.shortId, title: video.title, status: video.status, renderingStatus: document.renderingStatus, attempts: video.attempts,
       failureReason: video.status !== 'rendered' && ['website_unreachable', 'render_failed'].includes(video.failureReason) ? video.failureReason : null,
@@ -202,8 +202,8 @@ export class Store {
   platformVideo(campaignId: string, videoId: string) {
     this.campaign(campaignId); const video = this.video(videoId);
     if (video.campaignId !== campaignId) throw new HttpError(404, { message: 'Video not found' });
-    const events = (this.db.prepare('SELECT trigger,event_at FROM events WHERE video_id=? ORDER BY event_at DESC,rowid DESC LIMIT 50').all(video.id) as any[])
-      .map(row => ({ trigger: row.trigger, at: new Date(row.event_at).toISOString() }));
+    const events = (this.db.prepare('SELECT trigger,event_at,session FROM events WHERE video_id=? ORDER BY event_at DESC,rowid DESC LIMIT 50').all(video.id) as any[])
+      .map(row => ({ trigger: row.trigger, at: new Date(row.event_at).toISOString(), ...(row.session === 'mail_open' ? { source: 'mail_open' } : {}) }));
     return { ...this.platformVideoRow(video), variables: clone(video.variables), events };
   }
   platformStats(campaignId: string, { from, to }: { from?: string; to?: string } = {}) {
@@ -220,10 +220,11 @@ export class Store {
     const videos: any = this.db.prepare("SELECT count(*) total,coalesce(sum(status='rendered'),0) rendered,coalesce(sum(status='cancelled'),0) cancelled,coalesce(sum(status='deferred'),0) deferred FROM videos WHERE campaign_id=?").get(campaignId);
     const rows = this.db.prepare(`SELECT e.trigger,strftime('%Y-%m-%d',e.event_at / 1000,'unixepoch') date,count(*) n
       FROM events e JOIN videos v ON v.id=e.video_id WHERE v.campaign_id=? AND e.event_at>=? AND e.event_at<?
+      AND (e.session IS NULL OR e.session<>'mail_open')
       AND e.trigger IN ('VIDEO_VIEWED','VIDEO_STARTED','VIDEO_FINISHED') GROUP BY e.trigger,date ORDER BY date`).all(campaignId, start, end + DAY_MS) as any[];
     const unique: any = this.db.prepare(`SELECT count(DISTINCT CASE WHEN e.trigger='VIDEO_VIEWED' THEN e.video_id END) viewed,
       count(DISTINCT CASE WHEN e.trigger='VIDEO_STARTED' THEN e.video_id END) started,count(DISTINCT CASE WHEN e.trigger='VIDEO_FINISHED' THEN e.video_id END) finished
-      FROM events e JOIN videos v ON v.id=e.video_id WHERE v.campaign_id=? AND e.event_at>=? AND e.event_at<?`).get(campaignId, start, end + DAY_MS);
+      FROM events e JOIN videos v ON v.id=e.video_id WHERE v.campaign_id=? AND e.event_at>=? AND e.event_at<? AND (e.session IS NULL OR e.session<>'mail_open')`).get(campaignId, start, end + DAY_MS);
     const events = { VIDEO_VIEWED: 0, VIDEO_STARTED: 0, VIDEO_FINISHED: 0 };
     const daily = Array.from({ length: (end - start) / DAY_MS + 1 }, (_, index) => ({ date: new Date(start + index * DAY_MS).toISOString().slice(0, 10), views: 0, starts: 0, finishes: 0 }));
     const days = new Map(daily.map(row => [row.date, row]));
@@ -555,7 +556,7 @@ export class Store {
     const insert = this.db.prepare('INSERT INTO outbox(id,event_id,webhook_id,target_url,next_at) VALUES(?,?,?,?,?)');
     for (const target of targets) insert.run(randomId(), id, target.id, target.target_url, this.now());
     // Native snapshots precede the current one-shot trigger; recurring viewer events are not recorded here.
-    if (targets.length && !['VIDEO_VIEWED', 'VIDEO_STARTED', 'VIDEO_FINISHED'].includes(event)) video.triggeredWebhooks = [...new Set([...video.triggeredWebhooks, event])];
+    if (!options.source && targets.length && !['VIDEO_VIEWED', 'VIDEO_STARTED', 'VIDEO_FINISHED'].includes(event)) video.triggeredWebhooks = [...new Set([...video.triggeredWebhooks, event])];
     this.db.prepare('UPDATE videos SET data=? WHERE id=?').run(JSON.stringify(video), video.id);
     return payload;
   }
@@ -696,11 +697,8 @@ export class Store {
     })();
   }
   private onlyMailOpenFirst(videoId: string): boolean {
-    const rows = this.db.prepare("SELECT payload FROM events WHERE video_id=? AND trigger='VIDEO_FIRST_STARTED'").all(videoId) as any[];
-    return rows.length > 0 && rows.every(row => {
-      if (row.payload == null) return false;
-      try { return JSON.parse(row.payload).source === 'mail_open'; } catch { return false; }
-    });
+    const rows = this.db.prepare("SELECT session FROM events WHERE video_id=? AND trigger='VIDEO_FIRST_STARTED'").all(videoId) as any[];
+    return rows.length > 0 && rows.every(row => row.session === 'mail_open');
   }
   trackMailOpen(shortId: string) {
     return this.db.transaction(() => {
@@ -708,8 +706,8 @@ export class Store {
       if (!video?.playbackId) return { accepted: false };
       if (this.db.prepare("SELECT 1 FROM events WHERE video_id=? AND trigger='VIDEO_STARTED' LIMIT 1").get(video.id)) return { accepted: false };
       const hosts = mailOpenWebhookHosts();
-      this.emit(video, 'VIDEO_STARTED', null, { source: 'mail_open', hosts });
-      if (!this.db.prepare("SELECT 1 FROM events WHERE video_id=? AND trigger='VIDEO_FIRST_STARTED' LIMIT 1").get(video.id)) this.emit(video, 'VIDEO_FIRST_STARTED', null, { source: 'mail_open', hosts });
+      this.emit(video, 'VIDEO_STARTED', 'mail_open', { source: 'mail_open', hosts });
+      if (!this.db.prepare("SELECT 1 FROM events WHERE video_id=? AND trigger='VIDEO_FIRST_STARTED' LIMIT 1").get(video.id)) this.emit(video, 'VIDEO_FIRST_STARTED', 'mail_open', { source: 'mail_open', hosts });
       return { accepted: true };
     })();
   }

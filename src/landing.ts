@@ -7,6 +7,23 @@ export const MUX_PLAYER_URL = `https://cdn.jsdelivr.net/npm/@mux/mux-player@${MU
 
 const botWords = readFileSync(new URL('./bot-user-agents.txt', import.meta.url), 'utf8').trim().split(/\r?\n/).map(s => s.toLowerCase());
 export const isBot = (ua: string) => !ua || botWords.some(word => ua.toLowerCase().includes(word));
+const outlookExempt = new Set(['microsoft office', 'microsoft outlook']);
+export const isThumbnailBot = (ua: string) => {
+  if (!ua) return true;
+  const lower = ua.toLowerCase();
+  // shortcut: Ob echte Outlook-Abrufe so aussehen, ist ungeprüft. Nach dem Deploy anhand der mail_open-Logzeile prüfen und die Regel bei Bedarf schärfen oder zurücknehmen.
+  if (lower.includes('microsoft outlook') && !botWords.some(word => !outlookExempt.has(word) && lower.includes(word))) return false;
+  return isBot(ua);
+};
+export function mailUaClass(ua: string): string {
+  const lower = ua.toLowerCase();
+  if (lower.includes('googleimageproxy')) return 'gmail-proxy';
+  if (lower.includes('yahoo')) return 'yahoo-proxy';
+  if (lower.includes('outlook')) return 'outlook';
+  if (lower.includes('macintosh') || lower.includes('iphone') || lower.includes('ipad') || lower.includes('mac os')) return 'apple';
+  if (lower.includes('mozilla')) return 'browser';
+  return 'other';
+}
 export function secureEqual(a: string, b: string): boolean {
   const digest = (s: string) => createHmac('sha256', 'ac-video-auth-compare').update(s).digest();
   return timingSafeEqual(digest(a), digest(b));

@@ -149,8 +149,23 @@ test('platform import dry run shares v2 validation/dedupe/idempotency and change
   const scalarRequest = { importId: 'scalars', duplicateIdentifierField: 'key', videos: scalarRows };
   const scalarPreview = state.store.platformImport(id, { ...scalarRequest, dryRun: true }); assert.equal(scalarPreview.inserted, 7); assert.equal(scalarPreview.duplicates, 3);
   assert.deepEqual(state.store.platformImport(id, scalarRequest), scalarPreview);
-  for (const invalid of [{ videos: Array(2001).fill({}) }, { videos: [], dryRun: 'yes' }, { videos: [], dryRun: null }, { videos: [], queueAllVideosForRender: 'yes' }, { videos: [], importId: '' }, { videos: [], duplicateIdentifierField: 1 }]) assert.throws(() => state.store.platformImport(id, invalid), httpStatus(400));
+  for (const invalid of [{ videos: Array(2001).fill({}) }, { videos: [], dryRun: 'yes' }, { videos: [], dryRun: 1 }, { videos: [], queueAllVideosForRender: 'yes' }, { videos: [], importId: '' }, { videos: [], duplicateIdentifierField: 1 }]) assert.throws(() => state.store.platformImport(id, invalid), httpStatus(400));
   assert.throws(() => state.store.platformImport('missing', { videos: [] }), httpStatus(404));
+});
+
+test('platform import accepts string dryRun and treats null as real import', t => {
+  const state = setup(t); const { store, id } = state;
+  const row = (email: string) => ({ capture_url: 'https://example.invalid/', email });
+  for (const dryRun of ['true', ' TRUE ']) {
+    const preview = store.platformImport(id, { importId: `dry-${dryRun.trim()}`, dryRun, videos: [row('dry-string@example.invalid')] });
+    assert.equal(preview.inserted, 1); assert.equal(store.platformVideos(id).count, 0);
+  }
+  const falsy = store.platformImport(id, { importId: 'dry-false', dryRun: 'false', videos: [row('dry-string@example.invalid')] });
+  assert.equal(falsy.inserted, 1); assert.equal(store.platformVideos(id).count, 1);
+  const nulled = store.platformImport(id, { importId: 'dry-null', dryRun: null, videos: [row('dry-null@example.invalid')] });
+  assert.equal(nulled.inserted, 1); assert.equal(store.platformVideos(id).count, 2);
+  for (const dryRun of ['ja', 1, {}]) assert.throws(() => store.platformImport(id, { videos: [row('dry-bad@example.invalid')], dryRun }), httpStatus(400));
+  assert.equal(store.platformVideos(id).count, 2);
 });
 
 test('platform webhook projection masks credentials and keeps durable safe delivery history', t => {

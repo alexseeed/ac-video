@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Store, HttpError, MUX_GIF_PARAMS, maskUrl, dispatchEnabled } from './store.js';
+import { Store, HttpError, MUX_GIF_PARAMS, maskUrl, dispatchEnabled, normalizeDryRun } from './store.js';
 export { maskUrl };
 import { ensureDataDirectory, randomId, safeHttpUrl, validateCampaign, videoBaseUrl } from './model.js';
 import { cookies, isBot, landingPage, secureEqual, sign, statusPage } from './landing.js';
@@ -217,9 +217,9 @@ export function createApp(options: AppOptions) {
           }
           if (action.startsWith('videos/import') && method === 'POST') {
             const input = await body(req);
-            if (input.dryRun !== undefined && typeof input.dryRun !== 'boolean') throw new HttpError(400, { error: 'Invalid import request', variableIssues: null, duplicates: 0 });
-            const result = store.importVideos(campaignId, input, { legacy: action === 'videos/import', dryRun: input.dryRun === true });
-            return json(res, input.dryRun === true ? { ...result, dryRun: true } : result);
+            const dryRun = normalizeDryRun(input.dryRun);
+            const result = store.importVideos(campaignId, input, { legacy: action === 'videos/import', dryRun });
+            return json(res, dryRun ? { ...result, dryRun: true } : result);
           }
           if (action === 'webhooks') {
             if (method === 'POST') { const input = await body(req); delete input.id; return json(res, store.webhookPut(input, campaignId)); }

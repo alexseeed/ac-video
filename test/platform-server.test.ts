@@ -167,7 +167,16 @@ test('platform import shares v2 dedupe/idempotency and dry-run validation withou
   assert.deepEqual(await (await app.request(route('/import'), 'POST', payload)).json(), imported);
   const legacy = await (await app.request(`/api/public/v1/campaigns/${campaignId}/videos/import/v2`, 'POST', payload)).json(); assert.deepEqual(legacy, imported);
   assert.equal((app.store.db.prepare('SELECT count(*) n FROM videos').get() as any).n, 1);
-  for (const bad of [{ videos: Array(2001).fill(lead) }, { videos: [lead], dryRun: 'true' }, { videos: 'invalid' }, { videos: [lead], queueAllVideosForRender: 'true' }]) {
+  const strDry = await app.request(route('/import'), 'POST', { importId: 'platform-str-dry', videos: [{ ...lead, email: 'string-dry@example.invalid' }], dryRun: ' TRUE ' });
+  assert.equal(strDry.status, 200); assert.equal((await strDry.json()).inserted, 1);
+  assert.equal((app.store.db.prepare('SELECT count(*) n FROM videos').get() as any).n, 1);
+  const strReal = await app.request(route('/import'), 'POST', { importId: 'platform-str-real', videos: [{ ...lead, email: 'string-real@example.invalid' }], dryRun: 'false' });
+  assert.equal(strReal.status, 200); assert.equal((await strReal.json()).inserted, 1);
+  assert.equal((app.store.db.prepare('SELECT count(*) n FROM videos').get() as any).n, 2);
+  const nullReal = await app.request(route('/import'), 'POST', { importId: 'platform-null-real', videos: [{ ...lead, email: 'null-real@example.invalid' }], dryRun: null });
+  assert.equal(nullReal.status, 200); assert.equal((await nullReal.json()).inserted, 1);
+  assert.equal((app.store.db.prepare('SELECT count(*) n FROM videos').get() as any).n, 3);
+  for (const bad of [{ videos: Array(2001).fill(lead) }, { videos: [lead], dryRun: 'ja' }, { videos: [lead], dryRun: 1 }, { videos: 'invalid' }, { videos: [lead], queueAllVideosForRender: 'true' }]) {
     assert.equal((await app.request(route('/import'), 'POST', bad)).status, 400);
   }
   assert.equal((await app.request(route('/import'), 'POST', '{')).status, 400);

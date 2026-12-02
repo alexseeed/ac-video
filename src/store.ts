@@ -19,6 +19,16 @@ export const deferredRetryCampaigns = () => new Set((process.env.DEFERRED_RETRY_
 const DAY_MS = 24 * 60 * 60_000;
 const object = (value: any): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+export function normalizeDryRun(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) return false;
+  if (value === true) return true;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true') return true;
+    if (normalized === 'false') return false;
+  }
+  throw new HttpError(400, { error: 'Invalid import request', variableIssues: null, duplicates: 0 });
+}
 const VIDEO_METADATA = ['originalData', 'originalRow', 'originalRowIndex', 'originalUid'];
 const withoutVideoMetadata = (variables: Record<string, any>) => Object.fromEntries(Object.entries(variables).filter(([key]) => !VIDEO_METADATA.includes(key)));
 export function maskUrl(value: string): string {
@@ -353,8 +363,8 @@ export class Store {
     return video;
   }
   platformImport(campaignId: string, body: any) {
-    if (!object(body) || !Array.isArray(body.videos) || body.videos.length > 2000 || (body.dryRun !== undefined && typeof body.dryRun !== 'boolean')) throw new HttpError(400, { error: 'Invalid import request', variableIssues: null, duplicates: 0 });
-    return this.importVideos(campaignId, body, { dryRun: body.dryRun === true });
+    if (!object(body) || !Array.isArray(body.videos) || body.videos.length > 2000) throw new HttpError(400, { error: 'Invalid import request', variableIssues: null, duplicates: 0 });
+    return this.importVideos(campaignId, body, { dryRun: normalizeDryRun(body.dryRun) });
   }
   importVideos(campaignId: string, body: any, options?: { legacy?: boolean; dryRun?: boolean }) {
     const campaign = this.campaign(campaignId);

@@ -284,3 +284,34 @@ test('public import dry-run previews without writes; same importId without dryRu
   assert.equal(count('videos'), 2);
   assert.equal((await post(legacy, { dryRun: 'ja', videos })).status, 400);
 });
+
+test('public import accepts string dryRun; "false" and null import for real', async t => {
+  const app = await setup(t); const id = campaignFixture().id;
+  const auth = { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' };
+  const videos = [{ capture_url: 'https://muster-a.example/', originalUid: 'str-a' }];
+  const count = (table: string) => (app.store.db.prepare(`SELECT count(*) n FROM ${table}`).get() as any).n;
+  const post = (path: string, payload: unknown) => app.request(path, { method: 'POST', headers: auth, body: JSON.stringify(payload) });
+  const route = `/api/public/v1/campaigns/${id}/videos/import/v2`;
+  for (const dryRun of ['true', ' TRUE ']) {
+    const preview = await post(route, { importId: `dry-str-${dryRun.trim()}`, dryRun, videos });
+    assert.equal(preview.status, 200);
+    assert.deepEqual(await preview.json(), { importId: `dry-str-${dryRun.trim()}`, inserted: 1, upserted: 0, duplicates: 0, invalidRows: 0, variableIssues: null, testVideoQueued: false, dryRun: true });
+    assert.equal(count('videos'), 0); assert.equal(count('events'), 0); assert.equal(count('imports'), 0);
+  }
+  const real = await post(route, { importId: 'dry-str-false', dryRun: 'false', videos });
+  assert.equal(real.status, 200);
+  const imported = await real.json(); assert.equal(imported.inserted, 1); assert.equal('dryRun' in imported, false);
+  assert.equal(count('videos'), 1); assert.equal(count('imports'), 1);
+  const nulled = await post(route, { importId: 'dry-str-null', dryRun: null, videos: [{ capture_url: 'https://muster-a.example/', originalUid: 'str-b' }] });
+  assert.equal(nulled.status, 200); assert.equal((await nulled.json()).inserted, 1);
+  assert.equal(count('videos'), 2);
+  assert.equal((await post(route, { dryRun: 'ja', videos })).status, 400);
+  assert.equal(count('videos'), 2);
+  const legacy = `/api/public/v1/campaigns/${id}/videos/import`;
+  const legacyPreview = await post(legacy, { importId: 'dry-str-legacy', dryRun: 'True', videos });
+  assert.equal(legacyPreview.status, 200); assert.equal((await legacyPreview.json()).dryRun, true);
+  assert.equal(count('videos'), 2);
+  const legacyReal = await post(legacy, { importId: 'dry-str-legacy-false', dryRun: 'FALSE', videos: [{ capture_url: 'https://muster-a.example/', originalUid: 'str-c' }] });
+  assert.equal(legacyReal.status, 200); assert.equal((await legacyReal.json()).inserted, 1);
+  assert.equal(count('videos'), 3);
+});

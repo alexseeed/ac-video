@@ -1,3 +1,5 @@
 [
-  {"host": "video.getmailfly.de", "redirect": "https://www.mailfly.de/", "kunde": "Mailfly"}
+  {"host": "video.getmailfly.de", "redirect": "https://www.mailfly.de/", "kunde": "Mailfly"},
+  {"host": "video.wedevmail.de", "redirect": "https://deli-consulting.com/", "kunde": "WeDev IT"},
+  {"host": "video.getdennisdominguez.de", "redirect": "https://www.dennisdominguez.de/", "kunde": "DEDO Media (Dennis Dominguez)"}
 ]

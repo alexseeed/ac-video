@@ -304,6 +304,7 @@ export class Screenshotter {
     ensureDataDirectory(path.dirname(path.resolve(output)));
     const host = new URL(url).hostname;
     // The amazon interval waits before the capture deadline and the screenshot slot.
+    // shortcut: cold browser start or busy screenshot slots shift the HTTP arrival gap slightly; wait past getBrowser() when arrivals must be exact.
     if (isAmazonHost(host)) await acquireAmazonSlot(this.dataDir);
     return await this.queue.run(async () => {
       const browser = await this.getBrowser();

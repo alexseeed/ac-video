@@ -7,9 +7,9 @@ import { mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
-import { acquireAmazonSlot, amazonBlockReason, amazonMinIntervalMs, isAmazonHost } from '../src/amazon.js';
-import { Screenshotter } from '../src/render.js';
+import { chromium, type Page } from 'playwright';
+import { acquireAmazonSlot, amazonBlockReason, amazonMinIntervalMs, amazonPageReason, isAmazonHost } from '../src/amazon.js';
+import { chromiumExecutable, Screenshotter } from '../src/render.js';
 import { Store } from '../src/store.js';
 import { DEFAULT_DATA_DIR, type Campaign } from '../src/model.js';
 import { requireEnv, testDir } from './helpers.js';
@@ -18,18 +18,24 @@ const FIXTURES = path.dirname(fileURLToPath(import.meta.url)) + '/fixtures/amazo
 const REPO = fileURLToPath(new URL('..', import.meta.url));
 const CHILD = fileURLToPath(new URL('./amazon-slot-child.ts', import.meta.url));
 
-async function reasonFor(fixture: string, host: string, status: number): Promise<string | undefined> {
-  const browser = await chromium.launch();
+async function withTestPage<T>(html: string, use: (page: Page) => Promise<T>): Promise<T> {
+  const browser = await chromium.launch({ executablePath: await chromiumExecutable() });
   try {
-    const page = await (await browser.newContext()).newPage();
-    await page.setContent(await readFile(path.join(FIXTURES, fixture), 'utf8'), { waitUntil: 'domcontentloaded' });
-    return await amazonBlockReason(host, status, page);
+    const context = await browser.newContext();
+    await context.route('**/*', route => route.abort());
+    const page = await context.newPage();
+    await page.setContent(html, { waitUntil: 'domcontentloaded' });
+    return await use(page);
   } finally { await browser.close(); }
 }
 
+async function reasonFor(fixture: string, host: string, status: number): Promise<string | undefined> {
+  return await withTestPage(await readFile(path.join(FIXTURES, fixture), 'utf8'), page => amazonBlockReason(host, status, page));
+}
+
 test('isAmazonHost matches amazon stores only', () => {
-  for (const host of ['www.amazon.de', 'amazon.de', 'amazon.co.uk', 'www.amazon.co.uk', 'AMAZON.DE', 'smile.amazon.de', 'amazon.com', 'www.amazon.com']) assert.equal(isAmazonHost(host), true, host);
-  for (const host of ['example.com', 'notamazon.de', 'myamazon.de', 'www.amazon.de.evil.com', '127.0.0.1']) assert.equal(isAmazonHost(host), false, host);
+  for (const host of ['www.amazon.de', 'amazon.de', 'amazon.co.uk', 'www.amazon.co.uk', 'AMAZON.DE', 'smile.amazon.de', 'amazon.com', 'www.amazon.com', 'amazon.co.jp', 'amazon.com.tr', 'amazon.com.au', 'amazon.com.br', 'amazon.com.mx', 'amazon.ca']) assert.equal(isAmazonHost(host), true, host);
+  for (const host of ['example.com', 'notamazon.de', 'myamazon.de', 'www.amazon.de.evil.com', '127.0.0.1', 'amazon.evil.com', 'amazon.agentur.de']) assert.equal(isAmazonHost(host), false, host);
 });
 
 test('amazon captcha fixture is detected, other hosts are not', async t => {
@@ -43,6 +49,13 @@ test('amazon sorry fixture maps 503 and 429 to http status, 200 to sorry', async
   assert.equal(await reasonFor('amazon-tut-uns-leid-503.html', 'www.amazon.de', 503), 'amazon_http_503');
   assert.equal(await reasonFor('amazon-tut-uns-leid-503.html', 'www.amazon.de', 429), 'amazon_http_429');
   assert.equal(await reasonFor('amazon-tut-uns-leid-503.html', 'www.amazon.de', 200), 'amazon_sorry');
+});
+
+test('amazon sorry is detected via title or short body text, but not in long pages', async t => {
+  if (!requireEnv(t, 'chromium')) return;
+  assert.equal(await withTestPage('<html><head><title>Robot Check</title></head><body><p>Continue shopping</p></body></html>', amazonPageReason), 'amazon_sorry');
+  assert.equal(await withTestPage('<html><head><title>Shop</title></head><body><p>Sorry, something went wrong</p></body></html>', amazonPageReason), 'amazon_sorry');
+  assert.equal(await withTestPage(`<html><head><title>Shop</title></head><body><p>${'x'.repeat(3000)} sorry</p></body></html>`, amazonPageReason), undefined);
 });
 
 test('real amazon product page is not blocked despite hidden sorry texts', async t => {
@@ -63,6 +76,10 @@ test('amazonMinIntervalMs defaults to 60s and ignores invalid values', t => {
   }
 });
 
+// amazon.ca is not on Chromium's HSTS preload list (www.amazon.de is), so plain http reaches the test server;
+// everything outside localhost stays offline so fixture assets never hit the real network.
+const TEST_RESOLVER_RULES = 'MAP amazon.ca 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1';
+
 async function amazonServer(t: any, handler: (url: string | undefined) => { status: number; body: string }): Promise<{ port: number; requests: { at: number; url: string }[] }> {
   const requests: { at: number; url: string }[] = [];
   const server = createServer((_request, response) => {
@@ -74,8 +91,7 @@ async function amazonServer(t: any, handler: (url: string | undefined) => { stat
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
   const before = process.env.CHROMIUM_HOST_RESOLVER_RULES;
-  // amazon.ca is not on Chromium's HSTS preload list (www.amazon.de is), so plain http reaches the test server.
-  process.env.CHROMIUM_HOST_RESOLVER_RULES = 'MAP amazon.ca 127.0.0.1';
+  process.env.CHROMIUM_HOST_RESOLVER_RULES = TEST_RESOLVER_RULES;
   t.after(() => { if (before === undefined) delete process.env.CHROMIUM_HOST_RESOLVER_RULES; else process.env.CHROMIUM_HOST_RESOLVER_RULES = before; });
   return { port: (server.address() as { port: number }).port, requests };
 }
@@ -83,7 +99,6 @@ async function amazonServer(t: any, handler: (url: string | undefined) => { stat
 test('capture with amazon host and status 503 fails blocked, not unreachable', async t => {
   if (!requireEnv(t, 'chromium')) return;
   const dir = testDir('amazon-503');
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const sorry = await readFile(path.join(FIXTURES, 'amazon-tut-uns-leid-503.html'), 'utf8');
   const plain = createServer((_request, response) => { response.writeHead(503, { 'content-type': 'text/html' }); response.end(sorry); });
   await new Promise<void>(resolve => plain.listen(0, '127.0.0.1', resolve));
@@ -92,11 +107,12 @@ test('capture with amazon host and status 503 fails blocked, not unreachable', a
   await new Promise<void>(resolve => blocked.listen(0, '127.0.0.1', resolve));
   t.after(() => blocked.close());
   const before = process.env.CHROMIUM_HOST_RESOLVER_RULES;
-  // amazon.ca is not on Chromium's HSTS preload list (www.amazon.de is), so plain http reaches the test server.
-  process.env.CHROMIUM_HOST_RESOLVER_RULES = 'MAP amazon.ca 127.0.0.1';
+  process.env.CHROMIUM_HOST_RESOLVER_RULES = TEST_RESOLVER_RULES;
   t.after(() => { if (before === undefined) delete process.env.CHROMIUM_HOST_RESOLVER_RULES; else process.env.CHROMIUM_HOST_RESOLVER_RULES = before; });
   const screenshotter = new Screenshotter(dir, 1, 30_000);
   t.after(() => screenshotter.close());
+  // Shut the browser down before deleting its profile directory.
+  t.after(() => rm(dir, { recursive: true, force: true }));
   const plainPort = (plain.address() as { port: number }).port, blockedPort = (blocked.address() as { port: number }).port;
   await assert.rejects(screenshotter.capture(`http://127.0.0.1:${plainPort}`, path.join(dir, 'plain.png')), (error: any) => error.reason === 'website_unreachable');
   await assert.rejects(screenshotter.capture(`http://amazon.ca:${blockedPort}`, path.join(dir, 'blocked.png')),
@@ -106,11 +122,12 @@ test('capture with amazon host and status 503 fails blocked, not unreachable', a
 test('capture with amazon host and captcha page fails blocked', async t => {
   if (!requireEnv(t, 'chromium')) return;
   const dir = testDir('amazon-captcha');
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const captcha = await readFile(path.join(FIXTURES, 'amazon-captcha-200.html'), 'utf8');
   const { port } = await amazonServer(t, () => ({ status: 200, body: captcha }));
   const screenshotter = new Screenshotter(dir, 1, 30_000);
   t.after(() => screenshotter.close());
+  // Shut the browser down before deleting its profile directory.
+  t.after(() => rm(dir, { recursive: true, force: true }));
   await assert.rejects(screenshotter.capture(`http://amazon.ca:${port}`, path.join(dir, 'captcha.png')),
     (error: any) => error.reason === 'website_blocked' && error.detail === 'amazon_captcha');
 });
@@ -121,16 +138,19 @@ test('two amazon captures stay an interval apart, measured at the server', async
   process.env.AMAZON_MIN_INTERVAL_MS = '300';
   t.after(() => { if (before === undefined) delete process.env.AMAZON_MIN_INTERVAL_MS; else process.env.AMAZON_MIN_INTERVAL_MS = before; });
   const dir = testDir('amazon-throttle');
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const sorry = await readFile(path.join(FIXTURES, 'amazon-tut-uns-leid-503.html'), 'utf8');
   const { port, requests } = await amazonServer(t, () => ({ status: 503, body: sorry }));
   const screenshotter = new Screenshotter(dir, 1, 30_000);
   t.after(() => screenshotter.close());
+  // Shut the browser down before deleting its profile directory.
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  // A cold browser reaches the server ~150-250 ms after its slot; warm it up so the gap measures slots, not startup.
+  await assert.rejects(screenshotter.capture(`http://127.0.0.1:${port}/warmup`, path.join(dir, 'warmup.png')), (error: any) => error.reason === 'website_unreachable');
   await assert.rejects(screenshotter.capture(`http://amazon.ca:${port}/a`, path.join(dir, 'a.png')), (error: any) => error.reason === 'website_blocked');
   await assert.rejects(screenshotter.capture(`http://amazon.ca:${port}/b`, path.join(dir, 'b.png')), (error: any) => error.reason === 'website_blocked');
   const first = requests.find(entry => entry.url === '/a')!.at, second = requests.find(entry => entry.url === '/b')!.at;
   // Slots are exactly 300 ms apart; arrivals add navigation jitter, larger when the machine renders videos.
-  assert.ok(second - first >= 200, `gap ${second - first}ms is below the 300ms interval`);
+  assert.ok(second - first >= 250, `gap ${second - first}ms is below the 300ms interval`);
 });
 
 test('non-amazon capture ignores a fresh amazon stamp', async t => {
@@ -139,7 +159,6 @@ test('non-amazon capture ignores a fresh amazon stamp', async t => {
   process.env.AMAZON_MIN_INTERVAL_MS = '60000';
   t.after(() => { if (before === undefined) delete process.env.AMAZON_MIN_INTERVAL_MS; else process.env.AMAZON_MIN_INTERVAL_MS = before; });
   const dir = testDir('amazon-nonthrottled');
-  t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(path.join(dir, 'locks'), { recursive: true });
   await writeFile(path.join(dir, 'locks', 'amazon-last-navigation'), String(Date.now()));
   const server = createServer((_request, response) => {
@@ -150,9 +169,36 @@ test('non-amazon capture ignores a fresh amazon stamp', async t => {
   t.after(() => server.close());
   const screenshotter = new Screenshotter(dir, 1, 120_000);
   t.after(() => screenshotter.close());
+  // Shut the browser down before deleting its profile directory.
+  t.after(() => rm(dir, { recursive: true, force: true }));
   const started = Date.now();
   await screenshotter.capture(`http://127.0.0.1:${(server.address() as { port: number }).port}`, path.join(dir, 'page.png'));
   assert.ok(Date.now() - started < 60_000, 'a non-amazon capture must not wait for the amazon interval');
+});
+
+test('a non-amazon capture does not wait for a throttled amazon slot', async t => {
+  if (!requireEnv(t, 'chromium')) return;
+  const before = process.env.AMAZON_MIN_INTERVAL_MS;
+  process.env.AMAZON_MIN_INTERVAL_MS = '10000';
+  t.after(() => { if (before === undefined) delete process.env.AMAZON_MIN_INTERVAL_MS; else process.env.AMAZON_MIN_INTERVAL_MS = before; });
+  const dir = testDir('amazon-parallel');
+  const sorry = await readFile(path.join(FIXTURES, 'amazon-tut-uns-leid-503.html'), 'utf8');
+  const { port } = await amazonServer(t, () => ({ status: 503, body: sorry }));
+  const screenshotter = new Screenshotter(dir, 1, 30_000);
+  t.after(() => screenshotter.close());
+  // Shut the browser down before deleting its profile directory.
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  // Warm up the browser so the non-amazon capture finishes well within the amazon wait.
+  await assert.rejects(screenshotter.capture(`http://127.0.0.1:${port}/warmup`, path.join(dir, 'warmup.png')), (error: any) => error.reason === 'website_unreachable');
+  await mkdir(path.join(dir, 'locks'), { recursive: true });
+  await writeFile(path.join(dir, 'locks', 'amazon-last-navigation'), String(Date.now()));
+  const finished: string[] = [];
+  const amazonStart = Date.now();
+  const amazon = screenshotter.capture(`http://amazon.ca:${port}/a`, path.join(dir, 'a.png')).then(() => finished.push('amazon'), () => finished.push('amazon'));
+  await assert.rejects(screenshotter.capture(`http://127.0.0.1:${port}/plain`, path.join(dir, 'plain.png')), (error: any) => error.reason === 'website_unreachable');
+  assert.deepEqual(finished, [], 'the throttled amazon capture finished before the non-amazon capture');
+  await amazon;
+  assert.ok(Date.now() - amazonStart >= 9000, 'the amazon capture was not throttled, the test proves nothing');
 });
 
 const START = '2026-11-28T10:00:00.000Z';
@@ -226,7 +272,7 @@ test('in-process slots stay an interval apart', async t => {
     const times: number[] = [];
     for (let i = 0; i < 3; i++) { await acquireAmazonSlot(dir, 300); times.push(Date.now()); }
     // Slots are exactly 300 ms apart; returns add timer jitter, larger when the machine renders videos.
-    assert.ok(times[1] - times[0] >= 200 && times[2] - times[1] >= 200, `slots ${times} are too close`);
+    assert.ok(times[1] - times[0] >= 250 && times[2] - times[1] >= 250, `slots ${times} are too close`);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -240,7 +286,7 @@ test('two processes share amazon slots without collision', async t => {
     const times = [...first, ...second].sort((a, b) => a - b);
     assert.equal(times.length, 6);
     // Slots are exactly 300 ms apart; returns add timer jitter, larger when the machine renders videos.
-    for (let i = 1; i < times.length; i++) assert.ok(times[i] - times[i - 1] >= 200, `slots ${times} collide`);
+    for (let i = 1; i < times.length; i++) assert.ok(times[i] - times[i - 1] >= 250, `slots ${times} collide`);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 

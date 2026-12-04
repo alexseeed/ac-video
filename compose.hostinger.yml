@@ -18,7 +18,7 @@ services:
       - /opt/ac-video/data:/opt/ac-video/data
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=16m
+      - /tmp:rw,noexec,nosuid,size=256m
     cap_drop:
       - ALL
     security_opt:

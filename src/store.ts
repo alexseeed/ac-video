@@ -681,7 +681,7 @@ export class Store {
       let status = row.attempts >= 3 ? 'failed' : 'queued';
       if (status === 'failed' && this.shouldDefer(video, reason)) { status = 'deferred'; video.deferredAt = new Date(this.now()).toISOString(); }
       video.status = status;
-      if (reason === 'website_unreachable' && status === 'queued') video.retryAt = new Date(this.now() + UNREACHABLE_BACKOFF_MS[row.attempts - 1]).toISOString();
+      if ((reason === 'website_unreachable' || reason === 'website_blocked') && status === 'queued') video.retryAt = new Date(this.now() + UNREACHABLE_BACKOFF_MS[row.attempts - 1]).toISOString();
       this.db.prepare('UPDATE videos SET status=?,data=?,lease_until=NULL,lease_token=NULL WHERE id=?').run(status, JSON.stringify(video), id);
       if (reason === 'website_unreachable' && status === 'failed' && !this.db.prepare("SELECT 1 FROM events WHERE video_id=? AND trigger='VIDEO_UNRENDERABLE'").get(id)) this.emit(video, 'VIDEO_UNRENDERABLE');
       return { success: true, status };

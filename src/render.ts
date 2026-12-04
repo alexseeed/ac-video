@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { domainToUnicode, fileURLToPath } from 'node:url';
 import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'playwright';
+import { acquireAmazonSlot, amazonPageReason, amazonStatusReason, isAmazonHost } from './amazon.js';
 import { DEFAULT_DATA_DIR, type Campaign, ensureDataDirectory, safeHttpUrl, validateCampaign } from './model.js';
 
 const FFMPEG = ['-hide_banner', '-nostdin', '-y', '-loglevel', 'warning'];
@@ -301,6 +302,9 @@ export class Screenshotter {
   async capture(url: string, output: string): Promise<ScreenshotCapture> {
     if (!safeHttpUrl(url)) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'invalid_url' });
     ensureDataDirectory(path.dirname(path.resolve(output)));
+    const host = new URL(url).hostname;
+    // The amazon interval waits before the capture deadline and the screenshot slot.
+    if (isAmazonHost(host)) await acquireAmazonSlot(this.dataDir);
     return await this.queue.run(async () => {
       const browser = await this.getBrowser();
       // Some sites answer the default HeadlessChrome user agent with an empty body.
@@ -324,11 +328,17 @@ export class Screenshotter {
           if (/net::ERR_(NAME_NOT_RESOLVED|CONNECTION_\w+|ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|INTERNET_DISCONNECTED|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|EMPTY_RESPONSE|INVALID_RESPONSE|SSL_\w+|CERT_\w+)\b/.test(error.message)) throw new RenderError('website_unreachable', { stage: 'capture', detail: error.message });
           throw new RenderError('render_failed', { stage: 'capture', detail: error.message });
         });
+        const amazonStatus = amazonStatusReason(host, response?.status());
+        if (amazonStatus) throw new RenderError('website_blocked', { stage: 'capture', detail: amazonStatus });
         if (!response || response.status() >= 400) throw new RenderError('website_unreachable', { stage: 'capture', detail: !response ? 'no_response' : `http_${response.status()}` });
         await dismissGoogleConsent(page, url, remaining);
         // Hanging trackers or huge images delay the load event for tens of seconds; capture anyway after a short grace period.
         // shortcut: images still loading after this wait are missing from the capture; adjust the limit when samples show it.
         try { await page.waitForLoadState('load', { timeout: Math.min(15_000, this.timeoutMs * 0.4, remaining()) }); } catch { remaining(); }
+        if (isAmazonHost(host)) {
+          const amazonPage = await amazonPageReason(page);
+          if (amazonPage) throw new RenderError('website_blocked', { stage: 'capture', detail: amazonPage });
+        }
         await page.addStyleTag({ content: CMP_CSS });
         await page.evaluate(timeout => Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, timeout))]), Math.min(1500, remaining()));
         // Blank pages answer HTTP 200 with an empty body; fail them instead of rendering a white video.

@@ -434,3 +434,10 @@ test('90-day cleanup removes terminal outbox copies and old payloads, retaining 
   assert.equal((state.store.db.prepare("SELECT count(*) n FROM events WHERE trigger='VIDEO_FIRST_VIEWED'").get() as any).n, 1);
   assert.equal((state.store.db.prepare('SELECT count(*) n FROM events WHERE payload IS NULL').get() as any).n, 5);
 });
+test('store init creates the campaign listing index used by ORDER BY created_ms', t => {
+  const { store } = setup(t);
+  const index: any = store.db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='videos_campaign_created'").get();
+  assert.match(index?.sql ?? '', /ON videos\s*\(\s*campaign_id\s*,\s*created_ms\s*,\s*id\s*\)/);
+  const plan = store.db.prepare("EXPLAIN QUERY PLAN SELECT id FROM videos WHERE campaign_id=? ORDER BY created_ms, id LIMIT 100 OFFSET 6626").all('x') as any[];
+  assert.ok(plan.some(row => /videos_campaign_created/.test(row.detail)) && !plan.some(row => /TEMP B-TREE/.test(row.detail)), JSON.stringify(plan));
+});

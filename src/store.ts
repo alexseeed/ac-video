@@ -60,6 +60,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, short_id TEXT UNIQUE NOT NULL, campaign_id TEXT NOT NULL REFERENCES campaigns(id), data TEXT NOT NULL,
         status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, lease_until INTEGER, lease_token TEXT, created_ms INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS videos_queue ON videos(status, created_ms);
+      -- Campaign listings sort by created_ms,id; without this index large offsets spill a temp sort into the small /tmp tmpfs.
+      CREATE INDEX IF NOT EXISTS videos_campaign_created ON videos(campaign_id, created_ms, id);
       CREATE TABLE IF NOT EXISTS video_identifiers (campaign_id TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL, video_id TEXT NOT NULL REFERENCES videos(id), PRIMARY KEY(campaign_id, field, value));
       CREATE INDEX IF NOT EXISTS identifiers_video ON video_identifiers(video_id);
       CREATE TABLE IF NOT EXISTS imports (campaign_id TEXT NOT NULL REFERENCES campaigns(id), import_id TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(campaign_id, import_id));

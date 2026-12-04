@@ -1,0 +1,35 @@
+<!doctype html>
+<!-- Generische Variante von shadow-consent.html: gleicher Aufbau (fixed 0x0-Host,
+     offenes Shadow-Root, fixed Wrapper 1920x0, fixed Dialog 640x290 mittig),
+     aber neutraler Tag-Name ohne CMP-Selektor. Prüft den allgemeinen Weg
+     (Host-Markierung + Inline-Style im Shadow-Root), nicht den Selektor. -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Shop</title>
+<style>
+  body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}
+  header{position:fixed;top:0;left:0;width:100%;height:80px;background:#0000ff;color:#fff}
+  main{padding:100px 20px}
+  .tile{position:absolute;left:500px;top:500px;width:100px;height:100px;background:#000}
+</style></head>
+<body>
+<header>Platzhalter-Header</header>
+<main><h1>Platzhalter-Titel</h1><p>Platzhalter-Text mit genug Inhalt für den Blank-Check.</p></main>
+<div class="tile"></div>
+<script>
+  window.addEventListener('load', () => {
+    setTimeout(() => {
+      fetch('/__ping?name=shadow-consent-generic.html');
+      const host = document.createElement('x-consent-root');
+      host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647';
+      const shadow = host.attachShadow({ mode: 'open' });
+      const wrapper = document.createElement('div');
+      wrapper.style.cssText = 'position:fixed;left:0;right:0;bottom:0;height:0;z-index:99999999';
+      const dialog = document.createElement('div');
+      dialog.style.cssText = 'position:fixed;left:640px;top:395px;width:640px;height:290px;z-index:99999999;background:#111;color:#fff';
+      dialog.innerHTML = '<h2>Platzhalter-Einwilligung</h2><p>Platzhalter-Text zur Cookie-Zustimmung.</p><button>Platzhalter ablehnen</button><button>Platzhalter akzeptieren</button>';
+      wrapper.appendChild(dialog);
+      shadow.appendChild(wrapper);
+      document.body.appendChild(host);
+    }, 500);
+  });
+</script>
+</body></html>

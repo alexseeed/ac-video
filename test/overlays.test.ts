@@ -29,6 +29,8 @@ const cases: { fixture: string; dark: [number, number][]; light: [number, number
   { fixture: 'shopify-chat.html', dark: [[550, 550]], light: [[1840, 940]] },
   { fixture: 'modal-backdrop.html', dark: [[950, 550]], light: [[100, 900], [750, 450]] },
   { fixture: 'present-from-load.html', dark: [[550, 550]], light: [[100, 900]] },
+  { fixture: 'shadow-consent.html', dark: [[550, 550]], light: [[960, 540]] },
+  { fixture: 'shadow-consent-generic.html', dark: [[550, 550]], light: [[960, 540]] },
 ];
 
 for (const { fixture, dark, light } of cases) {

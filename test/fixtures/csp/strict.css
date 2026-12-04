@@ -1,0 +1,7 @@
+body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}
+main{padding:20px}
+.tile{position:absolute;left:500px;top:500px;width:100px;height:100px;background:#000}
+.panel{position:absolute;left:1400px;top:100px;width:400px;height:200px;background:#888}
+/* Absichtlich absolute statt fixed: Nur CMP_CSS blendet das Banner aus,
+   die Fixed-Overlay-Markierung aus O1 griffe bei fixed zusätzlich. */
+#onetrust-banner-sdk{position:absolute;left:0;top:900px;width:100%;height:120px;background:#000;color:#fff}

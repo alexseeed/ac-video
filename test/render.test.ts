@@ -384,6 +384,31 @@ test('captures end at content plus 80 px, within 1080 px and full height', async
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
+test('strict CSP pages capture with the CMP banner hidden', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
+  const dir = testDir('strict-csp');
+  const cspDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'csp');
+  const server = createServer(async (request, response) => {
+    if (request.url === '/strict.css') {
+      response.setHeader('content-type', 'text/css');
+      response.end(await readFile(path.join(cspDir, 'strict.css'), 'utf8'));
+      return;
+    }
+    response.setHeader('content-type', 'text/html');
+    response.setHeader('Content-Security-Policy', `style-src 'self'; script-src 'self'`);
+    response.end(await readFile(path.join(cspDir, 'strict.html'), 'utf8'));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const screenshotter = new Screenshotter(dir, 1, 120_000);
+  try {
+    const capture = await screenshotter.capture(`http://127.0.0.1:${(server.address() as { port: number }).port}`, path.join(dir, 'page.png'));
+    assert.ok(capture.recordedAt);
+    const pixels = await captureSamples(capture.path, [[550, 550], [960, 960]], path.join(dir, 'pixels.pgm'));
+    assert.ok(pixels[0] < 10, 'content tile paints, so the same-origin stylesheet applied under strict CSP');
+    assert.ok(pixels[1] > 245, 'the CMP banner zone shows page background');
+  } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
 test('explicit scroll preserves pauses and signed eased moves; omitted scroll retains phase1 behavior', () => {
   const campaign = campaignFixture(), page = campaign.pages[0];
   assert.equal(scrollExpression(page, 4), '(ih-oh)*min(t/4,1)');

@@ -1,0 +1,12 @@
+<!doctype html>
+<!-- Strenge CSP (style-src/script-src ohne 'unsafe-inline', Header setzt der Test):
+     kein Inline-Stil, kein Inline-Skript; alles Styling kommt aus strict.css. -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter mit strenger CSP</title>
+<link rel="stylesheet" href="/strict.css">
+</head>
+<body>
+<main><h1>Platzhalter-Titel</h1><p>Platzhalter-Text mit genug Inhalt für den Blank-Check.</p></main>
+<div class="tile"></div>
+<div class="panel"></div>
+<div id="onetrust-banner-sdk">Platzhalter-CMP-Banner</div>
+</body></html>

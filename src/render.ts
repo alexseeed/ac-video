@@ -103,7 +103,7 @@ export async function campaignCacheKey(campaign: Campaign, dir: string): Promise
 // These selectors only hide known consent layers; no consent is granted. Nothing is clicked except one "Reject all" on Google's own consent page (see dismissGoogleConsent).
 // Visible body overflow keeps height:100% pages painting below the fold instead of trapping them in a viewport-high scroll box.
 // shortcut: pages with their own inner scroll area under body overflow:hidden stay a still frame; revisit when samples show it.
-export const CMP_CSS = `#usercentrics-root,#usercentrics-cmp-ui,#CybotCookiebotDialog,#CybotCookiebotDialogBodyUnderlay,#BorlabsCookieBox,.borlabs-cookie,#onetrust-consent-sdk,#onetrust-banner-sdk,.onetrust-pc-dark-filter,.cmplz-cookiebanner,.cmplz-popup-overlay,.rcb-banner,.rcb-consent,.cky-consent-container,.cky-overlay,#cookie-law-info-bar,.cli-modal-backdrop,[data-cookiebanner],#CookiebotWidget{display:none!important;visibility:hidden!important}html{overflow:auto!important;scroll-behavior:auto!important}body{overflow:visible!important;scroll-behavior:auto!important}`;
+export const CMP_CSS = `#usercentrics-root,#usercentrics-cmp-ui,#CybotCookiebotDialog,#CybotCookiebotDialogBodyUnderlay,#BorlabsCookieBox,.borlabs-cookie,#onetrust-consent-sdk,#onetrust-banner-sdk,.onetrust-pc-dark-filter,.cmplz-cookiebanner,.cmplz-popup-overlay,.rcb-banner,.rcb-consent,.cky-consent-container,.cky-overlay,#cookie-law-info-bar,.cli-modal-backdrop,[data-cookiebanner],#CookiebotWidget,#shopify-pc__banner,.shopify-pc__banner__dialog,shopify-chat,[class*="Avada-Cookies"],.cc-window,.cc-banner,[class*="kl-private-reset-css"][role="dialog"],[class*="jdgm-popup-widget"]{display:none!important;visibility:hidden!important}html{overflow:auto!important;scroll-behavior:auto!important}body{overflow:visible!important;scroll-behavior:auto!important}`;
 
 export async function chromiumExecutable(): Promise<string | undefined> {
   if (process.env.CHROMIUM_EXECUTABLE) return process.env.CHROMIUM_EXECUTABLE;
@@ -395,6 +395,33 @@ export class Screenshotter {
             }
           }); }
         }
+        // Late shop overlays (timers, scroll triggers) appear after the first marking pass; mark them too, except the header.
+        // shortcut: overlays are hidden, never accepted or closed; revisit if a shop blocks first paint until consent.
+        await page.evaluate(() => {
+          const headerAncestors = new Set<Element>();
+          for (const header of document.querySelectorAll('[data-ac-video-header]')) for (let node = header.parentElement; node; node = node.parentElement) headerAncestors.add(node);
+          const fixedContext = new Set<Element>();
+          const roots: { root: Document | ShadowRoot; inFixed: boolean }[] = [{ root: document, inFixed: false }];
+          for (let i = 0; i < roots.length; i++) {
+            const { root, inFixed } = roots[i];
+            for (const el of root.querySelectorAll<HTMLElement>('*')) {
+              const style = getComputedStyle(el);
+              const ownFixed = style.position === 'fixed';
+              const inFixedContext = inFixed || ownFixed || (el.parentElement !== null && fixedContext.has(el.parentElement));
+              if (inFixedContext) fixedContext.add(el);
+              if (el.shadowRoot) roots.push({ root: el.shadowRoot, inFixed: inFixedContext });
+              if (el === document.documentElement || el === document.body || el.closest('[data-ac-video-header]') || headerAncestors.has(el)) continue;
+              const rect = el.getBoundingClientRect();
+              if (rect.width === 0 || rect.height === 0 || style.visibility !== 'visible' || Number(style.opacity) <= 0) continue;
+              if (inFixedContext || ((style.position === 'absolute' || ownFixed) && Number.parseInt(style.zIndex, 10) >= 1000)) el.setAttribute('data-ac-video-fixed', '');
+            }
+          }
+          // Modal scroll locks and dimming only matter for the screenshot; the page is discarded afterwards.
+          for (const el of [document.documentElement, document.body]) {
+            el.style.removeProperty('overflow'); el.style.removeProperty('overflow-x'); el.style.removeProperty('overflow-y');
+            el.style.removeProperty('filter'); el.style.removeProperty('opacity');
+          }
+        });
         await page.addStyleTag({ content: '[data-ac-video-fixed]{visibility:hidden!important}' });
         await page.evaluate(() => window.scrollTo({ left: 0, top: 0, behavior: 'instant' }));
         await page.waitForTimeout(Math.min(50, remaining()));
@@ -414,7 +441,8 @@ export class Screenshotter {
               });
               inactivePanel = panels.length < 2 || panels[0] !== el || panels.some(panel => Number(getComputedStyle(panel).opacity) > 0);
             }
-            if (blocked.has(el.parentElement!) || el.matches(excluded) || ['fixed', 'sticky'].includes(style.position) || inactivePanel) {
+            // Overlays marked for hiding (including late absolute ones) must never be revealed.
+            if (blocked.has(el.parentElement!) || el.hasAttribute('data-ac-video-fixed') || el.matches(excluded) || ['fixed', 'sticky'].includes(style.position) || inactivePanel) {
               // Preserve invisibility inherited from a reveal parent that will become visible below.
               if (!blocked.has(el.parentElement!)) {
                 if (transparent.has(el)) el.style.setProperty('opacity', '0', 'important');

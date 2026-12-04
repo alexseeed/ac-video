@@ -1,0 +1,18 @@
+<!doctype html>
+<!-- Kontrolle: generisches Vollbild-Overlay, das schon beim ersten Markierungslauf
+     vorhanden ist. Muss auch ohne Änderung ausgeblendet sein (erster Lauf greift). -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Shop</title>
+<style>
+  body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}
+  header{position:fixed;top:0;left:0;width:100%;height:80px;background:#0000ff;color:#fff}
+  main{padding:100px 20px}
+  .tile{position:absolute;left:500px;top:500px;width:100px;height:100px;background:#000}
+  #early-veil{position:fixed;left:0;top:0;width:100%;height:100%;z-index:5000;background:rgba(0,0,0,0.8)}
+</style></head>
+<body>
+<header>Platzhalter-Header</header>
+<main><h1>Platzhalter-Titel</h1><p>Platzhalter-Text mit genug Inhalt für den Blank-Check.</p></main>
+<div class="tile"></div>
+<div id="early-veil"></div>
+<script>fetch('/__ping?name=present-from-load.html')</script>
+</body></html>

@@ -1,0 +1,39 @@
+<!doctype html>
+<!-- Klaviyo-Vollbild-Popup, aufgebaut aus .overlay-probe/shop-apis.de.json (Texte = Platzhalter).
+     Backdrop div.needsclick.kl-private-reset-css-Xuajs1[role=dialog][aria-modal=true], fixed, z 90000,
+     eingefügt erst 1 s nach load per Timer (wie das echte Klaviyo-Popup). -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Shop</title>
+<style>
+  body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}
+  header{position:fixed;top:0;left:0;width:100%;height:80px;background:#0000ff;color:#fff}
+  main{padding:100px 20px}
+  .tile{position:absolute;left:900px;top:500px;width:100px;height:100px;background:#000}
+</style></head>
+<body>
+<header>Platzhalter-Header</header>
+<main><h1>Platzhalter-Titel</h1><p>Platzhalter-Text mit genug Inhalt für den Blank-Check.</p></main>
+<div class="tile"></div>
+<script>
+  window.addEventListener('load', () => {
+    // Hält Netzwerk bis nach dem 1-s-Timer aktiv, damit der Shot sicher später liegt.
+    fetch('/slow-1500');
+    setTimeout(() => {
+      fetch('/__ping?name=klaviyo.html');
+      document.body.classList.add('klaviyo-prevent-body-scrolling');
+      document.body.style.overflow = 'hidden';
+      const backdrop = document.createElement('div');
+      backdrop.setAttribute('role', 'dialog');
+      backdrop.setAttribute('aria-modal', 'true');
+      backdrop.setAttribute('aria-label', 'POPUP Form');
+      backdrop.className = 'needsclick kl-private-reset-css-Xuajs1';
+      backdrop.style.cssText = 'display:flex;z-index:90000;position:fixed;left:0;top:0;width:100%;height:100%;justify-content:center;align-items:center;background-color:rgba(20,20,20,0.6)';
+      const box = document.createElement('div');
+      box.className = 'needsclick kl-private-reset-css-Xuajs1';
+      box.style.cssText = 'width:600px;height:400px;background:#fff;position:relative';
+      box.innerHTML = '<button aria-label="Close dialog" style="position:absolute;top:8px;right:8px;width:32px;height:32px">X</button><p>Platzhalter-Popup: Newsletter anmelden und Platzhalter-Rabatt erhalten.</p>';
+      backdrop.appendChild(box);
+      document.body.appendChild(backdrop);
+    }, 1000);
+  });
+</script>
+</body></html>

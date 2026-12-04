@@ -1,0 +1,35 @@
+<!doctype html>
+<!-- Shopify-Privacy-Dialog, aufgebaut aus .overlay-probe/pernoire.com.json (Texte = Platzhalter).
+     section#shopify-pc__banner.shopify-pc__banner__dialog[role=alertdialog], fixed, z 2000000.
+     Eingefügt nach der ersten Fixed-Markierung (MutationObserver), wie das echte async Banner. -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Shop</title>
+<style>
+  body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}
+  header{position:fixed;top:0;left:0;width:100%;height:80px;background:#0000ff;color:#fff}
+  main{padding:100px 20px}
+  .tile{position:absolute;left:500px;top:500px;width:100px;height:100px;background:#000}
+</style></head>
+<body>
+<header>Platzhalter-Header</header>
+<main><h1>Platzhalter-Titel</h1><p>Platzhalter-Text mit genug Inhalt für den Blank-Check.</p></main>
+<div class="tile"></div>
+<script>
+  let done = false;
+  function insert() {
+    if (done) return; done = true;
+    fetch('/__ping?name=shopify-privacy.html');
+    const banner = document.createElement('section');
+    banner.id = 'shopify-pc__banner';
+    banner.className = 'shopify-pc__banner__dialog';
+    banner.setAttribute('role', 'alertdialog');
+    banner.setAttribute('aria-modal', 'false');
+    banner.style.cssText = 'display:block;position:fixed;left:480px;top:837px;width:960px;height:243px;z-index:2000000;background:rgb(31,31,31);color:#fff';
+    banner.innerHTML = '<h2>Platzhalter-Einwilligung</h2><p>Platzhalter-Text zur Cookie-Zustimmung.</p><button>Platzhalter verwalten</button><button>Platzhalter akzeptieren</button><button>Platzhalter ablehnen</button>';
+    document.body.appendChild(banner);
+  }
+  new MutationObserver((_, obs) => {
+    if (document.querySelector('header[data-ac-video-fixed]')) { obs.disconnect(); setTimeout(insert, 100); }
+  }).observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['data-ac-video-fixed'] });
+  setTimeout(insert, 5000);
+</script>
+</body></html>

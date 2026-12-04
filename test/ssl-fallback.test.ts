@@ -161,7 +161,7 @@ function useResolverRules(t: { after: (fn: () => void) => void }) {
   t.after(() => { if (before === undefined) delete process.env.CHROMIUM_HOST_RESOLVER_RULES; else process.env.CHROMIUM_HOST_RESOLVER_RULES = before; });
 }
 function companyPage(title: string, body: string): string {
-  return `<!doctype html><title>${title}</title><style>body{margin:0;background:#fff;color:#000}</style><h1>${title}</h1><div>${body}</div><div style="width:100px;height:100px;background:#000"></div>`;
+  return `<!doctype html><title>${title}</title><style>body{margin:0;background:#fff;color:#000}</style><h1>${title}</h1><div>${body}</div><div style="width:100px;height:100px;background:#000"></div><div style="width:400px;height:200px;background:#888"></div>`;
 }
 
 test('an https TLS failure captures the same host over http and logs both hosts', async t => {

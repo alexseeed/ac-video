@@ -108,7 +108,7 @@ function consentPage(continueUrl: string, buttons: { name: string; label: string
 }
 
 function mapsTargetPage(): string {
-  return '<!doctype html><title>Muster Studio</title><style>body{margin:0;background:#fff;color:#000}</style><h1>Muster Studio</h1><div style="position:absolute;left:100px;top:350px;width:100px;height:100px;background:#000"></div>';
+  return '<!doctype html><title>Muster Studio</title><style>body{margin:0;background:#fff;color:#000}</style><h1>Muster Studio</h1><div style="position:absolute;left:100px;top:350px;width:100px;height:100px;background:#000"></div><div style="position:absolute;left:1400px;top:100px;width:400px;height:200px;background:#888"></div>';
 }
 
 async function sampleGray(file: string, x: number, y: number, output: string): Promise<number> {
@@ -383,7 +383,7 @@ test('a non-google page with a reject-all button gets no click', async t => {
     const url = new URL(request.url ?? '/', 'http://placeholder');
     if (url.pathname === '/click') { clicks.push(url.searchParams.get('name') ?? ''); response.end('ok'); return; }
     response.setHeader('content-type', 'text/html');
-    response.end('<!doctype html><h1>Muster Studio</h1><button onclick="fetch(\'/click?name=reject\')">Alle ablehnen</button><div style="width:100px;height:100px;background:#000"></div>');
+    response.end('<!doctype html><h1>Muster Studio</h1><button onclick="fetch(\'/click?name=reject\')">Alle ablehnen</button><div style="width:100px;height:100px;background:#000"></div><div style="width:400px;height:200px;background:#888"></div>');
   });
   const port = await listen(server);
   const screenshotter = new Screenshotter(dir, 1, 60_000);

@@ -62,6 +62,30 @@ export async function probe(file: string, stage?: RenderStage): Promise<any> {
   return JSON.parse(await mediaCommand(['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file], 'ffprobe', stage));
 }
 
+// First-screen main-color shares measured 04.12.2026: real pages 0.105-0.912 (minimal werbeagentur-profil.de 0.925), empty captures 0.985 (davidkrause) and 0.988 (black hero).
+// shortcut: white-empty pages (0.944) pass just below the threshold and gray gradients need an edge/detail measure; revisit when samples show it.
+export const NEAR_EMPTY_MAIN_COLOR_SHARE = 0.97;
+
+// Share of the top 75 % of the first screen in the most common gray bin (width 6) ± 1 bin; undefined when unreadable.
+export async function mainColorShare(file: string): Promise<number | undefined> {
+  const rawFile = file + '.share.bin';
+  try {
+    await mediaCommand([...FFMPEG, '-i', file, '-vf', 'scale=1920:-2,crop=1920:810:0:0,scale=256:108,format=gray', '-f', 'rawvideo', rawFile]);
+    const pixels = await readFile(rawFile);
+    if (pixels.length !== 256 * 108) return undefined;
+    const bins = new Array<number>(43).fill(0);
+    for (const value of pixels) bins[Math.floor(value / 6)]++;
+    const main = bins.indexOf(Math.max(...bins));
+    let count = 0;
+    for (let bin = Math.max(0, main - 1); bin <= Math.min(42, main + 1); bin++) count += bins[bin];
+    return count / pixels.length;
+  } catch {
+    return undefined;
+  } finally {
+    await rm(rawFile, { force: true });
+  }
+}
+
 export async function renderMailGif(video: string, output: string): Promise<void> {
   const overlay = fileURLToPath(new URL('./gif-play.png', import.meta.url));
   await mediaCommand([...FFMPEG, '-t', '10', '-i', video, '-i', overlay, '-filter_complex',
@@ -476,11 +500,25 @@ export class Screenshotter {
           }
         });
         const height = await page.evaluate(() => Math.max(1080, Math.min(8000, Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))));
-        await page.screenshot({ path: output, fullPage: true, clip: { x: 0, y: 0, width: 1920, height }, timeout: remaining() });
+        const takeScreenshot = () => page.screenshot({ path: output, fullPage: true, clip: { x: 0, y: 0, width: 1920, height }, timeout: remaining() });
         // A single-color first screen must never become a finished video; unreadable probe values count as OK.
-        const stats = await mediaCommand([...FFMPEG, '-i', output, '-vf', 'crop=1920:1080:0:0,scale=256:-1,signalstats,metadata=print:file=-', '-f', 'null', '-']).catch(() => '');
-        const ymin = Number(/YMIN=([0-9.]+)/.exec(stats)?.[1]), ymax = Number(/YMAX=([0-9.]+)/.exec(stats)?.[1]);
-        if (Number.isFinite(ymin) && Number.isFinite(ymax) && ymax - ymin <= 12) throw new RenderError('website_blank', { stage: 'capture', detail: 'single_color' });
+        const singleColor = async (): Promise<boolean> => {
+          const stats = await mediaCommand([...FFMPEG, '-i', output, '-vf', 'crop=1920:1080:0:0,scale=256:-1,signalstats,metadata=print:file=-', '-f', 'null', '-']).catch(() => '');
+          const ymin = Number(/YMIN=([0-9.]+)/.exec(stats)?.[1]), ymax = Number(/YMAX=([0-9.]+)/.exec(stats)?.[1]);
+          return Number.isFinite(ymin) && Number.isFinite(ymax) && ymax - ymin <= 12;
+        };
+        await takeScreenshot();
+        if (await singleColor()) throw new RenderError('website_blank', { stage: 'capture', detail: 'single_color' });
+        // A nearly empty first screen (e.g. an unpainted canvas) gets one grace period and recheck; unreadable shares count as OK.
+        const share = await mainColorShare(output);
+        if (share !== undefined && share >= NEAR_EMPTY_MAIN_COLOR_SHARE) {
+          const wait = (() => { try { return Math.min(3000, remaining()); } catch { return 0; } })();
+          if (wait > 0) await page.waitForTimeout(wait);
+          await takeScreenshot();
+          if (await singleColor()) throw new RenderError('website_blank', { stage: 'capture', detail: 'single_color' });
+          const second = await mainColorShare(output);
+          if (second !== undefined && second >= NEAR_EMPTY_MAIN_COLOR_SHARE) throw new RenderError('website_blank', { stage: 'capture', detail: 'near_empty' });
+        }
         // A solid footer would scroll into emptiness; end the capture at the last content row plus a margin.
         await (async () => {
           const rowsFile = output + '.rows.bin', cropped = output + '.trim.png';

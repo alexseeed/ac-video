@@ -119,7 +119,7 @@ test('a parked pointer captures no hover tooltip', async t => {
       #park{position:absolute;left:1700px;top:900px;width:220px;height:180px}
       #tip{position:absolute;left:500px;top:500px;width:200px;height:200px;background:#000}
       #park:hover~#tip{display:none}
-    </style><h1>Muster Studio</h1><div id="park"></div><div id="tip"></div>`);
+    </style><h1>Muster Studio</h1><div id="park"></div><div id="tip"></div><div style="position:absolute;left:1400px;top:200px;width:400px;height:200px;background:#888"></div>`);
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const screenshotter = new Screenshotter(dir, 1, 120_000);

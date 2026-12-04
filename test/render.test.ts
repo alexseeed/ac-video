@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { createServer, type ServerResponse } from 'node:http';
 import { copyFile, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { LocalRenderer, RenderError, Screenshotter, bubbleMaskFilter, campaignCacheKey, mediaCommand, probe, renderMailGif, scrollExpression, segmentArguments } from '../src/render.js';
+import { fileURLToPath } from 'node:url';
+import { LocalRenderer, RenderError, Screenshotter, NEAR_EMPTY_MAIN_COLOR_SHARE, bubbleMaskFilter, campaignCacheKey, mainColorShare, mediaCommand, probe, renderMailGif, scrollExpression, segmentArguments } from '../src/render.js';
 import { campaignFixture, requireEnv, testDir } from './helpers.js';
 
 async function samplePixels(file: string, points: [number, number][], output: string, prep: string, channels: number): Promise<number[]> {
@@ -39,7 +40,7 @@ test('lazy images are activated by scrolling, and fixed headers have a reusable 
       return;
     }
     response.setHeader('content-type', 'text/html');
-    response.end('<!doctype html><style>html{scroll-behavior:smooth}body{margin:0;height:4000px}header{position:fixed;top:0;width:100%;height:80px;background:blue}img{position:absolute;top:2300px}</style><header>Fixed</header><div style="position:absolute;left:500px;top:500px;width:100px;height:100px;background:#000"></div><img id="lazy" width="100" height="100"><script>new IntersectionObserver(([entry],observer)=>{if(entry.isIntersecting){entry.target.src="/lazy.svg";observer.disconnect()}}).observe(document.querySelector("#lazy"))</script>');
+    response.end('<!doctype html><style>html{scroll-behavior:smooth}body{margin:0;height:4000px}header{position:fixed;top:0;width:100%;height:80px;background:blue}img{position:absolute;top:2300px}</style><header>Fixed</header><div style="position:absolute;left:500px;top:500px;width:100px;height:100px;background:#000"></div><div style="position:absolute;left:1400px;top:200px;width:400px;height:200px;background:#888"></div><img id="lazy" width="100" height="100"><script>new IntersectionObserver(([entry],observer)=>{if(entry.isIntersecting){entry.target.src="/lazy.svg";observer.disconnect()}}).observe(document.querySelector("#lazy"))</script>');
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const screenshotter = new Screenshotter(dir, 1, 120_000);
@@ -83,6 +84,7 @@ test('scroll reveals are captured without exposing menus, dialogs, overlays or h
     </style>
     <header><span class="tile concealed" style="left:1000px;top:0;height:80px">Dropdown</span></header>
     <main>
+      <div style="position:absolute;left:1400px;top:100px;width:400px;height:200px;background:#888"></div>
       <div class="tile" data-aos="fade-up" style="left:100px;top:350px"></div>
       <div class="tile" style="left:100px;top:1250px;opacity:0;transform:matrix(1,0,0,1,0,60)"></div>
       <div class="tile" id="observer" style="left:100px;top:2050px"></div>
@@ -140,7 +142,7 @@ test('transparent backdrop headers are isolated from the page while preserving t
       main{position:absolute;inset:0;height:3000px}
       header{position:fixed;top:0;width:100%;height:80px;background:rgba(255,255,255,.4);backdrop-filter:blur(12px)}
       .mark{position:absolute;left:1800px;top:20px;width:60px;height:40px;background:#000}
-    </style><main style="visibility:visible!important;background:${request.url === '/dark' ? '#000' : '#fff'}!important"></main><div style="position:absolute;left:500px;top:500px;width:100px;height:100px;background:${request.url === '/dark' ? '#fff' : '#000'}"></div><header><svg width="0" height="0" aria-hidden="true"></svg><span class="mark"></span></header>`);
+    </style><main style="visibility:visible!important;background:${request.url === '/dark' ? '#000' : '#fff'}!important"></main><div style="position:absolute;left:500px;top:500px;width:100px;height:100px;background:${request.url === '/dark' ? '#fff' : '#000'}"></div><div style="position:absolute;left:1400px;top:200px;width:400px;height:200px;background:#888"></div><header><svg width="0" height="0" aria-hidden="true"></svg><span class="mark"></span></header>`);
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const screenshotter = new Screenshotter(dir, 1, 120_000);
@@ -173,7 +175,7 @@ test('a pill header composites transparently over the scrolling page', async t =
       .banner{position:absolute;top:0;left:0;width:100%;height:1080px;background:#ff0000}
       header{position:fixed;top:0;left:0;width:100%;height:80px;background:transparent}
       .pill{margin:10px auto;width:600px;height:60px;border-radius:30px;background:#0000ff}
-    </style><div class="banner"></div><div style="position:absolute;left:500px;top:500px;width:100px;height:100px;background:#fff"></div><header><svg width="0" height="0" aria-hidden="true"></svg><div class="pill"></div></header>`);
+    </style><div class="banner"></div><div style="position:absolute;left:500px;top:500px;width:100px;height:100px;background:#fff"></div><div style="position:absolute;left:1400px;top:200px;width:400px;height:200px;background:#888"></div><header><svg width="0" height="0" aria-hidden="true"></svg><div class="pill"></div></header>`);
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const screenshotter = new Screenshotter(dir, 1, 120_000);
@@ -206,7 +208,7 @@ test('frosted headers turn almost opaque while plain translucent headers stay se
     const headerBackground = request.url === '/frosted' ? 'background:rgba(255,255,255,.4);backdrop-filter:blur(12px)'
       : request.url === '/pseudo' ? 'background:transparent' : 'background:rgba(255,255,255,.4)';
     const pseudo = request.url === '/pseudo' ? 'header::before{content:"";position:absolute;inset:0;background:rgba(255,255,255,.4);backdrop-filter:blur(12px)}' : '';
-    response.end(`<!doctype html><style>body{margin:0;height:3000px;background:#fff}header{position:fixed;top:0;width:100%;height:80px;${headerBackground}}${pseudo}</style><div style="position:absolute;left:500px;top:500px;width:100px;height:100px;background:#000"></div><header><svg width="0" height="0" aria-hidden="true"></svg></header>`);
+    response.end(`<!doctype html><style>body{margin:0;height:3000px;background:#fff}header{position:fixed;top:0;width:100%;height:80px;${headerBackground}}${pseudo}</style><div style="position:absolute;left:500px;top:500px;width:100px;height:100px;background:#000"></div><div style="position:absolute;left:1400px;top:200px;width:400px;height:200px;background:#888"></div><header><svg width="0" height="0" aria-hidden="true"></svg></header>`);
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const screenshotter = new Screenshotter(dir, 1, 120_000);
@@ -233,8 +235,8 @@ test('blank websites fail while image-only and late-loading pages capture', asyn
     }
     response.setHeader('content-type', 'text/html');
     if (request.url === '/empty') { response.end(''); return; }
-    if (request.url === '/image-only') { response.end('<!doctype html><style>body{margin:0}</style><img src="/dot.svg" width="100" height="100">'); return; }
-    response.end('<!doctype html><div id="app"></div><script>setTimeout(() => { document.getElementById("app").textContent = "Late SPA content"; }, 500)</script>');
+    if (request.url === '/image-only') { response.end('<!doctype html><style>body{margin:0}</style><img src="/dot.svg" width="100" height="100"><div style="width:400px;height:200px;background:#888"></div>'); return; }
+    response.end('<!doctype html><div id="app"></div><script>setTimeout(() => { document.getElementById("app").textContent = "Late SPA content"; document.getElementById("app").insertAdjacentHTML("afterend", \'<div style="width:400px;height:200px;background:#888"></div>\'); }, 500)</script>');
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const screenshotter = new Screenshotter(dir, 1, 120_000);
@@ -256,7 +258,7 @@ test('slow assets are captured while 404 and unfinished HTML still fail', async 
     if (request.url === '/unfinished') { response.writeHead(200, { 'content-type': 'text/html' }); response.write('<!doctype html><div>Partial'); hanging.push(response); return; }
     response.setHeader('content-type', 'text/html');
     if (request.url === '/missing') { response.statusCode = 404; response.end('<!doctype html><h1>Not found</h1>'); return; }
-    response.end('<!doctype html><style>body{margin:0;background:#fff;color:#000}</style><h1>Slow page</h1><div style="width:100px;height:100px;background:#000"></div><img src="/hang" width="100" height="100">');
+    response.end('<!doctype html><style>body{margin:0;background:#fff;color:#000}</style><h1>Slow page</h1><div style="width:100px;height:100px;background:#000"></div><div style="width:400px;height:200px;background:#888"></div><img src="/hang" width="100" height="100">');
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const screenshotter = new Screenshotter(dir, 1, 8000);
@@ -282,7 +284,7 @@ test('a single-color first screen fails while a normal page with text and image 
     response.setHeader('content-type', 'text/html');
     if (request.url === '/below-fold') { response.end('<!doctype html><style>body{margin:0;height:2000px;background:#fff}</style><div style="position:absolute;top:1200px">Content below the first screen</div>'); return; }
     if (request.url === '/dark') { response.end('<!doctype html><style>body{margin:0;height:2000px;background:#111;color:#111}</style><div>Dark single-color content</div>'); return; }
-    response.end('<!doctype html><style>body{margin:0}</style><h1>Hello</h1><img src="/dot.svg" width="100" height="100">');
+    response.end('<!doctype html><style>body{margin:0}</style><h1>Hello</h1><img src="/dot.svg" width="100" height="100"><div style="width:400px;height:200px;background:#888"></div>');
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const screenshotter = new Screenshotter(dir, 1, 120_000);
@@ -296,12 +298,61 @@ test('a single-color first screen fails while a normal page with text and image 
   } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
+test('main color share matches the 13 near-empty fixtures within tolerance', async t => {
+  if (!requireEnv(t, 'ffmpeg')) return;
+  const cases: [file: string, expected: number, nearEmpty: boolean][] = [
+    ['leer-davidkrause-0985.png', 0.985, true],
+    ['leer-schwarz-0988.jpg', 0.988, true],
+    ['ok-profil-minimal-0925.png', 0.925, false],
+    ['ok-mtsoft-0820.png', 0.820, false],
+    ['ok-geo-002-0105.jpg', 0.105, false],
+    ['ok-geo-003-0821.jpg', 0.821, false],
+    ['ok-geo-005-0632.jpg', 0.632, false],
+    ['ok-geo-007-0867.jpg', 0.867, false],
+    ['ok-geo-009-0912.jpg', 0.912, false],
+    ['ok-geo-012-0213.jpg', 0.213, false],
+    // Known limits at the 0.97 threshold: white-empty stays just below it, gray gradients need an edge/detail measure.
+    ['leer-weiss-0944.jpg', 0.944, false],
+    ['grenze-grauverlauf-0810.jpg', 0.810, false],
+    ['grenze-grauverlauf-0633.jpg', 0.633, false],
+  ];
+  for (const [file, expected, nearEmpty] of cases) {
+    const share = await mainColorShare(path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'near-empty', file));
+    assert.ok(share !== undefined, `${file} is measurable`);
+    assert.ok(Math.abs(share - expected) <= 0.02, `${file} share ${share} within ±0.02 of ${expected}`);
+    assert.equal(share >= NEAR_EMPTY_MAIN_COLOR_SHARE, nearEmpty, `${file} classification`);
+  }
+});
+
+test('a nearly empty first screen fails as near_empty while late content still captures', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
+  const dir = testDir('near-empty');
+  const server = createServer((request, response) => {
+    response.setHeader('content-type', 'text/html');
+    const late = request.url === '/late'
+      ? '<script>setTimeout(() => { document.body.insertAdjacentHTML("beforeend", \'<div style="position:absolute;left:100px;top:100px;width:1700px;height:700px;background:#000"></div>\'); }, 2000)</script>'
+      : '';
+    response.end(`<!doctype html><style>body{margin:0;height:2000px;background:#fff}</style><div style="font-size:12px;color:#f00">x</div>${late}`);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const screenshotter = new Screenshotter(dir, 1, 120_000);
+  try {
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const started = Date.now();
+    await assert.rejects(screenshotter.capture(url, path.join(dir, 'near-empty.png')),
+      (error: unknown) => error instanceof RenderError && error.reason === 'website_blank' && error.stage === 'capture' && error.detail === 'near_empty');
+    assert.ok(Date.now() - started >= 2500, 'the failing capture waited out the 3 s grace period before the recheck');
+    assert.ok((await screenshotter.capture(`${url}/late`, path.join(dir, 'late.png'))).recordedAt);
+    assert.deepEqual((await readdir(dir)).filter(file => file.endsWith('.share.bin')), [], 'share temp files are removed');
+  } finally { await screenshotter.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
+
 test('height:100% pages paint content far below the fold', async t => {
   if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'chromium')) return;
   const dir = testDir('full-height-page');
   const server = createServer((_request, response) => {
     response.setHeader('content-type', 'text/html');
-    response.end('<!doctype html><style>html,body{height:100%;margin:0;background:#fff;color:#000}h1{position:absolute;left:8px;top:8px;margin:0}.gap{height:2400px}.band{width:100px;height:100px;background:#000;margin-left:100px}</style><h1>Full height content</h1><div class="gap"></div><div class="band"></div>');
+    response.end('<!doctype html><style>html,body{height:100%;margin:0;background:#fff;color:#000}h1{position:absolute;left:8px;top:8px;margin:0}.gap{height:2400px}.band{width:100px;height:100px;background:#000;margin-left:100px}</style><h1>Full height content</h1><div class="gap"></div><div class="band"></div><div style="position:absolute;left:1400px;top:200px;width:400px;height:200px;background:#888"></div>');
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const screenshotter = new Screenshotter(dir, 1, 120_000);
@@ -318,8 +369,8 @@ test('captures end at content plus 80 px, within 1080 px and full height', async
   const dir = testDir('trimmed-footer');
   const server = createServer((request, response) => {
     response.setHeader('content-type', 'text/html');
-    if (request.url === '/short') { response.end('<!doctype html><style>body{margin:0;background:#fff;color:#000}</style><h1>Short page</h1><div style="width:100px;height:100px;background:#000"></div>'); return; }
-    if (request.url === '/full-bleed') { response.end('<!doctype html><style>body{margin:0;height:3000px;background:#fff;color:#000}.band{position:absolute;left:100px;top:2900px;width:100px;height:100px;background:#000}h1{margin:0}</style><h1>Full bleed content</h1><div class="band"></div>'); return; }
+    if (request.url === '/short') { response.end('<!doctype html><style>body{margin:0;background:#fff;color:#000}</style><h1>Short page</h1><div style="width:100px;height:100px;background:#000"></div><div style="position:absolute;left:1400px;top:200px;width:400px;height:200px;background:#888"></div>'); return; }
+    if (request.url === '/full-bleed') { response.end('<!doctype html><style>body{margin:0;height:3000px;background:#fff;color:#000}.band{position:absolute;left:100px;top:2900px;width:100px;height:100px;background:#000}h1{margin:0}</style><h1>Full bleed content</h1><div class="band"></div><div style="position:absolute;left:1400px;top:200px;width:400px;height:200px;background:#888"></div>'); return; }
     response.end('<!doctype html><style>body{margin:0;height:3000px;background:#fff;color:#000}.block{position:absolute;left:100px;top:200px;width:300px;height:1300px;background:#000}h1{position:absolute;left:500px;top:300px;margin:0}</style><h1>Top content</h1><div class="block"></div>');
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

@@ -56,7 +56,7 @@ test('local E2E shell completes a real local render using Fake-Mux and no extern
   await mediaCommand(['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=24', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'h264_videotoolbox', '-c:a', 'aac', path.join(campaignDir, 'base.mp4')]);
   let base = '', creates = 0, puts = 0;
   const fake = await server(async (request, response) => {
-    if (request.url === '/website') { response.setHeader('content-type', 'text/html'); response.end('<!doctype html><style>body{margin:0;background:#ddeeff}main{height:1200px}</style><main>Local offline E2E website</main>'); return; }
+    if (request.url === '/website') { response.setHeader('content-type', 'text/html'); response.end('<!doctype html><style>body{margin:0;background:#ddeeff}main{height:1200px}</style><main>Local offline E2E website</main><div style="position:absolute;left:100px;top:300px;width:1700px;height:400px;background:#123456"></div>'); return; }
     response.setHeader('content-type', 'application/json');
     if (request.method === 'POST' && request.url === '/video/v1/uploads') {
       assert.equal(request.headers.authorization, 'Basic ' + Buffer.from('fake-e2e:fake-e2e-secret').toString('base64'));

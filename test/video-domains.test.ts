@@ -187,3 +187,25 @@ test('check bricht ab, wenn der Host nicht in der Liste steht', async () => {
   assert.notEqual(result.code, 0);
   assert.match(result.stderr, /unbekannt/);
 });
+
+test('render mit pfade_nach leitet alle Pfade dauerhaft auf den neuen Host um, Root bleibt beim Kunden', async () => {
+  const dir = testDir('video-domains-render-pfade');
+  const list = path.join(dir, 'video-domains.json'), out = path.join(dir, 'video-domains.yml');
+  await writeFile(list, JSON.stringify([
+    { host: hostA, redirect: redirectA, kunde: 'Muster A', pfade_nach: 'https://videos.muster-neu.example' },
+    { host: hostB, redirect: redirectB, kunde: 'Muster B' }
+  ]));
+  const result = await run(['render', '--in', list, '--out', out]);
+  assert.equal(result.code, 0, result.stderr);
+  const yaml = await readFile(out, 'utf8');
+  const slugA = hostA.replaceAll('.', '-'), slugB = hostB.replaceAll('.', '-');
+  assert.ok(yaml.includes(`    ${slugA}-secure:\n      rule: "Host(\`${hostA}\`)"\n      entryPoints: ["websecure"]\n      middlewares: ["${slugA}-to-acv"]\n      service: ac-video@docker\n`));
+  assert.ok(yaml.includes(`    ${slugA}-to-acv:\n      redirectRegex:\n        regex: "^https?://video\\\\.muster-a\\\\.example/(.*)"\n        replacement: "https://videos.muster-neu.example/\${1}"\n        permanent: true\n`));
+  assert.ok(!yaml.includes(`${slugB}-to-acv`));
+  assert.match(yaml, new RegExp(`^    ${slugA}-root:$[\\s\\S]*?^      priority: 1000$`, 'm'));
+  const bad = path.join(dir, 'bad.json');
+  for (const pfade of ['http://videos.muster-neu.example', 'https://videos.muster-neu.example/pfad', 'kein-url']) {
+    await writeFile(bad, JSON.stringify([{ host: hostA, redirect: redirectA, kunde: 'Muster A', pfade_nach: pfade }]));
+    assert.notEqual((await run(['render', '--in', bad, '--out', path.join(dir, 'bad.yml')])).code, 0, pfade);
+  }
+});

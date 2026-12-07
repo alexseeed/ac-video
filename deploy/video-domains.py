@@ -82,7 +82,14 @@ def load_entries(path):
         if host in seen:
             raise ValueError(f"{where}: doppelter host {host!r}")
         seen.add(host)
-        entries.append({"host": host, "redirect": redirect, "kunde": kunde})
+        # Optional: alle Pfade dauerhaft auf einen neuen Host umziehen (z. B. Domain auf einer Sperrliste), Root bleibt beim Kunden.
+        pfade_nach = item.get("pfade_nach")
+        if pfade_nach is not None:
+            parts = urllib.parse.urlsplit(pfade_nach) if isinstance(pfade_nach, str) else None
+            if not (valid_redirect(pfade_nach) and parts.path in ("", "/") and not parts.query and not parts.fragment):
+                raise ValueError(f"{where}: ungueltiges pfade_nach {pfade_nach!r}")
+            pfade_nach = pfade_nach.rstrip("/")
+        entries.append({"host": host, "redirect": redirect, "kunde": kunde, "pfade_nach": pfade_nach})
     return entries
 
 
@@ -102,6 +109,7 @@ def render_yaml(entries):
             f"    {slug}-secure:",
             f"      rule: {_yaml_str('Host(`' + entry['host'] + '`)')}",
             '      entryPoints: ["websecure"]',
+            *([f'      middlewares: ["{slug}-to-acv"]'] if entry["pfade_nach"] else []),
             f"      service: {SERVICE}",
             "      tls:",
             f"        certResolver: {CERT_RESOLVER}",
@@ -127,6 +135,11 @@ def render_yaml(entries):
             "      redirectScheme:",
             "        scheme: https",
             "        permanent: false",
+            *([f"    {slug}-to-acv:",
+               "      redirectRegex:",
+               f"        regex: {_yaml_str('^https?://' + entry['host'].replace('.', chr(92) + '.') + '/(.*)')}",
+               f"        replacement: {_yaml_str(entry['pfade_nach'] + '/${1}')}",
+               "        permanent: true"] if entry["pfade_nach"] else []),
             f"    {slug}-root-redirect:",
             "      redirectRegex:",
             '        regex: ".*"',

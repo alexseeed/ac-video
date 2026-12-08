@@ -311,6 +311,22 @@ export class Screenshotter {
       // Some sites answer the default HeadlessChrome user agent with an empty body.
       // Strict-CSP pages would reject our injected capture styles; the page is only recorded, then discarded.
       const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, serviceWorkers: 'block', locale: 'de-DE', bypassCSP: true, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36' });
+      // A failed theme stylesheet (error page instead of CSS) parses to zero rules, but so does a
+      // comment-only one; record network failures so the stylesheet guard below can tell them apart.
+      const failedStyles = new Set<string>();
+      context.on('response', response => {
+        if (response.request().resourceType() !== 'stylesheet') return;
+        const status = response.status();
+        if (status >= 300 && status < 400) return;
+        const url = response.url();
+        if (!url.startsWith('http')) return;
+        const type = response.headers()['content-type'] ?? '';
+        if (status >= 400 || !type.includes('css')) failedStyles.add(url);
+      });
+      context.on('requestfailed', request => {
+        if (request.resourceType() !== 'stylesheet') return;
+        if (request.url().startsWith('http')) failedStyles.add(request.url());
+      });
       const deadline = Date.now() + this.timeoutMs;
       const remaining = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new RenderError('render_failed', { stage: 'capture', detail: 'deadline' }); return ms; };
       // C1 readiness waits share one 4 s budget per capture; the screenshot keeps its 4 s reserve.
@@ -549,8 +565,11 @@ export class Screenshotter {
           return true;
         }, null, { timeout: ms, polling: 250 }), 3000);
         // A failed theme stylesheet (error page instead of CSS) parses to zero rules; fail for retry instead of shipping an unstyled video.
-        // shortcut: an intentionally empty same-origin stylesheet fails too; allowlist when a case shows up.
-        const unstyled = await page.evaluate(() => {
+        // shortcut: zero-rule stylesheets pass unless their load failed on the network; an error page served as 200 text/css passes too.
+        const styleOrigin = (() => { try { return new URL(page.url()).origin; } catch { return ''; } })();
+        const failed = [...failedStyles].filter(link => { try { return new URL(link).origin === styleOrigin; } catch { return false; } });
+        const unstyled = await page.evaluate((failedLinks: string[]) => {
+          const failedUrls = new Set(failedLinks);
           for (const link of document.querySelectorAll('link[rel~="stylesheet"]')) {
             const el = link as HTMLLinkElement;
             if (el.disabled) continue;
@@ -559,10 +578,10 @@ export class Screenshotter {
             }
             let rules = -1;
             try { rules = el.sheet?.cssRules.length ?? -1; } catch { continue; }
-            if (rules <= 0) return true;
+            if (rules <= 0 && failedUrls.has(el.href)) return true;
           }
           return false;
-        });
+        }, failed);
         if (unstyled) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'stylesheet_empty' });
         // Reveal runs after the settle: late-activating slides (aria-hidden removed post-load) are revealed too.
         await page.evaluate(() => {

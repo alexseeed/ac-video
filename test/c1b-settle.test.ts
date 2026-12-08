@@ -34,6 +34,11 @@ async function withServer(t: { diagnostic(msg: string): void }, run: (base: stri
       setTimeout(() => { response.setHeader('content-type', 'image/png'); response.end(BLACK_PNG); }, Number(slowPng[1]));
       return;
     }
+    if (url === '/empty-comment-b.css') {
+      response.setHeader('content-type', 'text/css');
+      response.end('/* Kommentar ohne Regeln (leeres Child-Thema, Fall 650p) */\n');
+      return;
+    }
     try {
       response.setHeader('content-type', 'text/html');
       response.end(await readFile(path.join(overlayDir, path.basename(url.split('?')[0])), 'utf8'));
@@ -185,6 +190,22 @@ test('C1: fixed parallax hero shows, body-level fixed image hides', async t => {
       assert.ok(pixels[0] < 10, `parallax hero shows (${pixels[0]})`);
       assert.ok(pixels[1] > 245, `body-level overlay still hides (${pixels[1]})`);
       assert.ok(pixels[2] > 245, `background stays clean (${pixels[2]})`);
+    } finally { await screenshotter.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+});
+
+test('C1: comment-only stylesheet captures fine, no empty failure', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
+  await withServer(t, async base => {
+    const dir = testDir('c1b-emptycss');
+    const screenshotter = new Screenshotter(dir, 1, 120_000);
+    try {
+      const started = Date.now();
+      const capture = await screenshotter.capture(`${base}/empty-css-b.html`, path.join(dir, 'page.png'));
+      t.diagnostic(`empty-css capture took ${Date.now() - started} ms`);
+      const pixels = await grayPixels(capture.path, [[950, 200], [100, 900]], path.join(dir, 'page.pgm'));
+      assert.ok(pixels[0] < 10, `banner paints (${pixels[0]})`);
+      assert.ok(pixels[1] > 245, `background stays clean (${pixels[1]})`);
     } finally { await screenshotter.close(); await rm(dir, { recursive: true, force: true }); }
   });
 });

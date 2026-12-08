@@ -542,9 +542,8 @@ export class Screenshotter {
         await page.waitForTimeout(Math.min(50, remaining()));
         // C1 half-loaded pages: hero sliders and lazy images paint seconds after load; let the first screen settle before the shot.
         // shortcut: CSS-background heroes and canvas/video first frames are not waited on; extend when a case shows it.
-        await settleWait(ms => page.waitForLoadState('networkidle', { timeout: ms }), 2000);
         // shortcut: spinners match loader/spinner/progressbar names only; broken images count as settled since they never paint.
-        await settleWait(ms => page.waitForFunction(() => {
+        const firstScreenSettled = () => {
           for (const img of document.images) {
             if (img.closest('[data-ac-video-fixed]')) continue;
             const rect = img.getBoundingClientRect();
@@ -563,7 +562,10 @@ export class Screenshotter {
             return false;
           }
           return true;
-        }, null, { timeout: ms, polling: 250 }), 3000);
+        };
+        // A settled first screen only needs a short idle check; an unfinished one keeps the full wait.
+        await settleWait(ms => page.waitForLoadState('networkidle', { timeout: ms }), await page.evaluate(firstScreenSettled) ? 800 : 2000);
+        await settleWait(ms => page.waitForFunction(firstScreenSettled, null, { timeout: ms, polling: 250 }), 3000);
         // A failed theme stylesheet (error page instead of CSS) parses to zero rules; fail for retry instead of shipping an unstyled video.
         // shortcut: zero-rule stylesheets pass unless their load failed on the network; an error page served as 200 text/css passes too.
         const styleOrigin = (() => { try { return new URL(page.url()).origin; } catch { return ''; } })();

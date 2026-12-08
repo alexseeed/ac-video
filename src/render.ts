@@ -503,7 +503,7 @@ export class Screenshotter {
         // Timed hint tooltips (Google Maps shows them unprompted and hides them seconds later) would
         // otherwise be captured mid-hint; role-less duplicates hide via the fixed rule below.
         // shortcut: light DOM only, duplicates of aria-label/title; revisit when a tooltip hides elsewhere.
-        await page.evaluate(() => {
+        const markTooltipDupes = async (): Promise<void> => { await page.evaluate(() => {
           const names = new Set<string>();
           for (const el of document.querySelectorAll('button,[role="button"],a')) {
             for (const attr of ['aria-label', 'title']) {
@@ -518,7 +518,8 @@ export class Screenshotter {
             if (position !== 'absolute' && position !== 'fixed') continue;
             if (names.has((el.textContent ?? '').trim())) el.setAttribute('data-ac-video-fixed', '');
           }
-        });
+        }); };
+        await markTooltipDupes();
         // display:none also keeps the reveal pass from exposing hidden tooltips (zero rect skips them).
         await page.addStyleTag({ content: '[data-ac-video-fixed]{visibility:hidden!important}[role="tooltip"]{display:none!important;visibility:hidden!important}' });
         await page.evaluate(() => window.scrollTo({ left: 0, top: 0, behavior: 'instant' }));
@@ -620,8 +621,8 @@ export class Screenshotter {
         });
         await settleWait(ms => page.waitForTimeout(ms), 300);
         const height = await page.evaluate(() => Math.max(1080, Math.min(8000, Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))));
-        // Timer popups can arrive during the settle waits; mark them again right before each shot.
-        const takeScreenshot = async (file = output) => { await markOverlays(); return page.screenshot({ path: file, fullPage: true, clip: { x: 0, y: 0, width: 1920, height }, timeout: remaining() }); };
+        // Timer popups and hint tooltips can arrive during the settle waits; mark them again right before each shot.
+        const takeScreenshot = async (file = output) => { await markOverlays(); await markTooltipDupes(); return page.screenshot({ path: file, fullPage: true, clip: { x: 0, y: 0, width: 1920, height }, timeout: remaining() }); };
         // A single-color first screen must never become a finished video; unreadable probe values count as OK.
         const singleColor = async (file = output): Promise<boolean> => {
           const stats = await mediaCommand([...FFMPEG, '-i', file, '-vf', 'crop=1920:1080:0:0,scale=256:-1,signalstats,metadata=print:file=-', '-f', 'null', '-']).catch(() => '');

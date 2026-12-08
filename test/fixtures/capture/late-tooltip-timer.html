@@ -1,0 +1,46 @@
+<!doctype html>
+<!-- G-C3-SINGLE (vgl. LaMoRXmtkiS2 maps): Hinweis-Tooltip erscheint per Timer erst
+     nach der Overlay-Markierung (hier: sobald das Hide-Style der Capture-Pipeline
+     im DOM ist + 100 ms). Neutralisiert, keine Markennamen. -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Seite</title>
+<style>
+  body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}
+  header{position:fixed;top:0;left:0;width:100%;height:80px;background:#0000ff;color:#fff}
+  main{padding:100px 20px}
+  .tile{position:absolute;left:900px;top:500px;width:100px;height:100px;background:#000}
+  .tip{position:absolute;background:#000;color:#000}
+</style></head>
+<body>
+<header>Platzhalter-Header</header>
+<main><h1>Platzhalter-Titel</h1><p>Platzhalter-Text mit genug Inhalt für den Blank-Check.</p></main>
+<div class="tile"></div>
+<div style="position:absolute;left:1400px;top:100px;width:400px;height:200px;background:#888"></div>
+<button aria-label="Seitenleiste umschalten" style="position:absolute;left:880px;top:700px;width:20px;height:40px"></button>
+<script>
+  let done = false;
+  function insert() {
+    if (done) return; done = true;
+    fetch('/__ping?name=late-tooltip-timer.html');
+    const role = document.createElement('div');
+    role.className = 'tip';
+    role.setAttribute('role', 'tooltip');
+    role.style.cssText = 'left:900px;top:600px;width:120px;height:40px';
+    role.textContent = 'Hinweis-Text';
+    const dupe = document.createElement('span');
+    dupe.className = 'tip';
+    dupe.setAttribute('aria-hidden', 'true');
+    dupe.style.cssText = 'left:900px;top:700px;width:120px;height:40px';
+    dupe.textContent = 'Seitenleiste umschalten';
+    document.body.appendChild(role);
+    document.body.appendChild(dupe);
+  }
+  new MutationObserver(() => {
+    for (const style of document.querySelectorAll('style')) {
+      if (style.textContent.includes('[data-ac-video-fixed]{visibility:hidden')) {
+        setTimeout(insert, 100);
+        return;
+      }
+    }
+  }).observe(document.head, { childList: true });
+</script>
+</body></html>

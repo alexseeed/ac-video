@@ -7,6 +7,11 @@ import { DEFAULT_DATA_DIR, type Campaign } from '../src/model.js';
 export function testDir(prefix: string): string {
   const root = join(DEFAULT_DATA_DIR, 'tests'); mkdirSync(root, { recursive: true }); return mkdtempSync(join(root, `${prefix}-`));
 }
+// SSRF-Test-Ausnahme (Befund 7uqq): Fixture-Server auf 127.0.0.1 brauchen sie; jede
+// Testdatei läuft im eigenen Prozess, daher genügt ein Aufruf auf Modulebene. Nur für Tests.
+export function allowPrivateWebsites(): void {
+  process.env.ALLOW_PRIVATE_WEBSITES = '1';
+}
 const available: Record<string, boolean | undefined> = {};
 function haveBinary(binary: string): boolean {
   return available[binary] ??= (() => { try { execFileSync(binary, ['-version'], { stdio: 'ignore' }); return true; } catch { return false; } })();

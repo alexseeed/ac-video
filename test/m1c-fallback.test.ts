@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { DEFAULT_DATA_DIR, deriveSchema, validateCampaign, type Campaign } from '../src/model.js';
 import { Store } from '../src/store.js';
 import { Screenshotter, mediaCommand } from '../src/render.js';
-import { campaignFixture, requireEnv, testDir } from './helpers.js';
+import { allowPrivateWebsites, campaignFixture, requireEnv, testDir } from './helpers.js';
+allowPrivateWebsites();
 
 const WEBSITE = 'https://muster-studio.example/';
 const MAPS = 'https://maps.google.com/?cid=123';

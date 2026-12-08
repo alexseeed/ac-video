@@ -6,7 +6,8 @@ import { readFile, writeFile, mkdir, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { errors, type Browser } from 'playwright';
 import { DEFAULT_DATA_DIR } from '../src/model.js';
-import { campaignFixture, requireEnv, testDir } from './helpers.js';
+import { allowPrivateWebsites, campaignFixture, requireEnv, testDir } from './helpers.js';
+allowPrivateWebsites();
 import { MuxClient, Worker, sanitizeDetail, type UploadSlot } from '../src/worker.js';
 import { dataDirectory, localAsset, mediaCommand, probe, RenderError, Screenshotter, Semaphore, segmentArguments, segmentFrames } from '../src/render.js';
 import { createApp } from '../src/server.js';
@@ -30,6 +31,7 @@ function captureBrowser(screenshots: Screenshotter, overrides: Record<string, un
   let contextCloses = 0;
   const page = {
     async goto() { return { status: () => 200 }; },
+    url: () => 'http://capture.invalid/',
     async addStyleTag() {}, async evaluate() { return 0; },
     async waitForTimeout() {}, async waitForLoadState() {}, async screenshot() { return Buffer.alloc(0); },
     viewportSize: () => ({ width: 1920, height: 1080 }), mouse: { async move() {} },

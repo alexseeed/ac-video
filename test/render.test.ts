@@ -5,7 +5,8 @@ import { copyFile, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LocalRenderer, RenderError, Screenshotter, NEAR_EMPTY_MAIN_COLOR_SHARE, bubbleMaskFilter, campaignCacheKey, mainColorShare, mediaCommand, probe, renderMailGif, scrollExpression, segmentArguments } from '../src/render.js';
-import { campaignFixture, requireEnv, testDir } from './helpers.js';
+import { allowPrivateWebsites, campaignFixture, requireEnv, testDir } from './helpers.js';
+allowPrivateWebsites();
 
 async function samplePixels(file: string, points: [number, number][], output: string, prep: string, channels: number): Promise<number[]> {
   const [[x, y]] = points;

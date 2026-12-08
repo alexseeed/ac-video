@@ -12,7 +12,8 @@ import { acquireAmazonSlot, amazonBlockReason, amazonMinIntervalMs, amazonPageRe
 import { chromiumExecutable, Screenshotter } from '../src/render.js';
 import { Store } from '../src/store.js';
 import { DEFAULT_DATA_DIR, type Campaign } from '../src/model.js';
-import { requireEnv, testDir } from './helpers.js';
+import { allowPrivateWebsites, requireEnv, testDir } from './helpers.js';
+allowPrivateWebsites();
 
 const FIXTURES = path.dirname(fileURLToPath(import.meta.url)) + '/fixtures/amazon';
 const REPO = fileURLToPath(new URL('..', import.meta.url));

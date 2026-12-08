@@ -259,6 +259,7 @@ async function httpFallback(context: BrowserContext, url: string, remaining: () 
   if (!response || response.status() >= 400) throw new RenderError('website_unreachable', { stage: 'fallback', detail: !response ? 'no_response' : `http_${response.status()}` });
   const target = page.url();
   if (!safeHttpUrl(target)) throw new RenderError('website_unreachable', { stage: 'fallback', detail: 'invalid_url' });
+  if (!await anfrageErlaubt(target)) throw new RenderError('website_unreachable', { stage: 'fallback', detail: 'blocked_private' });
   const host = new URL(target).hostname;
   const title = await page.title().catch(() => '');
   const text = await page.evaluate(() => document.body?.innerText ?? '').catch(() => '');
@@ -275,6 +276,7 @@ async function httpFallback(context: BrowserContext, url: string, remaining: () 
     try {
       const imprintResponse = await imprint.goto(href, { waitUntil: 'domcontentloaded', timeout: remaining() }).catch(() => null);
       if (!imprintResponse || imprintResponse.status() >= 400) throw new RenderError('website_unreachable', { stage: 'fallback', detail: !imprintResponse ? 'imprint_no_response' : `imprint_http_${imprintResponse.status()}` });
+      if (!await anfrageErlaubt(imprint.url())) throw new RenderError('website_unreachable', { stage: 'fallback', detail: 'blocked_private' });
       const imprintText = await imprint.evaluate(() => document.body?.innerText ?? '').catch(() => '');
       if (!matchesBrandToken(tokens, '', '', imprintText)) throw new RenderError('website_unreachable', { stage: 'fallback', detail: 'brand_mismatch' });
     } finally {
@@ -287,6 +289,7 @@ async function httpFallback(context: BrowserContext, url: string, remaining: () 
 // lokale oder Link-Local-Adressen. Tests schalten die Sperre per ALLOW_PRIVATE_WEBSITES=1 aus;
 // der Worker verweigert dann außerhalb von NODE_ENV=test den Start (assertTestExceptionAllowed).
 // shortcut: DNS-Rebinding bleibt möglich (Chromium löst selbst noch einmal auf), NAT64 64:ff9b::/96 ist nicht gesperrt; beides angehen, sobald die Bedrohungslage es verlangt.
+// shortcut: Redirect-Hops umgehen context.route, eine 302-Umleitung einer Unterressource auf privat lädt trotzdem; nur Navigationen fängt die End-URL-Prüfung. Beheben, sobald ein Fall es zeigt.
 const PRIVATE_NETWORKS = new BlockList();
 for (const [network, prefix] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16], ['198.18.0.0', 15]] as const) PRIVATE_NETWORKS.addSubnet(network, prefix, 'ipv4');
 PRIVATE_NETWORKS.addAddress('::', 'ipv6');
@@ -327,7 +330,7 @@ export function assertTestExceptionAllowed(): void {
 export class Screenshotter {
   private browser?: Promise<Browser>;
   private queue: Semaphore;
-  constructor(private dataDir: string, parallel = 3, private timeoutMs = Number(process.env.SCREENSHOT_TIMEOUT_MS ?? 45_000)) {
+  constructor(private dataDir: string, parallel = 3, private timeoutMs = Number(process.env.SCREENSHOT_TIMEOUT_MS ?? 45_000), private lookup: WebsiteLookup = dnsPromises.lookup) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) throw new Error('SCREENSHOT_TIMEOUT_MS must be a positive timer-safe integer');
     this.dataDir = ensureDataDirectory(dataDir); this.queue = new Semaphore(parallel);
   }
@@ -354,6 +357,25 @@ export class Screenshotter {
       // Some sites answer the default HeadlessChrome user agent with an empty body.
       // Strict-CSP pages would reject our injected capture styles; the page is only recorded, then discarded.
       const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, serviceWorkers: 'block', locale: 'de-DE', bypassCSP: true, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36' });
+      // SSRF-Schutz: jede Anfrage des Kontexts (iframe, Ressource, Fallback-Seiten) gegen
+      // private Ziele prüfen, WebSockets schließen. Der Handler wirft nie; das DNS-Ergebnis gilt je Aufnahme.
+      const adressen = new Map<string, Promise<LookupAddress[]>>();
+      const cachedLookup: WebsiteLookup = (host, optionen) => {
+        if (!adressen.has(host)) adressen.set(host, this.lookup(host, optionen));
+        return adressen.get(host)!;
+      };
+      if (process.env.ALLOW_PRIVATE_WEBSITES !== '1') {
+        if (typeof context.route === 'function') {
+          await context.route('**/*', async route => {
+            let ok = false;
+            try { ok = await anfrageErlaubt(route.request().url(), cachedLookup); } catch { ok = false; }
+            await (ok ? route.continue() : route.abort('blockedbyclient')).catch(() => {});
+          });
+        }
+        if (typeof context.routeWebSocket === 'function') {
+          await context.routeWebSocket(/.*/, ws => { void ws.close().catch(() => {}); });
+        }
+      }
       // A failed theme stylesheet (error page instead of CSS) parses to zero rules, but so does a
       // comment-only one; record network failures so the stylesheet guard below can tell them apart.
       const failedStyles = new Set<string>();
@@ -393,6 +415,7 @@ export class Screenshotter {
       const expired = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => { reject(new RenderError('render_failed', { stage: 'capture', detail: 'deadline' })); void context.close().catch(() => {}); }, this.timeoutMs); });
       try {
         return await Promise.race([(async () => {
+        if (!await anfrageErlaubt(url, cachedLookup)) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'blocked_private' });
         let page = await context.newPage();
         let fallback: 'http' | undefined, fallbackHost: string | undefined;
         const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: remaining() }).catch(async (error: Error) => {
@@ -403,12 +426,14 @@ export class Screenshotter {
             return accepted.response;
           }
           // Navigation timeouts can be slow assets or CPU contention on an otherwise reachable page.
-          if (/net::ERR_(NAME_NOT_RESOLVED|CONNECTION_\w+|ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|INTERNET_DISCONNECTED|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|EMPTY_RESPONSE|INVALID_RESPONSE|SSL_\w+|CERT_\w+)\b/.test(error.message)) throw new RenderError('website_unreachable', { stage: 'capture', detail: error.message });
+          if (/net::ERR_(BLOCKED_BY_CLIENT|NAME_NOT_RESOLVED|CONNECTION_\w+|ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|INTERNET_DISCONNECTED|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|EMPTY_RESPONSE|INVALID_RESPONSE|SSL_\w+|CERT_\w+)\b/.test(error.message)) throw new RenderError('website_unreachable', { stage: 'capture', detail: error.message });
           throw new RenderError('render_failed', { stage: 'capture', detail: error.message });
         });
         const amazonStatus = amazonStatusReason(host, response?.status());
         if (amazonStatus) throw new RenderError('website_blocked', { stage: 'capture', detail: amazonStatus });
         if (!response || response.status() >= 400) throw new RenderError('website_unreachable', { stage: 'capture', detail: !response ? 'no_response' : `http_${response.status()}` });
+        // Redirect-Hops laufen an context.route vorbei; die geladene End-URL wird nie aufgenommen.
+        if (!await anfrageErlaubt(page.url(), cachedLookup)) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'blocked_private' });
         await dismissGoogleConsent(page, url, remaining);
         // Hanging trackers or huge images delay the load event for tens of seconds; capture anyway after a short grace period.
         // shortcut: images still loading after this wait are missing from the capture; adjust the limit when samples show it.

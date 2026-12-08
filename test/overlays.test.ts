@@ -5,7 +5,8 @@ import { readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Screenshotter, mediaCommand } from '../src/render.js';
-import { requireEnv, testDir } from './helpers.js';
+import { allowPrivateWebsites, requireEnv, testDir } from './helpers.js';
+allowPrivateWebsites();
 
 const overlayDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'overlays');
 

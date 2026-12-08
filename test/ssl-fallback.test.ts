@@ -5,7 +5,8 @@ import { readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { Browser } from 'playwright';
 import { brandTokens, hasParkingMarker, matchesBrandToken, RenderError, Screenshotter } from '../src/render.js';
-import { requireEnv, testDir } from './helpers.js';
+import { allowPrivateWebsites, requireEnv, testDir } from './helpers.js';
+allowPrivateWebsites();
 
 test('brand tokens drop TLD, subdomains, short and generic parts, normalize umlauts and add the glued spelling', () => {
   const cases: [string, string[]][] = [
@@ -105,8 +106,10 @@ test('place and genre words never match alone, IDN hosts decode, short tokens ne
 
 function mockBrowser(screenshots: Screenshotter, goto: (url: string) => Promise<{ status: () => number } | null>) {
   const gotos: string[] = [];
+  let current = 'about:blank';
   const page = {
-    async goto(url: string) { gotos.push(url); return await goto(url); },
+    async goto(url: string) { gotos.push(url); current = url; return await goto(url); },
+    url: () => current,
     async addStyleTag() {}, async evaluate() { return 0; },
     async waitForTimeout() {}, async waitForLoadState() {}, async screenshot() { return Buffer.alloc(0); },
     viewportSize: () => ({ width: 1920, height: 1080 }), mouse: { async move() {} },

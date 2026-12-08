@@ -5,7 +5,8 @@ import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { deriveSchema, validateCampaign } from '../src/model.js';
 import { LocalRenderer, RenderError, Screenshotter, campaignCacheKey, isGoogleHost, mediaCommand, segmentArguments } from '../src/render.js';
-import { campaignFixture, requireEnv, testDir } from './helpers.js';
+import { allowPrivateWebsites, campaignFixture, requireEnv, testDir } from './helpers.js';
+allowPrivateWebsites();
 
 test('video sections accept a relative src and reject escapes, absolute paths and scroll', () => {
   const ok = campaignFixture({ pages: [

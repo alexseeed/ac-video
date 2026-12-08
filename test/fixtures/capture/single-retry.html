@@ -1,0 +1,19 @@
+<!doctype html>
+<!-- G-C1-SETTLE/Retry (vgl. 3DUk): Loader pinnt den 1. Shot, Hero malt erst danach; 2. Versuch gewinnt. -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Seite</title>
+<style>
+  body{margin:0;height:2200px;background:#fff;color:#000;font-family:sans-serif}
+  #below{position:absolute;left:20px;top:2000px}
+  .page-loader{position:absolute;left:0;top:0;width:1920px;height:1080px;background:#fff}
+</style></head>
+<body>
+<div id="below">Platzhalter-Text unterhalb des ersten Bildschirms.</div>
+<div class="page-loader" id="pageLoader"></div>
+<script>
+setTimeout(() => document.getElementById('pageLoader').remove(), 5000);
+setTimeout(() => {
+  document.body.insertAdjacentHTML('afterbegin', '<div style="position:absolute;left:0;top:100px;width:1920px;height:500px;background:#000"></div>');
+  fetch('/__ping?name=single-retry.html');
+}, 6500);
+</script>
+</body></html>

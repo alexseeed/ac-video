@@ -31,6 +31,7 @@ const cases: { fixture: string; dark: [number, number][]; light: [number, number
   { fixture: 'present-from-load.html', dark: [[550, 550]], light: [[100, 900]] },
   { fixture: 'shadow-consent.html', dark: [[550, 550]], light: [[960, 540]] },
   { fixture: 'shadow-consent-generic.html', dark: [[550, 550]], light: [[960, 540]] },
+  { fixture: 'tooltip-hints.html', dark: [[550, 550]], light: [[960, 520], [960, 620], [960, 720]] },
 ];
 
 for (const { fixture, dark, light } of cases) {

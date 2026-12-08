@@ -1,0 +1,22 @@
+<!doctype html>
+<!-- G-C1-SETTLE (vgl. AGxz): Hero-Bild wird erst nach load per JS angefordert und antwortet langsam. -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Shop</title>
+<style>
+  body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}
+  header{position:fixed;top:0;left:0;width:100%;height:80px;background:#0000ff;color:#fff}
+  main{padding:100px 20px}
+  #hero{position:absolute;left:900px;top:500px;width:100px;height:100px}
+</style></head>
+<body>
+<header>Platzhalter-Header</header>
+<main><h1>Platzhalter-Titel</h1><p>Platzhalter-Text mit genug Inhalt für den Blank-Check.</p></main>
+<img id="hero" alt="Hero">
+<div style="position:absolute;left:1400px;top:100px;width:400px;height:200px;background:#888"></div>
+<script>
+window.addEventListener('load', () => setTimeout(() => {
+  const img = document.getElementById('hero');
+  img.addEventListener('load', () => fetch('/__ping?name=late-hero.html'));
+  img.src = '/png-slow-2000';
+}, 500));
+</script>
+</body></html>

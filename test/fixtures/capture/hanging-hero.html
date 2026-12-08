@@ -1,0 +1,22 @@
+<!doctype html>
+<!-- G-C1-SETTLE/Budget (vgl. kBaL): Hero-Bild haengt fuer immer; Settle-Waits duerfen max. 4s kosten. -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Seite</title>
+<style>
+  body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}
+  #hero{position:absolute;left:0;top:100px;width:1920px;height:500px;background:#000}
+  #hang{position:absolute;left:900px;top:650px;width:100px;height:100px}
+</style></head>
+<body>
+<h1 style="position:absolute;left:20px;top:20px;margin:0">Platzhalter-Titel</h1>
+<div id="hero"></div>
+<div style="position:absolute;left:1400px;top:650px;width:400px;height:200px;background:#888"></div>
+<script>
+window.addEventListener('load', () => {
+  const img = document.createElement('img');
+  img.id = 'hang';
+  img.alt = 'haengend';
+  img.src = '/hang';
+  document.body.appendChild(img);
+});
+</script>
+</body></html>

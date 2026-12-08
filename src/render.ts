@@ -313,6 +313,20 @@ export class Screenshotter {
       const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, serviceWorkers: 'block', locale: 'de-DE', bypassCSP: true, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36' });
       const deadline = Date.now() + this.timeoutMs;
       const remaining = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new RenderError('render_failed', { stage: 'capture', detail: 'deadline' }); return ms; };
+      // C1 readiness waits share one 4 s budget per capture; the screenshot keeps its 4 s reserve.
+      let settleSpent = 0;
+      const settleSlice = (cap: number): number => {
+        let reserve = 0;
+        try { reserve = remaining() - 4000; } catch { return 0; }
+        return Math.max(0, Math.min(cap, 4000 - settleSpent, reserve));
+      };
+      const settleWait = async (wait: (ms: number) => Promise<unknown>, cap: number): Promise<void> => {
+        const slice = settleSlice(cap);
+        if (slice <= 0) return;
+        const start = Date.now();
+        try { await wait(slice); } catch { remaining(); }
+        settleSpent += Date.now() - start;
+      };
       let timer: ReturnType<typeof setTimeout>;
       const expired = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => { reject(new RenderError('render_failed', { stage: 'capture', detail: 'deadline' })); void context.close().catch(() => {}); }, this.timeoutMs); });
       try {
@@ -360,6 +374,8 @@ export class Screenshotter {
         const headerHeight = await page.evaluate(() => {
           let height = 0;
           for (const el of document.querySelectorAll<HTMLElement>('body *')) {
+            // Fixed parallax media inside the content (hero images) is page content, not an overlay.
+            if (el.matches('img,svg,canvas,video') && el.closest('main,article,[role="main"]')) continue;
             const style = getComputedStyle(el), rect = el.getBoundingClientRect();
             if (!['fixed', 'sticky'].includes(style.position) || rect.width === 0 || rect.height === 0) continue;
             // shortcut: identify content stickies by viewport width/height; extend for narrow pinned content layouts.
@@ -376,6 +392,14 @@ export class Screenshotter {
           return height;
         });
         try { await page.waitForLoadState('networkidle', { timeout: Math.min(800, remaining()) }); } catch { remaining(); }
+        // Freezing mid-transition parks sliders half-way; let finite animations finish first (infinite ones never settle).
+        await settleWait(ms => page.waitForFunction(() => !document.getAnimations().some(anim => {
+          // Pending covers delay-phase animations whose first frame has not ticked yet.
+          if (anim.playState !== 'running' && (anim.playState as string) !== 'pending') return false;
+          let iterations: unknown = 1;
+          try { iterations = anim.effect?.getComputedTiming().iterations; } catch { iterations = 1; }
+          return iterations !== Infinity;
+        }), null, { timeout: ms, polling: 200 }), 3000);
         await page.addStyleTag({ content: '*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}' });
         // Park the pointer in a neutral corner so no hover tooltip is captured.
         const viewport = page.viewportSize() ?? { width: 1920, height: 1080 };
@@ -443,6 +467,8 @@ export class Screenshotter {
           for (let i = 0; i < roots.length; i++) {
             const { root, inFixed, host } = roots[i];
             for (const el of root.querySelectorAll<HTMLElement>('*')) {
+              // Fixed parallax media inside the content (hero images) is page content, not an overlay.
+              if (el.matches('img,svg,canvas,video') && el.closest('main,article,[role="main"]')) continue;
               const style = getComputedStyle(el);
               const ownFixed = style.position === 'fixed';
               const inFixedContext = inFixed || ownFixed || (el.parentElement !== null && fixedContext.has(el.parentElement));
@@ -473,15 +499,77 @@ export class Screenshotter {
             el.style.removeProperty('filter'); el.style.removeProperty('opacity');
           }
         });
-        await page.addStyleTag({ content: '[data-ac-video-fixed]{visibility:hidden!important}' });
+        // Timed hint tooltips (Google Maps shows them unprompted and hides them seconds later) would
+        // otherwise be captured mid-hint; role-less duplicates hide via the fixed rule below.
+        // shortcut: light DOM only, duplicates of aria-label/title; revisit when a tooltip hides elsewhere.
+        await page.evaluate(() => {
+          const names = new Set<string>();
+          for (const el of document.querySelectorAll('button,[role="button"],a')) {
+            for (const attr of ['aria-label', 'title']) {
+              const name = el.getAttribute(attr)?.trim();
+              if (name) names.add(name);
+            }
+          }
+          if (!names.size) return;
+          for (const el of document.querySelectorAll<HTMLElement>('[aria-hidden="true"]')) {
+            if (el.closest('[data-ac-video-header]')) continue;
+            const position = getComputedStyle(el).position;
+            if (position !== 'absolute' && position !== 'fixed') continue;
+            if (names.has((el.textContent ?? '').trim())) el.setAttribute('data-ac-video-fixed', '');
+          }
+        });
+        // display:none also keeps the reveal pass from exposing hidden tooltips (zero rect skips them).
+        await page.addStyleTag({ content: '[data-ac-video-fixed]{visibility:hidden!important}[role="tooltip"]{display:none!important;visibility:hidden!important}' });
         await page.evaluate(() => window.scrollTo({ left: 0, top: 0, behavior: 'instant' }));
         await page.waitForTimeout(Math.min(50, remaining()));
+        // C1 half-loaded pages: hero sliders and lazy images paint seconds after load; let the first screen settle before the shot.
+        // shortcut: CSS-background heroes and canvas/video first frames are not waited on; extend when a case shows it.
+        await settleWait(ms => page.waitForLoadState('networkidle', { timeout: ms }), 2000);
+        // shortcut: spinners match loader/spinner/progressbar names only; broken images count as settled since they never paint.
+        await settleWait(ms => page.waitForFunction(() => {
+          for (const img of document.images) {
+            if (img.closest('[data-ac-video-fixed]')) continue;
+            const rect = img.getBoundingClientRect();
+            if (rect.width === 0 || rect.height === 0 || rect.top >= innerHeight || rect.bottom <= 0) continue;
+            const style = getComputedStyle(img);
+            if (style.visibility !== 'visible' || Number(style.opacity) <= 0) continue;
+            if (img.complete && img.naturalWidth === 0) continue;
+            if (!img.complete || img.naturalWidth === 0) return false;
+          }
+          for (const el of document.querySelectorAll<HTMLElement>('[class*="spinner" i],[class*="loader" i],[id*="spinner" i],[id*="loader" i],[role="progressbar"]')) {
+            if (el.closest('[data-ac-video-fixed]')) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.width === 0 || rect.height === 0 || rect.top >= innerHeight || rect.bottom <= 0) continue;
+            const style = getComputedStyle(el);
+            if (style.visibility !== 'visible' || Number(style.opacity) <= 0) continue;
+            return false;
+          }
+          return true;
+        }, null, { timeout: ms, polling: 250 }), 3000);
+        // A failed theme stylesheet (error page instead of CSS) parses to zero rules; fail for retry instead of shipping an unstyled video.
+        // shortcut: an intentionally empty same-origin stylesheet fails too; allowlist when a case shows up.
+        const unstyled = await page.evaluate(() => {
+          for (const link of document.querySelectorAll('link[rel~="stylesheet"]')) {
+            const el = link as HTMLLinkElement;
+            if (el.disabled) continue;
+            if (el.media && el.media !== 'all') {
+              try { if (!matchMedia(el.media).matches) continue; } catch { continue; }
+            }
+            let rules = -1;
+            try { rules = el.sheet?.cssRules.length ?? -1; } catch { continue; }
+            if (rules <= 0) return true;
+          }
+          return false;
+        });
+        if (unstyled) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'stylesheet_empty' });
+        // Reveal runs after the settle: late-activating slides (aria-hidden removed post-load) are revealed too.
         await page.evaluate(() => {
           const excluded = 'nav,header,dialog,[role="navigation"],[role="banner"],[role="dialog"],[role="alertdialog"],[role="menu"],[role="menubar"],[aria-modal="true"],[aria-hidden="true"],[hidden],[popover],details:not([open]),[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],#usercentrics-root,#usercentrics-cmp-ui';
           const blocked = new Set<Element>(), transparent = new Set<Element>(), reveal: HTMLElement[] = [];
           for (const el of document.querySelectorAll<HTMLElement>('body *')) {
             const style = getComputedStyle(el), rect = el.getBoundingClientRect();
-            const zeroOpacity = Number(style.opacity) === 0;
+            // Scroll-reveal themes (Shopify Dawn) rest at opacity 0.01; the animation freeze above leaves them there.
+            const zeroOpacity = Number(style.opacity) <= 0.02;
             if (zeroOpacity || transparent.has(el.parentElement!)) transparent.add(el);
             // shortcut: freeze overlapping absolute slide groups on their visible or first state; refine for other carousel layouts.
             let inactivePanel = zeroOpacity && style.position === 'absolute' && style.pointerEvents === 'none';
@@ -494,16 +582,34 @@ export class Screenshotter {
             }
             // Overlays marked for hiding (including late absolute ones) must never be revealed.
             if (blocked.has(el.parentElement!) || el.hasAttribute('data-ac-video-fixed') || el.matches(excluded) || ['fixed', 'sticky'].includes(style.position) || inactivePanel) {
-              // Preserve invisibility inherited from a reveal parent that will become visible below.
+              // Preserve invisibility inherited from a reveal parent that will become visible below; own fading elements keep theirs so slider fades still complete.
               if (!blocked.has(el.parentElement!)) {
-                if (transparent.has(el)) el.style.setProperty('opacity', '0', 'important');
+                if (transparent.has(el) && Number(style.opacity) > 0.02) el.style.setProperty('opacity', '0', 'important');
                 if (style.visibility !== 'visible') el.style.setProperty('visibility', 'hidden', 'important');
               }
               blocked.add(el); continue;
             }
             if (rect.width <= 0 || rect.height <= 0) continue;
-            const movedOffscreen = style.transform !== 'none' && (rect.right <= 0 || rect.left >= innerWidth || rect.bottom + scrollY <= 0);
-            if (zeroOpacity || style.visibility !== 'visible' || movedOffscreen) reveal.push(el);
+            // Wider-than-viewport strips are slider tracks, never off-canvas panels; resetting their transform parks the slider mid-way.
+            const movedOffscreen = style.transform !== 'none' && rect.width <= innerWidth && (rect.right <= 0 || rect.left >= innerWidth || rect.bottom + scrollY <= 0);
+            if (zeroOpacity || style.visibility !== 'visible' || movedOffscreen) {
+              // A contentless white veil (slider overlay link) would cover real content with opaque white; dark and transparent ones reveal as before.
+              // Hidden slider sources (zero-size images) are not content; title is metadata (Nivo stores captions there), not rendered content.
+              const bg = style.backgroundColor.match(/rgba?\(([^)]+)\)/);
+              const bgParts = bg ? bg[1].split(',').map(part => parseFloat(part)) : [];
+              const whiteVeil = bgParts.length >= 3 && (bgParts[3] ?? 1) >= 1 && (0.2126 * bgParts[0] + 0.7152 * bgParts[1] + 0.0722 * bgParts[2]) > 127;
+              const media = el.matches('img,svg,canvas,video,picture') || style.backgroundImage !== 'none' || [...el.querySelectorAll('img,svg,canvas,video,picture')].some(m => { const r = m.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+              if (!(el.textContent || '').trim() && !el.getAttribute('aria-label') && !media && whiteVeil) continue;
+              // Contents of a transformed carrier (slider slides) follow its reset; resetting them too garbles the layout.
+              if (movedOffscreen && !zeroOpacity && style.visibility === 'visible') {
+                let carried = false;
+                for (let node = el.parentElement; node; node = node.parentElement) {
+                  if (getComputedStyle(node).transform !== 'none') { carried = true; break; }
+                }
+                if (carried) continue;
+              }
+              reveal.push(el);
+            }
           }
           for (const el of reveal) {
             el.style.setProperty('opacity', '1', 'important');
@@ -511,25 +617,36 @@ export class Screenshotter {
             el.style.setProperty('transform', 'none', 'important');
           }
         });
+        await settleWait(ms => page.waitForTimeout(ms), 300);
         const height = await page.evaluate(() => Math.max(1080, Math.min(8000, Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))));
-        const takeScreenshot = () => page.screenshot({ path: output, fullPage: true, clip: { x: 0, y: 0, width: 1920, height }, timeout: remaining() });
+        const takeScreenshot = (file = output) => page.screenshot({ path: file, fullPage: true, clip: { x: 0, y: 0, width: 1920, height }, timeout: remaining() });
         // A single-color first screen must never become a finished video; unreadable probe values count as OK.
-        const singleColor = async (): Promise<boolean> => {
-          const stats = await mediaCommand([...FFMPEG, '-i', output, '-vf', 'crop=1920:1080:0:0,scale=256:-1,signalstats,metadata=print:file=-', '-f', 'null', '-']).catch(() => '');
+        const singleColor = async (file = output): Promise<boolean> => {
+          const stats = await mediaCommand([...FFMPEG, '-i', file, '-vf', 'crop=1920:1080:0:0,scale=256:-1,signalstats,metadata=print:file=-', '-f', 'null', '-']).catch(() => '');
           const ymin = Number(/YMIN=([0-9.]+)/.exec(stats)?.[1]), ymax = Number(/YMAX=([0-9.]+)/.exec(stats)?.[1]);
           return Number.isFinite(ymin) && Number.isFinite(ymax) && ymax - ymin <= 12;
         };
         await takeScreenshot();
-        if (await singleColor()) throw new RenderError('website_blank', { stage: 'capture', detail: 'single_color' });
-        // A nearly empty first screen (e.g. an unpainted canvas) gets one grace period and recheck; unreadable shares count as OK.
-        const share = await mainColorShare(output);
-        if (share !== undefined && share >= NEAR_EMPTY_MAIN_COLOR_SHARE) {
+        // A largely empty first screen (single-color or nearly empty) gets exactly one second attempt; the better shot wins.
+        const firstSingle = await singleColor(), firstShare = await mainColorShare(output);
+        const rank = (single: boolean, share: number | undefined): number => single ? 2 : share !== undefined && share >= NEAR_EMPTY_MAIN_COLOR_SHARE ? 1 : 0;
+        if (rank(firstSingle, firstShare) > 0) {
           const wait = (() => { try { return Math.min(3000, remaining()); } catch { return 0; } })();
           if (wait > 0) await page.waitForTimeout(wait);
-          await takeScreenshot();
-          if (await singleColor()) throw new RenderError('website_blank', { stage: 'capture', detail: 'single_color' });
-          const second = await mainColorShare(output);
-          if (second !== undefined && second >= NEAR_EMPTY_MAIN_COLOR_SHARE) throw new RenderError('website_blank', { stage: 'capture', detail: 'near_empty' });
+          const retry = output + '.retry.png';
+          await takeScreenshot(retry);
+          let single = firstSingle, share = firstShare;
+          try {
+            const secondSingle = await singleColor(retry), secondShare = await mainColorShare(retry);
+            if (rank(secondSingle, secondShare) < rank(firstSingle, firstShare)) {
+              await rename(retry, output);
+              single = secondSingle; share = secondShare;
+            }
+          } finally {
+            await rm(retry, { force: true });
+          }
+          if (single) throw new RenderError('website_blank', { stage: 'capture', detail: 'single_color' });
+          if (share !== undefined && share >= NEAR_EMPTY_MAIN_COLOR_SHARE) throw new RenderError('website_blank', { stage: 'capture', detail: 'near_empty' });
         }
         // A solid footer would scroll into emptiness; end the capture at the last content row plus a margin.
         await (async () => {

@@ -1,0 +1,25 @@
+<!doctype html>
+<!-- G-C1-SETTLE/Retry (vgl. oBCs): Haengendes Bild pinnt den 1. Shot mit Markierung, spaeter ohne; der erste zaehlt. -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Seite</title>
+<style>
+  body{margin:0;height:2000px;background:#fff;color:#000;font-family:sans-serif}
+  #mark{position:absolute;left:100px;top:100px;font-size:12px;color:#f00}
+  #pin{position:absolute;left:900px;top:500px;width:100px;height:100px}
+</style></head>
+<body>
+<div id="mark">x</div>
+<script>
+window.addEventListener('load', () => {
+  const img = document.createElement('img');
+  img.id = 'pin';
+  img.alt = '';
+  img.src = '/hang';
+  document.body.appendChild(img);
+});
+setTimeout(() => {
+  document.getElementById('mark').remove();
+  document.getElementById('pin').remove();
+  fetch('/__ping?name=retry-keeps-better.html');
+}, 6500);
+</script>
+</body></html>

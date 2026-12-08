@@ -39,6 +39,21 @@ async function withServer(t: { diagnostic(msg: string): void }, run: (base: stri
       response.end('/* Kommentar ohne Regeln (leeres Child-Thema, Fall 650p) */\n');
       return;
     }
+    if (url === '/theme-ok-b.css') {
+      response.setHeader('content-type', 'text/css');
+      response.end('body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}.banner{height:400px;background:#000;color:#fff}main{padding:100px 20px}\n');
+      return;
+    }
+    if (url === '/side-ok-b.css') {
+      response.setHeader('content-type', 'text/css');
+      response.end('main{line-height:1.5}.deco{color:#333}\n');
+      return;
+    }
+    if (url === '/wrongtype-b.css') {
+      response.setHeader('content-type', 'text/html');
+      response.end('<!doctype html><title>Fehler</title><p>Nicht gefunden</p>\n');
+      return;
+    }
     try {
       response.setHeader('content-type', 'text/html');
       response.end(await readFile(path.join(overlayDir, path.basename(url.split('?')[0])), 'utf8'));
@@ -203,6 +218,38 @@ test('C1: comment-only stylesheet captures fine, no empty failure', async t => {
       const started = Date.now();
       const capture = await screenshotter.capture(`${base}/empty-css-b.html`, path.join(dir, 'page.png'));
       t.diagnostic(`empty-css capture took ${Date.now() - started} ms`);
+      const pixels = await grayPixels(capture.path, [[950, 200], [100, 900]], path.join(dir, 'page.pgm'));
+      assert.ok(pixels[0] < 10, `banner paints (${pixels[0]})`);
+      assert.ok(pixels[1] > 245, `background stays clean (${pixels[1]})`);
+    } finally { await screenshotter.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+});
+
+test('C1: styled page with an extra 404 stylesheet still captures', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
+  await withServer(t, async base => {
+    const dir = testDir('c1b-extra404');
+    const screenshotter = new Screenshotter(dir, 1, 120_000);
+    try {
+      const started = Date.now();
+      const capture = await screenshotter.capture(`${base}/styled-extra-404-b.html`, path.join(dir, 'page.png'));
+      t.diagnostic(`extra-404 capture took ${Date.now() - started} ms`);
+      const pixels = await grayPixels(capture.path, [[950, 200], [100, 900]], path.join(dir, 'page.pgm'));
+      assert.ok(pixels[0] < 10, `banner paints (${pixels[0]})`);
+      assert.ok(pixels[1] > 245, `background stays clean (${pixels[1]})`);
+    } finally { await screenshotter.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+});
+
+test('C1: styled page with an HTML error page as stylesheet still captures', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'chromium')) return;
+  await withServer(t, async base => {
+    const dir = testDir('c1b-wrongtype');
+    const screenshotter = new Screenshotter(dir, 1, 120_000);
+    try {
+      const started = Date.now();
+      const capture = await screenshotter.capture(`${base}/styled-wrongtype-b.html`, path.join(dir, 'page.png'));
+      t.diagnostic(`wrongtype capture took ${Date.now() - started} ms`);
       const pixels = await grayPixels(capture.path, [[950, 200], [100, 900]], path.join(dir, 'page.pgm'));
       assert.ok(pixels[0] < 10, `banner paints (${pixels[0]})`);
       assert.ok(pixels[1] > 245, `background stays clean (${pixels[1]})`);

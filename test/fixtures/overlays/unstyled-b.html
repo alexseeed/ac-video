@@ -1,10 +1,12 @@
 <!doctype html>
-<!-- C1 ohne CSS: Theme-Stylesheet fehlt (404). Darf kein ungestyltes Video
-     geben, sondern website_unreachable für den Backoff-Retry. -->
+<!-- C1 ohne CSS: Theme-Stylesheet fehlt (404), intakte Neben-CSS und Inline-Regeln
+     (Muster espressa.ch: animate.min.css, doofinder.css, Inline-Blöcke) stylen den
+     Body trotzdem nicht (Margin 8px, Times). Darf kein ungestyltes Video geben,
+     sondern website_unreachable für den Backoff-Retry. -->
 <html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Shop</title>
 <link rel="stylesheet" href="/missing-b.css">
+<link rel="stylesheet" href="/side-ok-b.css">
 <style>
-  body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}
   main{padding:100px 20px}
 </style></head>
 <body>

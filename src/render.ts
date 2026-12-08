@@ -570,11 +570,12 @@ export class Screenshotter {
         await settleWait(ms => page.waitForLoadState('networkidle', { timeout: ms }), await page.evaluate(firstScreenSettled) ? 800 : 2000);
         await settleWait(ms => page.waitForFunction(firstScreenSettled, null, { timeout: ms, polling: 250 }), 3000);
         // A failed theme stylesheet (error page instead of CSS) parses to zero rules; fail for retry instead of shipping an unstyled video.
-        // shortcut: zero-rule stylesheets pass unless their load failed on the network; an error page served as 200 text/css passes too.
+        // shortcut: a dead side CSS on a styled page passes; an error page served as 200 text/css passes too.
         const styleOrigin = (() => { try { return new URL(page.url()).origin; } catch { return ''; } })();
         const failed = [...failedStyles].filter(link => { try { return new URL(link).origin === styleOrigin; } catch { return false; } });
         const unstyled = await page.evaluate((failedLinks: string[]) => {
           const failedUrls = new Set(failedLinks);
+          let failedLink = false;
           for (const link of document.querySelectorAll('link[rel~="stylesheet"]')) {
             const el = link as HTMLLinkElement;
             if (el.disabled) continue;
@@ -583,9 +584,12 @@ export class Screenshotter {
             }
             let rules = -1;
             try { rules = el.sheet?.cssRules.length ?? -1; } catch { continue; }
-            if (rules <= 0 && failedUrls.has(el.href)) return true;
+            if (rules <= 0 && failedUrls.has(el.href)) { failedLink = true; break; }
           }
-          return false;
+          // Rule counts cannot tell them apart (espressa keeps 250+ working side rules); only a body at browser-default margins is really unstyled.
+          if (!failedLink) return false;
+          const body = getComputedStyle(document.body);
+          return body.marginTop === '8px' && body.marginRight === '8px' && body.marginBottom === '8px' && body.marginLeft === '8px';
         }, failed);
         if (unstyled) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'stylesheet_empty' });
         // Reveal runs after the settle: late-activating slides (aria-hidden removed post-load) are revealed too.

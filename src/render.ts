@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { promises as dnsPromises, type LookupAddress } from 'node:dns';
+import { BlockList, isIP } from 'node:net';
 import { createReadStream } from 'node:fs';
 import { readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -281,6 +283,47 @@ async function httpFallback(context: BrowserContext, url: string, remaining: () 
   }
   return { page, response, host };
 }
+// SSRF-Schutz (Befund 7uqq): Lead-Websites sind öffentlich; der Renderer lädt nie private,
+// lokale oder Link-Local-Adressen. Tests schalten die Sperre per ALLOW_PRIVATE_WEBSITES=1 aus;
+// der Worker verweigert dann außerhalb von NODE_ENV=test den Start (assertTestExceptionAllowed).
+// shortcut: DNS-Rebinding bleibt möglich (Chromium löst selbst noch einmal auf), NAT64 64:ff9b::/96 ist nicht gesperrt; beides angehen, sobald die Bedrohungslage es verlangt.
+const PRIVATE_NETWORKS = new BlockList();
+for (const [network, prefix] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16], ['198.18.0.0', 15]] as const) PRIVATE_NETWORKS.addSubnet(network, prefix, 'ipv4');
+PRIVATE_NETWORKS.addAddress('::', 'ipv6');
+PRIVATE_NETWORKS.addAddress('::1', 'ipv6');
+PRIVATE_NETWORKS.addSubnet('fc00::', 7, 'ipv6');
+PRIVATE_NETWORKS.addSubnet('fe80::', 10, 'ipv6');
+
+export function privateAdresse(ip: string): boolean {
+  const version = isIP(ip);
+  if (!version) return false;
+  return PRIVATE_NETWORKS.check(ip, version === 4 ? 'ipv4' : 'ipv6');
+}
+
+export type WebsiteLookup = (hostname: string, options: { all: true }) => Promise<LookupAddress[]>;
+
+export async function anfrageErlaubt(url: string, lookup: WebsiteLookup = dnsPromises.lookup): Promise<boolean> {
+  if (process.env.ALLOW_PRIVATE_WEBSITES === '1') return true;
+  let parsed: URL;
+  try { parsed = new URL(url); } catch { return false; }
+  if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') return true;
+  if (!safeHttpUrl(url)) return false;
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (isIP(host)) return !privateAdresse(host);
+  const name = host.toLowerCase().replace(/\.$/, '');
+  if (name === 'localhost' || name.endsWith('.localhost') || name.endsWith('.local') || name.endsWith('.internal')) return false;
+  let adressen: LookupAddress[];
+  try { adressen = await lookup(host, { all: true }); } catch { return false; }
+  if (!Array.isArray(adressen) || adressen.length === 0) return false;
+  return !adressen.some(eintrag => privateAdresse(eintrag.address));
+}
+
+// Testmodus ist NODE_ENV=test, gesetzt von `npm test`; worker.env setzt NODE_ENV nie.
+export function assertTestExceptionAllowed(): void {
+  if (process.env.ALLOW_PRIVATE_WEBSITES === '1' && process.env.NODE_ENV !== 'test')
+    throw new Error('Refusing to start with ALLOW_PRIVATE_WEBSITES=1 outside tests (NODE_ENV=test); unset it for production');
+}
+
 export class Screenshotter {
   private browser?: Promise<Browser>;
   private queue: Semaphore;

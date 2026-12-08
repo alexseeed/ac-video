@@ -1,0 +1,43 @@
+<!doctype html>
+<!-- G-C2-TIMER (vgl. Z7xEnXAjbdYS derbaukasten): Geschenk-Karte mit iframe erscheint
+     per Timer erst nach der zweiten Overlay-Markierung (hier: sobald das Hide-Style
+     der Capture-Pipeline im DOM ist + 100 ms). Neutralisiert, keine Markennamen. -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Shop</title>
+<style>
+  body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}
+  header{position:fixed;top:0;left:0;width:100%;height:80px;background:#0000ff;color:#fff}
+  main{padding:100px 20px}
+  .tile{position:absolute;left:900px;top:500px;width:100px;height:100px;background:#000}
+</style></head>
+<body>
+<header>Platzhalter-Header</header>
+<main><h1>Platzhalter-Titel</h1><p>Platzhalter-Text mit genug Inhalt für den Blank-Check.</p></main>
+<div class="tile"></div>
+<div style="position:absolute;left:1400px;top:100px;width:400px;height:200px;background:#888"></div>
+<script>
+  let done = false;
+  function insert() {
+    if (done) return; done = true;
+    fetch('/__ping?name=late-popup-timer.html');
+    document.body.style.overflow = 'hidden';
+    document.body.style.filter = 'brightness(0.7)';
+    const veil = document.createElement('div');
+    veil.id = 'gift-veil';
+    veil.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%;z-index:2000;background:rgba(0,0,0,0.5)';
+    const card = document.createElement('div');
+    card.id = 'gift-card';
+    card.style.cssText = 'position:fixed;left:710px;top:390px;width:500px;height:300px;z-index:2001;background:rgb(200,30,30);color:#fff';
+    card.innerHTML = '<p>Platzhalter-Geschenk: Treuebonus sichern.</p><iframe title="Platzhalter" srcdoc="<p>Platzhalter-Inhalt</p>" style="width:460px;height:180px;border:0;background:#fff"></iframe>';
+    document.body.appendChild(veil);
+    document.body.appendChild(card);
+  }
+  new MutationObserver(() => {
+    for (const style of document.querySelectorAll('style')) {
+      if (style.textContent.includes('[data-ac-video-fixed]{visibility:hidden')) {
+        setTimeout(insert, 100);
+        return;
+      }
+    }
+  }).observe(document.head, { childList: true });
+</script>
+</body></html>

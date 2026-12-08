@@ -1,0 +1,18 @@
+<!doctype html>
+<!-- N-NEG2: sticky Navigation am oberen Rand (volle Breite, 48 px). Bleibt ueber die
+     Header-Freistellung erhalten (eigener Header-Capture); kein Overlay-Verlust. -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Shop</title>
+<style>
+  body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}
+  nav{position:sticky;top:0;width:100%;height:48px;background:#0000ff;color:#fff}
+  nav span{display:inline-block;margin:14px 0 0 100px;font-size:16px}
+  main{padding:40px 20px}
+  .tile{position:absolute;left:900px;top:500px;width:100px;height:100px;background:#000}
+</style></head>
+<body>
+<nav><span>Start</span><span>Angebot</span><span>Kontakt</span></nav>
+<main><h1>Platzhalter-Titel</h1><p>Platzhalter-Text mit genug Inhalt für den Blank-Check.</p></main>
+<div class="tile"></div>
+<div style="position:absolute;left:1400px;top:100px;width:400px;height:200px;background:#888"></div>
+<script>fetch('/__ping?name=sticky-nav.html')</script>
+</body></html>

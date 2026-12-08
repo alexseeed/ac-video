@@ -457,7 +457,7 @@ export class Screenshotter {
         }
         // Late shop overlays (timers, scroll triggers) appear after the first marking pass; mark them too, except the header.
         // shortcut: overlays are hidden, never accepted or closed; revisit if a shop blocks first paint until consent.
-        await page.evaluate(() => {
+        const markOverlays = async (): Promise<void> => { await page.evaluate(() => {
           const headerAncestors = new Set<Element>();
           for (const header of document.querySelectorAll('[data-ac-video-header]')) for (let node = header.parentElement; node; node = node.parentElement) headerAncestors.add(node);
           const fixedContext = new Set<Element>();
@@ -498,7 +498,8 @@ export class Screenshotter {
             el.style.removeProperty('overflow'); el.style.removeProperty('overflow-x'); el.style.removeProperty('overflow-y');
             el.style.removeProperty('filter'); el.style.removeProperty('opacity');
           }
-        });
+        }); };
+        await markOverlays();
         // Timed hint tooltips (Google Maps shows them unprompted and hides them seconds later) would
         // otherwise be captured mid-hint; role-less duplicates hide via the fixed rule below.
         // shortcut: light DOM only, duplicates of aria-label/title; revisit when a tooltip hides elsewhere.
@@ -619,7 +620,8 @@ export class Screenshotter {
         });
         await settleWait(ms => page.waitForTimeout(ms), 300);
         const height = await page.evaluate(() => Math.max(1080, Math.min(8000, Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))));
-        const takeScreenshot = (file = output) => page.screenshot({ path: file, fullPage: true, clip: { x: 0, y: 0, width: 1920, height }, timeout: remaining() });
+        // Timer popups can arrive during the settle waits; mark them again right before each shot.
+        const takeScreenshot = async (file = output) => { await markOverlays(); return page.screenshot({ path: file, fullPage: true, clip: { x: 0, y: 0, width: 1920, height }, timeout: remaining() }); };
         // A single-color first screen must never become a finished video; unreadable probe values count as OK.
         const singleColor = async (file = output): Promise<boolean> => {
           const stats = await mediaCommand([...FFMPEG, '-i', file, '-vf', 'crop=1920:1080:0:0,scale=256:-1,signalstats,metadata=print:file=-', '-f', 'null', '-']).catch(() => '');

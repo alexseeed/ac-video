@@ -1,0 +1,46 @@
+<!doctype html>
+<!-- G-C2-TIMER (vgl. zjNr95wZOvde v-vongoat): Newsletter-Modal erscheint per
+     Scroll+Timer erst nach der zweiten Overlay-Markierung (Scroll war passiert und
+     Hide-Style der Capture-Pipeline ist im DOM + 100 ms). Neutralisiert. -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Shop</title>
+<style>
+  body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}
+  header{position:fixed;top:0;left:0;width:100%;height:80px;background:#0000ff;color:#fff}
+  main{padding:100px 20px}
+  .tile{position:absolute;left:900px;top:500px;width:100px;height:100px;background:#000}
+</style></head>
+<body>
+<header>Platzhalter-Header</header>
+<main><h1>Platzhalter-Titel</h1><p>Platzhalter-Text mit genug Inhalt für den Blank-Check.</p></main>
+<div class="tile"></div>
+<div style="position:absolute;left:1400px;top:100px;width:400px;height:200px;background:#888"></div>
+<script>
+  let done = false, scrolled = false, marked = false;
+  addEventListener('scroll', () => { scrolled = true; maybe(); }, { passive: true });
+  function maybe() {
+    if (done || !scrolled || !marked) return; done = true;
+    setTimeout(insert, 100);
+  }
+  function insert() {
+    fetch('/__ping?name=late-popup-scroll.html');
+    document.body.style.overflow = 'hidden';
+    const veil = document.createElement('div');
+    veil.id = 'news-veil';
+    veil.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%;z-index:3000;background:rgba(0,0,0,0.5)';
+    const card = document.createElement('div');
+    card.id = 'news-card';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    card.style.cssText = 'position:fixed;left:710px;top:390px;width:500px;height:300px;z-index:3001;background:rgb(200,30,30);color:#fff';
+    card.innerHTML = '<p>Platzhalter-Newsletter: Anmelden und Platzhalter-Rabatt erhalten.</p><button type="button">Platzhalter-Button</button>';
+    document.body.appendChild(veil);
+    document.body.appendChild(card);
+  }
+  new MutationObserver(() => {
+    if (marked) return;
+    for (const style of document.querySelectorAll('style')) {
+      if (style.textContent.includes('[data-ac-video-fixed]{visibility:hidden')) { marked = true; maybe(); return; }
+    }
+  }).observe(document.head, { childList: true });
+</script>
+</body></html>

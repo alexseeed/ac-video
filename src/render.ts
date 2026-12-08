@@ -314,19 +314,22 @@ export class Screenshotter {
       // A failed theme stylesheet (error page instead of CSS) parses to zero rules, but so does a
       // comment-only one; record network failures so the stylesheet guard below can tell them apart.
       const failedStyles = new Set<string>();
-      context.on('response', response => {
-        if (response.request().resourceType() !== 'stylesheet') return;
-        const status = response.status();
-        if (status >= 300 && status < 400) return;
-        const url = response.url();
-        if (!url.startsWith('http')) return;
-        const type = response.headers()['content-type'] ?? '';
-        if (status >= 400 || !type.includes('css')) failedStyles.add(url);
-      });
-      context.on('requestfailed', request => {
-        if (request.resourceType() !== 'stylesheet') return;
-        if (request.url().startsWith('http')) failedStyles.add(request.url());
-      });
+      // Test doubles replace the browser context without event support; without evidence the guard below passes.
+      if (typeof context.on === 'function') {
+        context.on('response', response => {
+          if (response.request().resourceType() !== 'stylesheet') return;
+          const status = response.status();
+          if (status >= 300 && status < 400) return;
+          const url = response.url();
+          if (!url.startsWith('http')) return;
+          const type = response.headers()['content-type'] ?? '';
+          if (status >= 400 || !type.includes('css')) failedStyles.add(url);
+        });
+        context.on('requestfailed', request => {
+          if (request.resourceType() !== 'stylesheet') return;
+          if (request.url().startsWith('http')) failedStyles.add(request.url());
+        });
+      }
       const deadline = Date.now() + this.timeoutMs;
       const remaining = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new RenderError('render_failed', { stage: 'capture', detail: 'deadline' }); return ms; };
       // C1 readiness waits share one 4 s budget per capture; the screenshot keeps its 4 s reserve.

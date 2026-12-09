@@ -1,0 +1,32 @@
+<!doctype html>
+<!-- Seiten-Fade-in (vgl. Shopware-Theme): Das Stylesheet startet mit
+     body{opacity:0}, ein Skript stellt nach dem Laden inline opacity:1 her.
+     Die Aufnahme darf dieses Inline-Opacity nicht entfernen. -->
+<html lang="de"><head><meta charset="utf-8"><title>Platzhalter-Shop</title>
+<style>
+  body{opacity:0}
+  body{margin:0;height:1500px;background:#fff;color:#000;font-family:sans-serif}
+  header{position:fixed;top:0;left:0;width:100%;height:80px;background:#0000ff;color:#fff}
+  nav{position:absolute;left:0;top:80px;width:1920px;height:56px;background:#eee}
+  nav span{display:inline-block;margin:18px 0 0 40px;font-size:16px}
+  h1{position:absolute;left:40px;top:150px;margin:0;font-size:48px;font-weight:normal}
+  p{position:absolute;left:40px;margin:0;font-size:20px}
+  #logo{position:absolute;left:40px;top:420px;width:260px;height:120px;background:#000}
+  .tile{position:absolute;left:900px;top:500px;width:100px;height:100px;background:#000}
+  #consent-bar{position:fixed;left:0;right:0;bottom:0;height:76px;z-index:1040;background:#222;color:#fff}
+  #consent-bar p{position:static}
+</style></head>
+<body>
+<header>Platzhalter-Header</header>
+<nav><span>Start</span><span>Arbeit</span><span>Kontakt</span></nav>
+<main><h1>Platzhalter-Titel</h1></main>
+<p style="top:230px">Kurze Zeile eins.</p>
+<p style="top:270px">Kurze Zeile zwei.</p>
+<div id="logo"></div>
+<div class="tile"></div>
+<div id="consent-bar"><p>Platzhalter-Hinweis: Diese Seite nutzt Cookies.</p></div>
+<script>
+  document.body.style.opacity = '1';
+  fetch('/__ping?name=fadein-body.html');
+</script>
+</body></html>

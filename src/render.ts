@@ -645,6 +645,11 @@ export class Screenshotter {
               el.style.setProperty('position', 'relative', 'important');
               continue;
             }
+            // Fixed parallax heroes are content, not overlays: viewport-sized, stacked behind everything (z auto), no overlay markers.
+            // Page-level state (cookies-not-set on body) is not an overlay marker.
+            // shortcut: a fullscreen fixed overlay without z-index and without overlay markers stays visible; extend the markers when a sample shows it.
+            const marker = style.position === 'fixed' ? el.closest('header,nav,aside,dialog,[role="banner"],[role="navigation"],[role="dialog"],[role="alertdialog"],[aria-modal="true"],[aria-hidden="true"],[hidden],[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i]') : null;
+            if (style.position === 'fixed' && rect.width >= innerWidth * .5 && rect.height > 220 && Number.isNaN(Number.parseInt(style.zIndex, 10)) && (marker === null || marker === document.body || marker === document.documentElement)) continue;
             el.setAttribute('data-ac-video-fixed', '');
             if (style.visibility === 'visible' && Number(style.opacity) > 0 && rect.top >= -1 && rect.top < 10 && rect.width >= innerWidth * .5 && rect.height <= 220) {
               el.setAttribute('data-ac-video-header', '');
@@ -733,13 +738,18 @@ export class Screenshotter {
               if (el.matches('img,svg,canvas,video') && el.closest('main,article,[role="main"]')) continue;
               const style = getComputedStyle(el);
               const ownFixed = style.position === 'fixed';
-              const inFixedContext = inFixed || ownFixed || (el.parentElement !== null && fixedContext.has(el.parentElement));
+              const rect = el.getBoundingClientRect();
+              // A fixed body/html is a modal scroll lock, not an overlay: content below it must stay visible.
+              const parentFixed = el.parentElement !== null && el.parentElement !== document.body && el.parentElement !== document.documentElement && fixedContext.has(el.parentElement);
+              // Fixed parallax heroes are content (same rule as the header pass above); their children inherit no fixed context either.
+              const marker = ownFixed ? el.closest('header,nav,aside,dialog,[role="banner"],[role="navigation"],[role="dialog"],[role="alertdialog"],[aria-modal="true"],[aria-hidden="true"],[hidden],[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i]') : null;
+              const fixedContent = ownFixed && rect.width >= innerWidth * .5 && rect.height > 220 && Number.isNaN(Number.parseInt(style.zIndex, 10)) && (marker === null || marker === document.body || marker === document.documentElement);
+              const inFixedContext = inFixed || (ownFixed && !fixedContent) || parentFixed;
               if (inFixedContext) fixedContext.add(el);
               if (el.shadowRoot) { shadowHosts.set(el.shadowRoot, el); roots.push({ root: el.shadowRoot, inFixed: inFixedContext, host: el }); }
               if (el === document.documentElement || el === document.body || el.closest('[data-ac-video-header]') || headerAncestors.has(el)) continue;
-              const rect = el.getBoundingClientRect();
               if (rect.width === 0 || rect.height === 0 || style.visibility !== 'visible' || Number(style.opacity) <= 0) continue;
-              if (inFixedContext || ((style.position === 'absolute' || ownFixed) && Number.parseInt(style.zIndex, 10) >= 1000)) {
+              if (!fixedContent && (inFixedContext || ((style.position === 'absolute' || ownFixed) && Number.parseInt(style.zIndex, 10) >= 1000))) {
                 el.setAttribute('data-ac-video-fixed', '');
                 // Document CSS cannot reach into shadow roots, so hide marked shadow elements inline as well.
                 if (host !== null) { el.style.setProperty('visibility', 'hidden', 'important'); hostsWithMarks.add(host); }
@@ -756,9 +766,11 @@ export class Screenshotter {
             if (outer !== undefined) { el.style.setProperty('visibility', 'hidden', 'important'); hostsWithMarks.add(outer); }
           }
           // Modal scroll locks and dimming only matter for the screenshot; the page is discarded afterwards.
+          // Opacity and filter are set, not removed: removing an inline opacity falls back to a stylesheet fade-in (body{opacity:0}).
           for (const el of [document.documentElement, document.body]) {
             el.style.removeProperty('overflow'); el.style.removeProperty('overflow-x'); el.style.removeProperty('overflow-y');
-            el.style.removeProperty('filter'); el.style.removeProperty('opacity');
+            el.style.setProperty('filter', 'none', 'important');
+            el.style.setProperty('opacity', '1', 'important');
           }
         }); };
         await markOverlays();

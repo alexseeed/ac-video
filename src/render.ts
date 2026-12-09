@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as dnsPromises, type LookupAddress } from 'node:dns';
-import { BlockList, isIP } from 'node:net';
+import { createServer, request as httpRequest, type Server } from 'node:http';
+import { BlockList, connect as netConnect, isIP } from 'node:net';
 import { createReadStream } from 'node:fs';
 import { readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -285,11 +286,13 @@ async function httpFallback(context: BrowserContext, url: string, remaining: () 
   }
   return { page, response, host };
 }
-// SSRF-Schutz (Befund 7uqq): Lead-Websites sind öffentlich; der Renderer lädt nie private,
+// SSRF-Schutz (Befund 7uqq, SSRF2): Lead-Websites sind öffentlich; der Renderer lädt nie private,
 // lokale oder Link-Local-Adressen. Tests schalten die Sperre per ALLOW_PRIVATE_WEBSITES=1 aus;
 // der Worker verweigert dann außerhalb von NODE_ENV=test den Start (assertTestExceptionAllowed).
-// shortcut: DNS-Rebinding bleibt möglich (Chromium löst selbst noch einmal auf), NAT64 64:ff9b::/96 ist nicht gesperrt; beides angehen, sobald die Bedrohungslage es verlangt.
-// shortcut: Redirect-Hops umgehen context.route, eine 302-Umleitung einer Unterressource auf privat lädt trotzdem; nur Navigationen fängt die End-URL-Prüfung. Beheben, sobald ein Fall es zeigt.
+// Chromium geht durch den lokalen Proxy unten: Der löst jeden Host selbst auf, prüft jede Adresse
+// mit privateAdresse und verbindet genau diese IP. Das schließt DNS-Rebinding (Prüfung und Verbindung
+// nutzen dieselbe Antwort) und Redirect-Hops von Unterressourcen (jeder Hop geht durch den Proxy).
+// shortcut: nur das Well-known-NAT64-Präfix 64:ff9b::/96; lokale NAT64-Präfixe (RFC 8219) sind ohne Netzkonfiguration nicht erkennbar.
 const PRIVATE_NETWORKS = new BlockList();
 for (const [network, prefix] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16], ['198.18.0.0', 15]] as const) PRIVATE_NETWORKS.addSubnet(network, prefix, 'ipv4');
 PRIVATE_NETWORKS.addAddress('::', 'ipv6');
@@ -297,28 +300,147 @@ PRIVATE_NETWORKS.addAddress('::1', 'ipv6');
 PRIVATE_NETWORKS.addSubnet('fc00::', 7, 'ipv6');
 PRIVATE_NETWORKS.addSubnet('fe80::', 10, 'ipv6');
 
+function ipv6Bytes(ip: string): number[] | undefined {
+  const seiten = ip.split('::');
+  if (seiten.length > 2) return undefined;
+  const worte: number[] = [];
+  for (const [i, seite] of seiten.entries()) {
+    if (seite === '') continue;
+    for (const gruppe of seite.split(':')) {
+      if (gruppe.includes('.')) {
+        const teile = gruppe.split('.');
+        if (teile.length !== 4) return undefined;
+        const zahlen: number[] = [];
+        for (const teil of teile) {
+          if (!/^\d{1,3}$/.test(teil) || Number(teil) > 255) return undefined;
+          zahlen.push(Number(teil));
+        }
+        worte.push(zahlen[0] * 256 + zahlen[1], zahlen[2] * 256 + zahlen[3]);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(gruppe)) return undefined;
+        worte.push(parseInt(gruppe, 16));
+      }
+    }
+    if (i === 0 && seiten.length === 2) worte.push(-1);
+  }
+  const luecke = worte.indexOf(-1);
+  if (luecke === -1) {
+    if (worte.length !== 8) return undefined;
+  } else {
+    const fehlend = 8 - (worte.length - 1);
+    if (fehlend < 1) return undefined;
+    worte.splice(luecke, 1, ...new Array(fehlend).fill(0));
+  }
+  return worte.flatMap(w => [w >> 8, w & 0xff]);
+}
+
 export function privateAdresse(ip: string): boolean {
   const version = isIP(ip);
   if (!version) return false;
-  return PRIVATE_NETWORKS.check(ip, version === 4 ? 'ipv4' : 'ipv6');
+  if (PRIVATE_NETWORKS.check(ip, version === 4 ? 'ipv4' : 'ipv6')) return true;
+  // NAT64 (RFC 6052) transportiert IPv4 in 64:ff9b::/96; nur eingebettet private Ziele sperren,
+  // öffentliche bleiben über NAT64 erreichbar.
+  if (version !== 6) return false;
+  const bytes = ipv6Bytes(ip);
+  if (!bytes || bytes[0] !== 0x00 || bytes[1] !== 0x64 || bytes[2] !== 0xff || bytes[3] !== 0x9b
+    || bytes.slice(4, 12).some(b => b !== 0)) return false;
+  return PRIVATE_NETWORKS.check(`${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}`, 'ipv4');
 }
 
 export type WebsiteLookup = (hostname: string, options: { all: true }) => Promise<LookupAddress[]>;
 
-export async function anfrageErlaubt(url: string, lookup: WebsiteLookup = dnsPromises.lookup): Promise<boolean> {
-  if (process.env.ALLOW_PRIVATE_WEBSITES === '1') return true;
+export type AnfrageGrund = 'erlaubt' | 'privat' | 'dns';
+
+export async function anfrageGrund(url: string, lookup: WebsiteLookup = dnsPromises.lookup): Promise<AnfrageGrund> {
+  if (process.env.ALLOW_PRIVATE_WEBSITES === '1') return 'erlaubt';
   let parsed: URL;
-  try { parsed = new URL(url); } catch { return false; }
-  if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') return true;
-  if (!safeHttpUrl(url)) return false;
+  try { parsed = new URL(url); } catch { return 'privat'; }
+  if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') return 'erlaubt';
+  if (!safeHttpUrl(url)) return 'privat';
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
-  if (isIP(host)) return !privateAdresse(host);
+  if (isIP(host)) return privateAdresse(host) ? 'privat' : 'erlaubt';
   const name = host.toLowerCase().replace(/\.$/, '');
-  if (name === 'localhost' || name.endsWith('.localhost') || name.endsWith('.local') || name.endsWith('.internal')) return false;
+  if (name === 'localhost' || name.endsWith('.localhost') || name.endsWith('.local') || name.endsWith('.internal')) return 'privat';
   let adressen: LookupAddress[];
-  try { adressen = await lookup(host, { all: true }); } catch { return false; }
-  if (!Array.isArray(adressen) || adressen.length === 0) return false;
-  return !adressen.some(eintrag => privateAdresse(eintrag.address));
+  try { adressen = await lookup(host, { all: true }); } catch { return 'dns'; }
+  if (!Array.isArray(adressen) || adressen.length === 0) return 'dns';
+  return adressen.some(eintrag => privateAdresse(eintrag.address)) ? 'privat' : 'erlaubt';
+}
+
+export async function anfrageErlaubt(url: string, lookup: WebsiteLookup = dnsPromises.lookup): Promise<boolean> {
+  return await anfrageGrund(url, lookup) === 'erlaubt';
+}
+
+async function proxyZiel(hostname: string, lookup: WebsiteLookup): Promise<{ ip: string } | { grund: 'privat' | 'dns' }> {
+  if (isIP(hostname)) return privateAdresse(hostname) ? { grund: 'privat' } : { ip: hostname };
+  let adressen: LookupAddress[];
+  try { adressen = await lookup(hostname, { all: true }); } catch { return { grund: 'dns' }; }
+  if (!Array.isArray(adressen) || adressen.length === 0) return { grund: 'dns' };
+  if (adressen.some(eintrag => privateAdresse(eintrag.address))) return { grund: 'privat' };
+  return { ip: adressen[0].address };
+}
+
+function proxyBypassHosts(): string {
+  // Test-Fixtures laufen über Host-Resolver-Regeln und umgehen den Proxy; alles andere geht durch.
+  const hosts = new Set<string>();
+  for (const match of process.env.CHROMIUM_HOST_RESOLVER_RULES?.matchAll(/\bMAP\s+([^\s,]+)\s+\S+/g) ?? []) hosts.add(match[1]);
+  return ['<-loopback>', ...hosts].join(',');
+}
+
+export async function startSsrfProxy(lookup: WebsiteLookup): Promise<{ server: Server; port: number }> {
+  const server = createServer();
+  server.on('request', (clientReq, clientRes) => {
+    (async () => {
+      let ziel: URL;
+      try {
+        ziel = new URL(clientReq.url ?? '');
+        if (ziel.protocol !== 'http:' || !ziel.hostname) throw new Error('kein http-Proxyziel');
+      } catch { clientRes.writeHead(400, { connection: 'close' }); clientRes.end(); return; }
+      const host = ziel.hostname.replace(/^\[|\]$/g, '');
+      const aufgeloest = await proxyZiel(host, lookup);
+      if (process.env.ALLOW_PRIVATE_WEBSITES !== '1' && 'grund' in aufgeloest) {
+        clientRes.writeHead(aufgeloest.grund === 'privat' ? 403 : 502, { connection: 'close' });
+        clientRes.end();
+        return;
+      }
+      const ip = 'ip' in aufgeloest ? aufgeloest.ip : host;
+      const kopf: Record<string, string | string[] | undefined> = { ...clientReq.headers, host: ziel.host, connection: 'close' };
+      delete kopf['proxy-connection']; delete kopf['proxy-authorization'];
+      const upstream = httpRequest({ host: ip, port: Number(ziel.port) || 80, method: clientReq.method, path: ziel.pathname + ziel.search, headers: kopf, agent: false }, upstreamRes => {
+        const antwort: Record<string, string | string[] | undefined> = { ...upstreamRes.headers, connection: 'close' };
+        delete antwort['transfer-encoding']; delete antwort['keep-alive']; delete antwort['trailer']; delete antwort['upgrade'];
+        clientRes.writeHead(upstreamRes.statusCode ?? 502, antwort);
+        upstreamRes.pipe(clientRes);
+      });
+      upstream.on('error', () => { if (!clientRes.headersSent) clientRes.writeHead(502, { connection: 'close' }); clientRes.end(); });
+      clientReq.on('error', () => upstream.destroy());
+      clientReq.pipe(upstream);
+    })().catch(() => { if (!clientRes.headersSent) clientRes.writeHead(502, { connection: 'close' }); clientRes.end(); });
+  });
+  server.on('connect', (clientReq, clientSocket, head) => {
+    (async () => {
+      const trennung = (clientReq.url ?? '').lastIndexOf(':');
+      const host = (trennung === -1 ? '' : (clientReq.url ?? '').slice(0, trennung)).replace(/^\[|\]$/g, '');
+      const port = Number(trennung === -1 ? '' : (clientReq.url ?? '').slice(trennung + 1));
+      if (!host || !Number.isSafeInteger(port) || port < 1 || port > 65535) { clientSocket.destroy(); return; }
+      const aufgeloest = await proxyZiel(host, lookup);
+      if (process.env.ALLOW_PRIVATE_WEBSITES !== '1' && 'grund' in aufgeloest) { clientSocket.destroy(); return; }
+      const upstream = netConnect(port, 'ip' in aufgeloest ? aufgeloest.ip : host);
+      upstream.on('error', () => clientSocket.destroy());
+      clientSocket.on('error', () => upstream.destroy());
+      upstream.on('connect', () => {
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head?.length) upstream.write(head);
+        clientSocket.pipe(upstream);
+        upstream.pipe(clientSocket);
+      });
+    })().catch(() => clientSocket.destroy());
+  });
+  // ws://-Upgrades scheitern geschlossen; context.route sperrt ws:-URLs heute schon.
+  server.on('upgrade', (_clientReq, socket) => socket.destroy());
+  server.on('clientError', (_error, socket) => socket.destroy());
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  return { server, port: (server.address() as { port: number }).port };
 }
 
 // Testmodus ist NODE_ENV=test, gesetzt von `npm test`; worker.env setzt NODE_ENV nie.
@@ -329,6 +451,7 @@ export function assertTestExceptionAllowed(): void {
 
 export class Screenshotter {
   private browser?: Promise<Browser>;
+  private proxy?: { server: Server; port: number };
   private queue: Semaphore;
   constructor(private dataDir: string, parallel = 3, private timeoutMs = Number(process.env.SCREENSHOT_TIMEOUT_MS ?? 45_000), private lookup: WebsiteLookup = dnsPromises.lookup) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) throw new Error('SCREENSHOT_TIMEOUT_MS must be a positive timer-safe integer');
@@ -341,7 +464,14 @@ export class Screenshotter {
       // Playwright itself creates its profile and artifacts with os.tmpdir().
       process.env.TMPDIR = temp;
       const resolverRules = process.env.CHROMIUM_HOST_RESOLVER_RULES ? [`--host-resolver-rules=${process.env.CHROMIUM_HOST_RESOLVER_RULES}`] : [];
-      return await chromium.launch({ headless: true, timeout: this.timeoutMs, executablePath: await chromiumExecutable(), downloadsPath: temp, artifactsDir: temp, args: [`--disk-cache-dir=${path.join(temp, 'chromium-cache')}`, ...resolverRules], env: { ...process.env, TMPDIR: temp } });
+      const proxy = await startSsrfProxy(this.lookup);
+      this.proxy = proxy;
+      // <-loopback hebt Chromiums eingebaute Proxy-Umgehung für Loopback auf; --disable-quic hält
+      // UDP/HTTP3 vom Proxy fern, sonst liefe verschlüsselter Verkehr an der Prüfung vorbei.
+      const proxyArgs = [`--proxy-server=http://127.0.0.1:${proxy.port}`, `--proxy-bypass-list=${proxyBypassHosts()}`, '--disable-quic'];
+      try {
+        return await chromium.launch({ headless: true, timeout: this.timeoutMs, executablePath: await chromiumExecutable(), downloadsPath: temp, artifactsDir: temp, args: [`--disk-cache-dir=${path.join(temp, 'chromium-cache')}`, ...proxyArgs, ...resolverRules], env: { ...process.env, TMPDIR: temp } });
+      } catch (error) { proxy.server.close(); throw error; }
     })();
     return this.browser;
   }
@@ -415,7 +545,8 @@ export class Screenshotter {
       const expired = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => { reject(new RenderError('render_failed', { stage: 'capture', detail: 'deadline' })); void context.close().catch(() => {}); }, this.timeoutMs); });
       try {
         return await Promise.race([(async () => {
-        if (!await anfrageErlaubt(url, cachedLookup)) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'blocked_private' });
+        const startGrund = await anfrageGrund(url, cachedLookup);
+        if (startGrund !== 'erlaubt') throw new RenderError('website_unreachable', { stage: 'capture', detail: startGrund === 'dns' ? 'name_not_resolved' : 'blocked_private' });
         let page = await context.newPage();
         let fallback: 'http' | undefined, fallbackHost: string | undefined;
         const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: remaining() }).catch(async (error: Error) => {
@@ -431,9 +562,17 @@ export class Screenshotter {
         });
         const amazonStatus = amazonStatusReason(host, response?.status());
         if (amazonStatus) throw new RenderError('website_blocked', { stage: 'capture', detail: amazonStatus });
-        if (!response || response.status() >= 400) throw new RenderError('website_unreachable', { stage: 'capture', detail: !response ? 'no_response' : `http_${response.status()}` });
-        // Redirect-Hops laufen an context.route vorbei; die geladene End-URL wird nie aufgenommen.
-        if (!await anfrageErlaubt(page.url(), cachedLookup)) throw new RenderError('website_unreachable', { stage: 'capture', detail: 'blocked_private' });
+        if (!response || response.status() >= 400) {
+          // Proxy-Fehlerseiten (403 privat, 502 DNS) landen hier; frisch auflösen statt Cache,
+          // damit ein Rebinding zwischen Startprüfung und Diagnose nicht als http_403 tarnt.
+          if (response && response.status() >= 400) {
+            const fehlerGrund = await anfrageGrund(page.url(), this.lookup).catch((): AnfrageGrund => 'privat');
+            if (fehlerGrund !== 'erlaubt') throw new RenderError('website_unreachable', { stage: 'capture', detail: fehlerGrund === 'dns' ? 'name_not_resolved' : 'blocked_private' });
+          }
+          throw new RenderError('website_unreachable', { stage: 'capture', detail: !response ? 'no_response' : `http_${response.status()}` });
+        }
+        const endGrund = await anfrageGrund(page.url(), cachedLookup);
+        if (endGrund !== 'erlaubt') throw new RenderError('website_unreachable', { stage: 'capture', detail: endGrund === 'dns' ? 'name_not_resolved' : 'blocked_private' });
         await dismissGoogleConsent(page, url, remaining);
         // Hanging trackers or huge images delay the load event for tens of seconds; capture anyway after a short grace period.
         // shortcut: images still loading after this wait are missing from the capture; adjust the limit when samples show it.
@@ -776,7 +915,15 @@ export class Screenshotter {
       } finally { clearTimeout(timer!); await context.close().catch(() => {}); }
     }).catch(error => { throw error instanceof RenderError ? error : new RenderError('render_failed', { stage: 'capture', detail: error instanceof Error ? error.message : String(error) }); });
   }
-  async close(): Promise<void> { if (this.browser) await (await this.browser).close(); }
+  async close(): Promise<void> {
+    if (this.browser) await (await this.browser).close();
+    const proxy = this.proxy;
+    this.proxy = undefined;
+    if (proxy) {
+      proxy.server.closeAllConnections();
+      await new Promise<void>(resolve => proxy.server.close(() => resolve()));
+    }
+  }
 }
 
 export function segmentFrames(start: number, end: number, fps: number): number { return Math.round(end * fps) - Math.round(start * fps); }

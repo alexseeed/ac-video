@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as dnsPromises, type LookupAddress } from 'node:dns';
 import { createServer, request as httpRequest, type Server } from 'node:http';
-import { BlockList, connect as netConnect, isIP } from 'node:net';
+import { BlockList, connect as netConnect, isIP, type Socket } from 'node:net';
 import { createReadStream } from 'node:fs';
 import { readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -371,13 +371,42 @@ export async function anfrageErlaubt(url: string, lookup: WebsiteLookup = dnsPro
   return await anfrageGrund(url, lookup) === 'erlaubt';
 }
 
-async function proxyZiel(hostname: string, lookup: WebsiteLookup): Promise<{ ip: string } | { grund: 'privat' | 'dns' }> {
-  if (isIP(hostname)) return privateAdresse(hostname) ? { grund: 'privat' } : { ip: hostname };
+async function proxyZiel(hostname: string, lookup: WebsiteLookup): Promise<{ ips: string[] } | { grund: 'privat' | 'dns' }> {
+  const testAusnahme = process.env.ALLOW_PRIVATE_WEBSITES === '1';
+  if (isIP(hostname)) return !testAusnahme && privateAdresse(hostname) ? { grund: 'privat' } : { ips: [hostname] };
   let adressen: LookupAddress[];
   try { adressen = await lookup(hostname, { all: true }); } catch { return { grund: 'dns' }; }
   if (!Array.isArray(adressen) || adressen.length === 0) return { grund: 'dns' };
-  if (adressen.some(eintrag => privateAdresse(eintrag.address))) return { grund: 'privat' };
-  return { ip: adressen[0].address };
+  if (!testAusnahme && adressen.some(eintrag => privateAdresse(eintrag.address))) return { grund: 'privat' };
+  // v4 zuerst: Heimnetze mit kaputtem v6 kosten sonst pro Verbindung ein Timeout; in der Familie gilt DNS-Reihenfolge.
+  return { ips: [...adressen].sort((a, b) => a.family - b.family).map(eintrag => eintrag.address) };
+}
+
+// Je Adresse kurz warten, insgesamt begrenzt: 16 Adressen mal 3 s wären länger als die Aufnahme.
+const PROXY_PRO_ADRESSE_MS = 3000;
+const PROXY_GESAMT_MS = 10_000;
+
+function verbindeEinzeln(ip: string, port: number, ms: number): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    let fertig = false;
+    const socket = netConnect(port, ip);
+    const timer = setTimeout(() => { if (!fertig) { fertig = true; socket.destroy(); reject(new Error('verbindungs-timeout')); } }, ms);
+    timer.unref?.();
+    socket.once('connect', () => { if (!fertig) { fertig = true; clearTimeout(timer); resolve(socket); } });
+    socket.once('error', fehler => { if (!fertig) { fertig = true; clearTimeout(timer); socket.destroy(); reject(fehler); } });
+  });
+}
+
+async function verbindeMitFallback(ips: string[], port: number, proAdresseMs: number, gesamtMs: number): Promise<{ socket: Socket; ip: string } | undefined> {
+  const ende = Date.now() + gesamtMs;
+  for (const ip of ips) {
+    const rest = ende - Date.now();
+    if (rest <= 0) return undefined;
+    try {
+      return { socket: await verbindeEinzeln(ip, port, Math.min(proAdresseMs, rest)), ip };
+    } catch { continue; }
+  }
+  return undefined;
 }
 
 function proxyBypassHosts(): string {
@@ -387,7 +416,9 @@ function proxyBypassHosts(): string {
   return ['<-loopback>', ...hosts].join(',');
 }
 
-export async function startSsrfProxy(lookup: WebsiteLookup): Promise<{ server: Server; port: number }> {
+export async function startSsrfProxy(lookup: WebsiteLookup, optionen?: { proAdresseMs?: number; gesamtMs?: number }): Promise<{ server: Server; port: number }> {
+  const proAdresseMs = optionen?.proAdresseMs ?? PROXY_PRO_ADRESSE_MS;
+  const gesamtMs = optionen?.gesamtMs ?? PROXY_GESAMT_MS;
   const server = createServer();
   server.on('request', (clientReq, clientRes) => {
     (async () => {
@@ -403,7 +434,12 @@ export async function startSsrfProxy(lookup: WebsiteLookup): Promise<{ server: S
         clientRes.end();
         return;
       }
-      const ip = 'ip' in aufgeloest ? aufgeloest.ip : host;
+      const ips = 'ips' in aufgeloest ? aufgeloest.ips : [host];
+      // shortcut: TCP-Probe plus eigene HTTP-Verbindung (eine Extra-Verbindung); Socket teilen, wenn Messung am http-Pfad zeigt.
+      const erreichbar = await verbindeMitFallback(ips, Number(ziel.port) || 80, proAdresseMs, gesamtMs).catch(() => undefined);
+      if (!erreichbar || clientReq.destroyed) { erreichbar?.socket.destroy(); if (!clientRes.headersSent) { clientRes.writeHead(502, { connection: 'close' }); clientRes.end(); } return; }
+      const ip = erreichbar.ip;
+      erreichbar.socket.destroy();
       const kopf: Record<string, string | string[] | undefined> = { ...clientReq.headers, host: ziel.host, connection: 'close' };
       delete kopf['proxy-connection']; delete kopf['proxy-authorization'];
       const upstream = httpRequest({ host: ip, port: Number(ziel.port) || 80, method: clientReq.method, path: ziel.pathname + ziel.search, headers: kopf, agent: false }, upstreamRes => {
@@ -425,15 +461,15 @@ export async function startSsrfProxy(lookup: WebsiteLookup): Promise<{ server: S
       if (!host || !Number.isSafeInteger(port) || port < 1 || port > 65535) { clientSocket.destroy(); return; }
       const aufgeloest = await proxyZiel(host, lookup);
       if (process.env.ALLOW_PRIVATE_WEBSITES !== '1' && 'grund' in aufgeloest) { clientSocket.destroy(); return; }
-      const upstream = netConnect(port, 'ip' in aufgeloest ? aufgeloest.ip : host);
+      const erreichbar = await verbindeMitFallback('ips' in aufgeloest ? aufgeloest.ips : [host], port, proAdresseMs, gesamtMs).catch(() => undefined);
+      if (!erreichbar || clientSocket.destroyed) { erreichbar?.socket.destroy(); clientSocket.destroy(); return; }
+      const upstream = erreichbar.socket;
       upstream.on('error', () => clientSocket.destroy());
       clientSocket.on('error', () => upstream.destroy());
-      upstream.on('connect', () => {
-        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-        if (head?.length) upstream.write(head);
-        clientSocket.pipe(upstream);
-        upstream.pipe(clientSocket);
-      });
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head?.length) upstream.write(head);
+      clientSocket.pipe(upstream);
+      upstream.pipe(clientSocket);
     })().catch(() => clientSocket.destroy());
   });
   // ws://-Upgrades scheitern geschlossen; context.route sperrt ws:-URLs heute schon.

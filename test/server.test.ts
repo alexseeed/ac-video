@@ -169,10 +169,21 @@ test('Landing applies campaign colors and escapes creator, with title below play
   assert.ok(response.headers.get('content-security-policy')?.includes('frame-src https://calendly.com'));
 });
 
+test('Landing embeds Termin-App booking URL in the calendar iframe', async t => {
+  const app = await setup(t), campaign = campaignFixture();
+  const embed = 'https://app.agentur-consulting.de/termine/alexander/ki-mitarbeiter-live-demo';
+  campaign.landing = { ...campaign.landing, calendlyEmbedUrl: embed };
+  app.store.campaignPut(campaign, 12);
+  const video = app.ready(), response = await app.request(`/video/${video.shortId}`), html = await response.text();
+  assert.ok(html.includes(`src="${embed}"`));
+  assert.match(html, /iframe title="Termin buchen"/);
+  assert.ok(response.headers.get('content-security-policy')?.includes('frame-src https://calendly.com https://*.calendly.com https://app.agentur-consulting.de'));
+});
+
 test('Landing head HTML runs only on the public page with matching nonce and Facebook CSP', async t => {
   const app = await setup(t); const id = campaignFixture().id;
   const video = app.ready();
-  const expected = (nonce: string, facebook: boolean) => `default-src 'none'; script-src 'nonce-${nonce}' https://cdn.jsdelivr.net${facebook ? ' https://connect.facebook.net' : ''}; style-src 'unsafe-inline'; img-src https: data:; media-src https://stream.mux.com https://image.mux.com blob:; connect-src 'self' https://*.mux.com https://*.litix.io${facebook ? ' https://www.facebook.com https://connect.facebook.net' : ''}; frame-src https://calendly.com https://*.calendly.com; font-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+  const expected = (nonce: string, facebook: boolean) => `default-src 'none'; script-src 'nonce-${nonce}' https://cdn.jsdelivr.net${facebook ? ' https://connect.facebook.net' : ''}; style-src 'unsafe-inline'; img-src https: data:; media-src https://stream.mux.com https://image.mux.com blob:; connect-src 'self' https://*.mux.com https://*.litix.io${facebook ? ' https://www.facebook.com https://connect.facebook.net' : ''}; frame-src https://calendly.com https://*.calendly.com https://app.agentur-consulting.de; font-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
   const nonceOf = (csp: string) => csp.match(/script-src 'nonce-([^']+)'/)![1];
   const plain = await app.request(`/video/${video.shortId}`);
   assert.equal(plain.headers.get('content-security-policy'), expected(nonceOf(plain.headers.get('content-security-policy')!), false));

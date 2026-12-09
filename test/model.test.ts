@@ -52,6 +52,30 @@ test('IDs are cryptographic alphabet-safe; HTTP validation and escaping preserve
   assert.equal(escapeHtml('<img src="x">&\''), '&lt;img src=&quot;x&quot;&gt;&amp;&#39;');
 });
 
+test('calendlyEmbedUrl accepts Termin-App booking URLs alongside Calendly', () => {
+  for (const calendlyEmbedUrl of [
+    'https://app.agentur-consulting.de/termine/alexander/ki-mitarbeiter-live-demo',
+    'https://app.agentur-consulting.de/termine/alexander/ki-mitarbeiter-live-demo?foo=bar',
+    'https://app.agentur-consulting.de/termine/team/vertrieb',
+    'https://app.agentur-consulting.de/termine/team/vertrieb/',
+    'https://calendly.com/example/meeting',
+    'https://foo.calendly.com/bar',
+  ]) { const c = campaignFixture(); c.landing.calendlyEmbedUrl = calendlyEmbedUrl; validateCampaign(c, 12); }
+  for (const calendlyEmbedUrl of [
+    'http://app.agentur-consulting.de/termine/a/b',
+    'https://evil.agentur-consulting.de/termine/a/b',
+    'https://app.agentur-consulting.de.evil.com/termine/a/b',
+    'https://app.agentur-consulting.de/termine/buchung/abc',
+    'https://app.agentur-consulting.de/admin',
+    'https://app.agentur-consulting.de:8443/termine/a/b',
+    'https://user@app.agentur-consulting.de/termine/a/b',
+    'https://example.com/termine/a/b',
+  ]) { const bad = campaignFixture(); bad.landing.calendlyEmbedUrl = calendlyEmbedUrl; assert.throws(() => validateCampaign(bad, 12)); }
+  const bad = campaignFixture(); bad.landing.calendlyEmbedUrl = 'https://example.com/termine/a/b';
+  assert.throws(() => validateCampaign(bad, 12), /calendly/i);
+  assert.throws(() => validateCampaign(bad, 12), /app\.agentur-consulting\.de/);
+});
+
 test('configured DATA_ROOT_DIR is the default mount and rejects directory or symlink escapes', t => {
   const fixture = testDir('configured-root'), root = join(fixture, 'mounted-data'), sibling = root + '-sibling';
   t.after(() => rmSync(fixture, { recursive: true, force: true }));

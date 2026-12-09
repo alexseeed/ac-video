@@ -45,6 +45,8 @@ export function landingPage(campaign: Campaign, video: any, beacon: string, inte
   const ctaColor = l.ctaColor ?? l.brandColor, ctaText = l.ctaTextColor ?? '#FFFFFF', creatorColor = l.creatorNameColor ?? '#9CA3AF';
   const link = (value: string | null | undefined) => { const url = interpolate(value ?? '', vars); return safeHttpUrl(url) ? url : ''; };
   const ctaUrl = link(l.ctaUrl), logoUrl = link(l.logoUrl), calendlyUrl = link(l.calendlyEmbedUrl), imprintUrl = link(l.imprintUrl), privacyUrl = link(l.privacyUrl);
+  const embedHost = (() => { try { return new URL(calendlyUrl).hostname; } catch { return ''; } })();
+  const iframeTitle = embedHost === 'app.agentur-consulting.de' ? 'Termin buchen' : 'Termin über Calendly buchen';
   const playback = encodeURIComponent(video.playbackId);
   const tracking = internal || preview ? '' : `<script nonce="BEACON_NONCE">(() => {
 const shortId=${JSON.stringify(video.shortId)}, token=${JSON.stringify(beacon)};
@@ -67,6 +69,6 @@ ${preview ? '<p class="internal" role="status">Vorschau · Tracking deaktiviert<
 <div class="details"><div class="heading"><h1 id="video-title">${h(title)}</h1>${creator ? `<p class="creator">Created by ${h(creator)}</p>` : ''}</div>
 ${ctaUrl && l.ctaLabel ? `<a class="cta" href="${h(ctaUrl)}" rel="noopener noreferrer">${h(interpolate(l.ctaLabel, vars))}</a>` : ''}</div>
 ${text ? `<p class="text">${h(text)}</p>` : ''}
-</section>${calendlyUrl ? `<section class="calendar" aria-label="Termin buchen"><iframe title="Termin über Calendly buchen" src="${h(calendlyUrl)}" loading="lazy"></iframe><p><a href="${h(calendlyUrl)}" target="_blank" rel="noopener noreferrer">Kalender in einem eigenen Fenster öffnen</a></p></section>` : ''}</div>
+</section>${calendlyUrl ? `<section class="calendar" aria-label="Termin buchen"><iframe title="${iframeTitle}" src="${h(calendlyUrl)}" loading="lazy"></iframe><p><a href="${h(calendlyUrl)}" target="_blank" rel="noopener noreferrer">Kalender in einem eigenen Fenster öffnen</a></p></section>` : ''}</div>
 <footer>${imprintUrl ? `<a href="${h(imprintUrl)}">Impressum</a>` : ''}${privacyUrl ? `<a href="${h(privacyUrl)}">Datenschutz</a>` : ''}</footer></main>${tracking}</body></html>`;
 }

@@ -110,5 +110,11 @@ export function validateCampaign(value: unknown, durationSec: number): asserts v
   for (const key of ['ctaUrl', 'imprintUrl', 'privacyUrl', 'logoUrl', 'calendlyEmbedUrl'] as const) {
     const url = c.landing[key]; require(!url || safeHttpUrl(url), `invalid landing ${key}`);
   }
-  if (c.landing.calendlyEmbedUrl) require(new URL(c.landing.calendlyEmbedUrl).hostname === 'calendly.com' || new URL(c.landing.calendlyEmbedUrl).hostname.endsWith('.calendly.com'), 'Calendly URL required');
+  if (c.landing.calendlyEmbedUrl) {
+    const url = new URL(c.landing.calendlyEmbedUrl);
+    const calendly = url.hostname === 'calendly.com' || url.hostname.endsWith('.calendly.com');
+    const terminApp = url.protocol === 'https:' && url.hostname === 'app.agentur-consulting.de' && !url.port && !url.username && !url.password
+      && /^\/termine\/[a-z0-9-]{1,80}\/[a-z0-9-]{1,80}\/?$/.test(url.pathname) && url.pathname.split('/')[2] !== 'buchung';
+    require(calendly || terminApp, 'Calendly (calendly.com) or Termin-App (https://app.agentur-consulting.de/termine/<host>/<event>) URL required');
+  }
 }

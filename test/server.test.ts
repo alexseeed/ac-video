@@ -183,7 +183,7 @@ test('Landing embeds Termin-App booking URL in the calendar iframe', async t => 
 test('Landing head HTML runs only on the public page with matching nonce and Facebook CSP', async t => {
   const app = await setup(t); const id = campaignFixture().id;
   const video = app.ready();
-  const expected = (nonce: string, facebook: boolean) => `default-src 'none'; script-src 'nonce-${nonce}' https://cdn.jsdelivr.net${facebook ? ' https://connect.facebook.net' : ''}; style-src 'unsafe-inline'; img-src https: data:; media-src https://stream.mux.com https://image.mux.com blob:; connect-src 'self' https://*.mux.com https://*.litix.io${facebook ? ' https://www.facebook.com https://connect.facebook.net' : ''}; frame-src https://calendly.com https://*.calendly.com https://app.agentur-consulting.de; font-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+  const expected = (nonce: string, facebook: boolean) => `default-src 'none'; script-src 'nonce-${nonce}' https://cdn.jsdelivr.net${facebook ? ' https://connect.facebook.net' : ''}; style-src 'unsafe-inline'; img-src https: data:; media-src https://*.mux.com blob:; connect-src 'self' https://*.mux.com https://*.litix.io${facebook ? ' https://www.facebook.com https://connect.facebook.net' : ''}; frame-src https://calendly.com https://*.calendly.com https://app.agentur-consulting.de; font-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
   const nonceOf = (csp: string) => csp.match(/script-src 'nonce-([^']+)'/)![1];
   const plain = await app.request(`/video/${video.shortId}`);
   assert.equal(plain.headers.get('content-security-policy'), expected(nonceOf(plain.headers.get('content-security-policy')!), false));
@@ -206,6 +206,13 @@ test('Landing head HTML runs only on the public page with matching nonce and Fac
   const internal = await app.request(`/video/${video.shortId}`, { headers: { cookie: internalCookie } });
   assert.doesNotMatch(await internal.text(), /__fbqInit|facebook\.com\/tr/);
   assert.equal(internal.headers.get('content-security-policy'), expected(nonceOf(internal.headers.get('content-security-policy')!), false));
+});
+
+test('Landing media-src allows all Mux hosts and blob for Safari HLS', async t => {
+  const app = await setup(t); const video = app.ready();
+  const csp = (await app.request(`/video/${video.shortId}`)).headers.get('content-security-policy')!;
+  const mediaSrc = csp.split(';').map(part => part.trim()).find(part => part.startsWith('media-src '))!;
+  assert.deepEqual(mediaSrc.split(/\s+/).slice(1).sort(), ['blob:', 'https://*.mux.com']);
 });
 
 test('Only valid human beacons track, FIRST once; dedupe 30m and internal cookie', async t => {

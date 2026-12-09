@@ -316,7 +316,7 @@ export function createApp(options: AppOptions) {
         const scriptSrc = `script-src 'nonce-${nonce}' https://cdn.jsdelivr.net${headDelivered ? ' https://connect.facebook.net' : ''}`;
         const connectSrc = `connect-src 'self' https://*.mux.com https://*.litix.io${headDelivered ? ' https://www.facebook.com https://connect.facebook.net' : ''}`;
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
-          'Content-Security-Policy': `default-src 'none'; ${scriptSrc}; style-src 'unsafe-inline'; img-src https: data:; media-src https://stream.mux.com https://image.mux.com blob:; ${connectSrc}; frame-src https://calendly.com https://*.calendly.com https://app.agentur-consulting.de; font-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` });
+          'Content-Security-Policy': `default-src 'none'; ${scriptSrc}; style-src 'unsafe-inline'; img-src https: data:; media-src https://*.mux.com blob:; ${connectSrc}; frame-src https://calendly.com https://*.calendly.com https://app.agentur-consulting.de; font-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` });
         return res.end(landingPage(campaign, video, token, internal, preview).replaceAll('BEACON_NONCE', nonce));
       }
       if (path === '/e' && method === 'POST') {

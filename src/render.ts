@@ -133,6 +133,9 @@ export async function campaignCacheKey(campaign: Campaign, dir: string): Promise
 // shortcut: pages with their own inner scroll area under body overflow:hidden stay a still frame; revisit when samples show it.
 export const CMP_CSS = `#usercentrics-root,#usercentrics-cmp-ui,#CybotCookiebotDialog,#CybotCookiebotDialogBodyUnderlay,#BorlabsCookieBox,.borlabs-cookie,#onetrust-consent-sdk,#onetrust-banner-sdk,.onetrust-pc-dark-filter,.cmplz-cookiebanner,.cmplz-popup-overlay,.rcb-banner,.rcb-consent,.cky-consent-container,.cky-overlay,#cookie-law-info-bar,.cli-modal-backdrop,[data-cookiebanner],#CookiebotWidget,#shopify-pc__banner,.shopify-pc__banner__dialog,shopify-chat,[class*="Avada-Cookies"],.cc-window,.cc-banner,[class*="kl-private-reset-css"][role="dialog"],[class*="jdgm-popup-widget"],csm-cookie-consent{display:none!important;visibility:hidden!important}html{overflow:auto!important;scroll-behavior:auto!important}body{overflow:visible!important;scroll-behavior:auto!important}`;
 
+// Landmarks and consent markers that tell fixed overlays apart from fixed page content; passed into the capture evaluates below.
+const OVERLAY_MARKERS = 'header,nav,aside,dialog,[role="banner"],[role="navigation"],[role="dialog"],[role="alertdialog"],[aria-modal="true"],[aria-hidden="true"],[hidden],[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i]';
+
 export async function chromiumExecutable(): Promise<string | undefined> {
   if (process.env.CHROMIUM_EXECUTABLE) return process.env.CHROMIUM_EXECUTABLE;
   try { await stat(chromium.executablePath()); return undefined; } catch {}
@@ -633,7 +636,7 @@ export class Screenshotter {
           if (y >= bottom) break;
         }
         // shortcut: preserve wide top headers up to 220 px; extend when a campaign needs sidebars or transformed header wrappers.
-        const headerHeight = await page.evaluate(() => {
+        const headerHeight = await page.evaluate((overlayMarkers: string) => {
           let height = 0;
           for (const el of document.querySelectorAll<HTMLElement>('body *')) {
             // Fixed parallax media inside the content (hero images) is page content, not an overlay.
@@ -641,14 +644,14 @@ export class Screenshotter {
             const style = getComputedStyle(el), rect = el.getBoundingClientRect();
             if (!['fixed', 'sticky'].includes(style.position) || rect.width === 0 || rect.height === 0) continue;
             // shortcut: identify content stickies by viewport width/height; extend for narrow pinned content layouts.
-            if (style.position === 'sticky' && rect.width >= innerWidth * .5 && rect.height > 220 && !el.closest('header,nav,aside,dialog,[role="banner"],[role="navigation"],[role="dialog"],[role="alertdialog"],[aria-modal="true"],[aria-hidden="true"],[hidden],[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i]')) {
+            if (style.position === 'sticky' && rect.width >= innerWidth * .5 && rect.height > 220 && !el.closest(overlayMarkers)) {
               el.style.setProperty('position', 'relative', 'important');
               continue;
             }
             // Fixed parallax heroes are content, not overlays: viewport-sized, stacked behind everything (z auto), no overlay markers.
             // Page-level state (cookies-not-set on body) is not an overlay marker.
             // shortcut: a fullscreen fixed overlay without z-index and without overlay markers stays visible; extend the markers when a sample shows it.
-            const marker = style.position === 'fixed' ? el.closest('header,nav,aside,dialog,[role="banner"],[role="navigation"],[role="dialog"],[role="alertdialog"],[aria-modal="true"],[aria-hidden="true"],[hidden],[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i]') : null;
+            const marker = style.position === 'fixed' ? el.closest(overlayMarkers) : null;
             if (style.position === 'fixed' && rect.width >= innerWidth * .5 && rect.height > 220 && Number.isNaN(Number.parseInt(style.zIndex, 10)) && (marker === null || marker === document.body || marker === document.documentElement)) continue;
             el.setAttribute('data-ac-video-fixed', '');
             if (style.visibility === 'visible' && Number(style.opacity) > 0 && rect.top >= -1 && rect.top < 10 && rect.width >= innerWidth * .5 && rect.height <= 220) {
@@ -657,7 +660,7 @@ export class Screenshotter {
             }
           }
           return height;
-        });
+        }, OVERLAY_MARKERS);
         try { await page.waitForLoadState('networkidle', { timeout: Math.min(800, remaining()) }); } catch { remaining(); }
         // Freezing mid-transition parks sliders half-way; let finite animations finish first (infinite ones never settle).
         await settleWait(ms => page.waitForFunction(() => !document.getAnimations().some(anim => {
@@ -724,7 +727,7 @@ export class Screenshotter {
         }
         // Late shop overlays (timers, scroll triggers) appear after the first marking pass; mark them too, except the header.
         // shortcut: overlays are hidden, never accepted or closed; revisit if a shop blocks first paint until consent.
-        const markOverlays = async (): Promise<void> => { await page.evaluate(() => {
+        const markOverlays = async (): Promise<void> => { await page.evaluate((overlayMarkers: string) => {
           const headerAncestors = new Set<Element>();
           for (const header of document.querySelectorAll('[data-ac-video-header]')) for (let node = header.parentElement; node; node = node.parentElement) headerAncestors.add(node);
           const fixedContext = new Set<Element>();
@@ -742,7 +745,7 @@ export class Screenshotter {
               // A fixed body/html is a modal scroll lock, not an overlay: content below it must stay visible.
               const parentFixed = el.parentElement !== null && el.parentElement !== document.body && el.parentElement !== document.documentElement && fixedContext.has(el.parentElement);
               // Fixed parallax heroes are content (same rule as the header pass above); their children inherit no fixed context either.
-              const marker = ownFixed ? el.closest('header,nav,aside,dialog,[role="banner"],[role="navigation"],[role="dialog"],[role="alertdialog"],[aria-modal="true"],[aria-hidden="true"],[hidden],[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i]') : null;
+              const marker = ownFixed ? el.closest(overlayMarkers) : null;
               const fixedContent = ownFixed && rect.width >= innerWidth * .5 && rect.height > 220 && Number.isNaN(Number.parseInt(style.zIndex, 10)) && (marker === null || marker === document.body || marker === document.documentElement);
               const inFixedContext = inFixed || (ownFixed && !fixedContent) || parentFixed;
               if (inFixedContext) fixedContext.add(el);
@@ -772,7 +775,7 @@ export class Screenshotter {
             el.style.setProperty('filter', 'none', 'important');
             el.style.setProperty('opacity', '1', 'important');
           }
-        }); };
+        }, OVERLAY_MARKERS); };
         await markOverlays();
         // Timed hint tooltips (Google Maps shows them unprompted and hides them seconds later) would
         // otherwise be captured mid-hint; role-less duplicates hide via the fixed rule below.
@@ -851,6 +854,15 @@ export class Screenshotter {
         await page.evaluate(() => {
           const excluded = 'nav,header,dialog,[role="navigation"],[role="banner"],[role="dialog"],[role="alertdialog"],[role="menu"],[role="menubar"],[aria-modal="true"],[aria-hidden="true"],[hidden],[popover],details:not([open]),[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],#usercentrics-root,#usercentrics-cmp-ui';
           const blocked = new Set<Element>(), transparent = new Set<Element>(), reveal: HTMLElement[] = [];
+          // Sized visible media the veil check below protects: a veil over bare layout (carousel first panel) reveals as before.
+          const mediaRects: { left: number; top: number; right: number; bottom: number }[] = [];
+          for (const item of document.querySelectorAll('img,svg,canvas,video,picture')) {
+            const frame = item.getBoundingClientRect();
+            if (frame.width <= 0 || frame.height <= 0) continue;
+            const frameStyle = getComputedStyle(item);
+            if (frameStyle.visibility !== 'visible' || Number(frameStyle.opacity) <= 0.02) continue;
+            mediaRects.push({ left: frame.left, top: frame.top, right: frame.right, bottom: frame.bottom });
+          }
           for (const el of document.querySelectorAll<HTMLElement>('body *')) {
             const style = getComputedStyle(el), rect = el.getBoundingClientRect();
             // Scroll-reveal themes (Shopify Dawn) rest at opacity 0.01; the animation freeze above leaves them there.
@@ -878,13 +890,17 @@ export class Screenshotter {
             // Wider-than-viewport strips are slider tracks, never off-canvas panels; resetting their transform parks the slider mid-way.
             const movedOffscreen = style.transform !== 'none' && rect.width <= innerWidth && (rect.right <= 0 || rect.left >= innerWidth || rect.bottom + scrollY <= 0);
             if (zeroOpacity || style.visibility !== 'visible' || movedOffscreen) {
-              // A contentless white veil (slider overlay link) would cover real content with opaque white; dark and transparent ones reveal as before.
+              // A contentless white veil (slider overlay link) would cover real content with opaque white; a contentless
+              // dark veil over a painted image (theme dim layer) would cover it with black. Over bare layout (carousel
+              // first panel) and transparent ones reveal as before.
               // Hidden slider sources (zero-size images) are not content; title is metadata (Nivo stores captions there), not rendered content.
               const bg = style.backgroundColor.match(/rgba?\(([^)]+)\)/);
               const bgParts = bg ? bg[1].split(',').map(part => parseFloat(part)) : [];
               const whiteVeil = bgParts.length >= 3 && (bgParts[3] ?? 1) >= 1 && (0.2126 * bgParts[0] + 0.7152 * bgParts[1] + 0.0722 * bgParts[2]) > 127;
+              const opaque = bgParts.length >= 3 && (bgParts[3] ?? 1) >= 1;
+              const coversMedia = opaque && mediaRects.some(frame => rect.left < frame.right && rect.right > frame.left && rect.top < frame.bottom && rect.bottom > frame.top);
               const media = el.matches('img,svg,canvas,video,picture') || style.backgroundImage !== 'none' || [...el.querySelectorAll('img,svg,canvas,video,picture')].some(m => { const r = m.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
-              if (!(el.textContent || '').trim() && !el.getAttribute('aria-label') && !media && whiteVeil) continue;
+              if (!(el.textContent || '').trim() && !el.getAttribute('aria-label') && !media && (whiteVeil || coversMedia)) continue;
               // Contents of a transformed carrier (slider slides) follow its reset; resetting them too garbles the layout.
               if (movedOffscreen && !zeroOpacity && style.visibility === 'visible') {
                 let carried = false;

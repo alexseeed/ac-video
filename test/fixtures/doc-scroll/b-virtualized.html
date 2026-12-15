@@ -1,0 +1,48 @@
+<!doctype html>
+<!-- Fixture B (virtualisiert): Seiten 2-4 rendern erst bei Sichtbarkeit im Container. -->
+<html lang="de"><head><meta charset="utf-8"><title>Beispielmarke Doc</title>
+<style>
+  html,body{height:100%;margin:0;overflow:hidden;background:#202124;color:#000;font-family:sans-serif}
+  .kix-appview-editor{height:100vh;overflow-y:auto;background:#202124;padding:24px 0;box-sizing:border-box}
+  .page{width:816px;height:1056px;margin:0 auto 24px;background:#fff;box-sizing:border-box;padding:40px}
+  .page:last-child{margin-bottom:0}
+  h1{font-size:34px;margin:0 0 12px}
+  h2{font-size:24px;margin:16px 0 8px}
+  p{font-size:18px;margin:0 0 8px}
+  .claim-box{border:3px solid #d32f2f;padding:12px;font-size:20px;margin-top:12px}
+  .tiles{display:flex;gap:12px;margin-top:12px}
+  .tiles span{flex:1;background:#e0e0e0;padding:16px;font-size:18px;text-align:center}
+  .cta-box{background:#388e3c;color:#fff;padding:16px;font-size:20px;margin-top:12px;text-align:center}
+  .fill{margin-top:20px;height:620px}
+  .fill-1{background:#d32f2f}
+  .fill-2{background:#388e3c}
+  .fill-3{background:#1976d2;position:relative}
+  .fill-3 i{position:absolute;width:120px;height:120px}
+  .fill-4{background:#f57c00}
+  .placeholder{color:#9aa0a6;font-size:18px}
+</style></head>
+<body>
+<div class="kix-appview-editor">
+  <section class="page"><h1>Ad-Ideen für Beispielmarke</h1><p>Stärken: Plakat, Claim, Handwerk.</p><h2>3 Hebel</h2><div class="claim-box">Claim der Woche</div><div class="fill fill-1"></div></section>
+  <section class="page" data-lazy="2"><div class="placeholder">Lädt …</div></section>
+  <section class="page" data-lazy="3"><div class="placeholder">Lädt …</div></section>
+  <section class="page" data-lazy="4"><div class="placeholder">Lädt …</div></section>
+</div>
+<script>
+const templates = {
+  2: '<h1>Warum Plakat-Claims im Feed verkaufen</h1><div class="tiles"><span>+38 %</span><span>+52 %</span><span>+17 %</span></div><div class="cta-box">Erstgespräch buchen</div><div class="fill fill-2"></div>',
+  3: '<h1>Bildraster</h1><div class="fill fill-3"><i style="left:40px;top:40px;background:#ffeb3b"></i><i style="right:40px;top:40px;background:#4caf50"></i><i style="left:40px;bottom:40px;background:#e91e63"></i><i style="right:40px;bottom:40px;background:#00bcd4"></i></div>',
+  4: '<h1>Über mich</h1><div class="tiles"><span>Erfahrung</span><span>Fokus</span><span>Kontakt</span></div><div class="fill fill-4"></div>'
+};
+const container = document.querySelector('.kix-appview-editor');
+const observer = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    const page = entry.target;
+    page.innerHTML = templates[page.dataset.lazy];
+    observer.unobserve(page);
+  }
+}, { root: container, threshold: 0.1 });
+document.querySelectorAll('[data-lazy]').forEach(page => observer.observe(page));
+</script>
+</body></html>

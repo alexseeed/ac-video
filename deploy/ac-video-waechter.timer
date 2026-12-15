@@ -1,8 +1,8 @@
 [Unit]
-Description=Run ac-video watchdog every 5 minutes
+Description=Run ac-video watchdog every 5 minutes (minute 2, 7, 12, …; Cron-Entzerrung 01.12.)
 
 [Timer]
-OnCalendar=*:0/5
+OnCalendar=*:02/5
 Persistent=true
 
 [Install]

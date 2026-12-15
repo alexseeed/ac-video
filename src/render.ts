@@ -205,6 +205,10 @@ export function isGoogleHost(hostname: string): boolean {
   return /^(www\.|maps\.|consent\.)?google\.[a-z0-9-]+$/.test(host);
 }
 
+export function isGoogleDocsHost(hostname: string): boolean {
+  return hostname.split(':')[0].toLowerCase().replace(/\.$/, '') === 'docs.google.com';
+}
+
 function isGoogleConsentHost(hostname: string): boolean {
   return isGoogleHost(hostname) && hostname.split(':')[0].toLowerCase().startsWith('consent.google.');
 }
@@ -631,7 +635,9 @@ export class Screenshotter {
           if (await page.evaluate(blank)) throw new RenderError('website_blank', { stage: 'capture', detail: 'empty_body' });
         }
         // A dominant inner scroller on a non-scrolling document is prescrolled (virtualized paint), then unfolded.
-        const innerScroller = await page.evaluate((): boolean => {
+        // shortcut: inner scroller only for docs.google.com; extend to other hosts when website samples show it.
+        const captureHost = (() => { try { return new URL(page.url()).hostname; } catch { return ''; } })();
+        const innerScroller = isGoogleDocsHost(captureHost) && await page.evaluate((): boolean => {
           if (Math.max(document.documentElement.scrollHeight, document.body.scrollHeight) > innerHeight + 200) return false;
           let best: HTMLElement | null = null;
           for (const el of document.querySelectorAll<HTMLElement>('body *')) {
@@ -665,6 +671,14 @@ export class Screenshotter {
             el.style.setProperty('overflow', 'visible', 'important');
             el.style.setProperty('overflow-y', 'visible', 'important');
           });
+          // Tiles painted during the prescroll may still be loading; broken ones already count as complete.
+          try {
+            await page.waitForFunction(() => {
+              const root = document.querySelector('[data-ac-video-inner-scroll]');
+              if (!root) return true;
+              return [...root.querySelectorAll('img')].every(img => img.complete);
+            }, null, { timeout: Math.max(1, Math.min(10_000, remaining() - 2000)), polling: 250 });
+          } catch { remaining(); }
         }
         // Trigger JS and native lazy images without spending the screenshot's reserved deadline.
         for (let y = 800; y < 8000 && remaining() > 2000; y += 800) {

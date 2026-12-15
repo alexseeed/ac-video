@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Screenshotter, bubbleMaskFilter, mediaCommand, probe, segmentArguments } from '../src/render.js';
+import { Screenshotter, bubbleMaskFilter, isGoogleDocsHost, mediaCommand, probe, segmentArguments } from '../src/render.js';
 import { allowPrivateWebsites, campaignFixture, requireEnv, testDir } from './helpers.js';
 allowPrivateWebsites();
 
@@ -13,8 +13,16 @@ const docDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures
 async function withServer(run: (base: string) => Promise<void>): Promise<void> {
   const server = createServer(async (request, response) => {
     try {
+      const name = path.basename((request.url ?? '/').split('?')[0]);
+      if (name === 'slow-tile.svg') {
+        await new Promise(resolve => setTimeout(resolve, 6000));
+        response.setHeader('content-type', 'image/svg+xml');
+        response.setHeader('cache-control', 'no-store');
+        response.end('<svg xmlns="http://www.w3.org/2000/svg" width="736" height="620"><rect width="736" height="620" fill="#e11d1d"/></svg>');
+        return;
+      }
       response.setHeader('content-type', 'text/html');
-      response.end(await readFile(path.join(docDir, path.basename((request.url ?? '/').split('?')[0])), 'utf8'));
+      response.end(await readFile(path.join(docDir, name), 'utf8'));
     } catch { response.statusCode = 404; response.end('missing'); }
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -23,6 +31,21 @@ async function withServer(run: (base: string) => Promise<void>): Promise<void> {
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
+}
+
+// Doc fixtures keep their docs.google.com host via the existing resolver-rules hook;
+// the port preserves the mapping to the local fixture server.
+async function withDocsServer(run: (base: string) => Promise<void>): Promise<void> {
+  await withServer(async base127 => {
+    const prev = process.env.CHROMIUM_HOST_RESOLVER_RULES;
+    process.env.CHROMIUM_HOST_RESOLVER_RULES = 'MAP docs.google.com 127.0.0.1';
+    try {
+      await run(`http://docs.google.com:${new URL(base127).port}`);
+    } finally {
+      if (prev === undefined) delete process.env.CHROMIUM_HOST_RESOLVER_RULES;
+      else process.env.CHROMIUM_HOST_RESOLVER_RULES = prev;
+    }
+  });
 }
 
 async function meanFrameDiff(fileA: string, fileB: string, dir: string, name: string): Promise<number> {
@@ -97,7 +120,7 @@ async function captureAndScene(
 
 test('doc-scroll A static: inner scroller captures tall and scene scrolls', async t => {
   if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'chromium', 'h264_videotoolbox')) return;
-  await withServer(async base => {
+  await withDocsServer(async base => {
     const dir = testDir('doc-scroll-a');
     try {
       const { captureHeight, diffs, rgb2, rgb26 } = await captureAndScene(t, base, 'a-static.html', dir, 'a');
@@ -113,7 +136,7 @@ test('doc-scroll A static: inner scroller captures tall and scene scrolls', asyn
 
 test('doc-scroll B virtualized: scrolled-into-view content captures and scrolls', async t => {
   if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'chromium', 'h264_videotoolbox')) return;
-  await withServer(async base => {
+  await withDocsServer(async base => {
     const dir = testDir('doc-scroll-b');
     try {
       const { captureHeight, diffs, rgb2, rgb26 } = await captureAndScene(t, base, 'b-virtualized.html', dir, 'b');
@@ -136,6 +159,55 @@ test('doc-scroll C single: captures without error like before', async t => {
       const capture = await screenshotter.capture(`${base}/c-single.html`, path.join(dir, 'c.png'));
       const height = (await probe(capture.path)).streams[0].height as number;
       t.diagnostic(`c capture height ${height}`);
+      assert.equal(height, 1080);
+      assert.ok(capture.recordedAt);
+    } finally {
+      await screenshotter.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('doc-scroll host gate: only docs.google.com unfolds an inner scroller', () => {
+  assert.ok(isGoogleDocsHost('docs.google.com'));
+  assert.ok(isGoogleDocsHost('DOCS.GOOGLE.COM.'));
+  assert.ok(isGoogleDocsHost('docs.google.com:8080'));
+  assert.ok(!isGoogleDocsHost('docs.googleusercontent.com'));
+  assert.ok(!isGoogleDocsHost('evil-docs.google.com.evil.com'));
+  assert.ok(!isGoogleDocsHost('google.com'));
+  assert.ok(!isGoogleDocsHost('127.0.0.1'));
+  assert.ok(!isGoogleDocsHost(''));
+});
+
+test('doc-scroll E slow image: delayed tile in the Docs scroller is captured painted', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'chromium')) return;
+  await withDocsServer(async base => {
+    const dir = testDir('doc-scroll-e');
+    const screenshotter = new Screenshotter(dir, 1, 120_000);
+    try {
+      const capture = await screenshotter.capture(`${base}/e-slow-image.html`, path.join(dir, 'e.png'));
+      const height = (await probe(capture.path)).streams[0].height as number;
+      t.diagnostic(`e capture height ${height}`);
+      assert.ok(height > 3000, `capture holds 4 pages, got height ${height}`);
+      const rgb = await centerRGB(capture.path, dir, 'e-tile', 960, 2554);
+      t.diagnostic(`e tile rgb ${rgb}`);
+      assert.ok(rgb[0] > 120 && rgb[0] > rgb[2] + 30, `slow tile shows red, got ${rgb}`);
+    } finally {
+      await screenshotter.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('doc-scroll D website: own inner scroller on other hosts stays a still frame', async t => {
+  if (!requireEnv(t, 'ffmpeg', 'ffprobe', 'chromium')) return;
+  await withServer(async base => {
+    const dir = testDir('doc-scroll-d');
+    const screenshotter = new Screenshotter(dir, 1, 120_000);
+    try {
+      const capture = await screenshotter.capture(`${base}/d-website.html`, path.join(dir, 'd.png'));
+      const height = (await probe(capture.path)).streams[0].height as number;
+      t.diagnostic(`d capture height ${height}`);
       assert.equal(height, 1080);
       assert.ok(capture.recordedAt);
     } finally {

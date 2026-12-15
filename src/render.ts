@@ -130,7 +130,8 @@ export async function campaignCacheKey(campaign: Campaign, dir: string): Promise
 
 // These selectors only hide known consent layers; no consent is granted. Nothing is clicked except one "Reject all" on Google's own consent page (see dismissGoogleConsent).
 // Visible body overflow keeps height:100% pages painting below the fold instead of trapping them in a viewport-high scroll box.
-// shortcut: pages with their own inner scroll area under body overflow:hidden stay a still frame; revisit when samples show it.
+// A dominant inner scroller (Docs preview scrolls its editor, not the document) is prescrolled to paint virtualized content, then unfolded so the document grows.
+// shortcut: one vertical top-level scroller only; nested, horizontal or iframe scrollers stay a still frame, extend when a sample shows it.
 export const CMP_CSS = `#usercentrics-root,#usercentrics-cmp-ui,#CybotCookiebotDialog,#CybotCookiebotDialogBodyUnderlay,#BorlabsCookieBox,.borlabs-cookie,#onetrust-consent-sdk,#onetrust-banner-sdk,.onetrust-pc-dark-filter,.cmplz-cookiebanner,.cmplz-popup-overlay,.rcb-banner,.rcb-consent,.cky-consent-container,.cky-overlay,#cookie-law-info-bar,.cli-modal-backdrop,[data-cookiebanner],#CookiebotWidget,#shopify-pc__banner,.shopify-pc__banner__dialog,shopify-chat,[class*="Avada-Cookies"],.cc-window,.cc-banner,[class*="kl-private-reset-css"][role="dialog"],[class*="jdgm-popup-widget"],csm-cookie-consent{display:none!important;visibility:hidden!important}html{overflow:auto!important;scroll-behavior:auto!important}body{overflow:visible!important;scroll-behavior:auto!important}`;
 
 // Landmarks and consent markers that tell fixed overlays apart from fixed page content; passed into the capture evaluates below.
@@ -628,6 +629,42 @@ export class Screenshotter {
           // Late-loading SPAs get one grace period before the page counts as blank.
           await page.waitForTimeout(Math.min(1500, remaining()));
           if (await page.evaluate(blank)) throw new RenderError('website_blank', { stage: 'capture', detail: 'empty_body' });
+        }
+        // A dominant inner scroller on a non-scrolling document is prescrolled (virtualized paint), then unfolded.
+        const innerScroller = await page.evaluate((): boolean => {
+          if (Math.max(document.documentElement.scrollHeight, document.body.scrollHeight) > innerHeight + 200) return false;
+          let best: HTMLElement | null = null;
+          for (const el of document.querySelectorAll<HTMLElement>('body *')) {
+            const rect = el.getBoundingClientRect();
+            if (rect.width < innerWidth * .5 || rect.height < innerHeight * .5 || el.clientHeight < innerHeight * .5) continue;
+            if (el.scrollHeight < el.clientHeight * 1.5 || el.scrollHeight - el.clientHeight < 800) continue;
+            if (!best || el.scrollHeight > best.scrollHeight) best = el;
+          }
+          if (!best) return false;
+          best.setAttribute('data-ac-video-inner-scroll', '');
+          return true;
+        });
+        if (innerScroller) {
+          for (let y = 800; y < 8000 && remaining() > 2000; y += 800) {
+            const bottom = await page.evaluate(y => {
+              const el = document.querySelector<HTMLElement>('[data-ac-video-inner-scroll]');
+              if (!el) return 0;
+              el.scrollTop = y;
+              return Math.min(8000, el.scrollHeight) - el.clientHeight;
+            }, y);
+            await page.waitForTimeout(Math.min(250, remaining()));
+            if (y >= bottom) break;
+          }
+          await page.evaluate(() => {
+            const el = document.querySelector<HTMLElement>('[data-ac-video-inner-scroll]');
+            if (!el) return;
+            el.scrollTop = 0;
+            el.style.setProperty('height', 'auto', 'important');
+            el.style.setProperty('max-height', 'none', 'important');
+            el.style.setProperty('min-height', '0', 'important');
+            el.style.setProperty('overflow', 'visible', 'important');
+            el.style.setProperty('overflow-y', 'visible', 'important');
+          });
         }
         // Trigger JS and native lazy images without spending the screenshot's reserved deadline.
         for (let y = 800; y < 8000 && remaining() > 2000; y += 800) {
